@@ -156,8 +156,9 @@ logger = logging.getLogger(__name__)
 ADX_TOOL_KEYS = (
     "image", "rootfs", "prepared_image", "image_env", "local_images", "runtime", "workdir", "mounts",
     "cpu", "cpu_limit", "memory", "mem_limit",
-    "idle_timeout", "user", "group", "network", "connection", "env", "create_timeout",
-    "schedule_timeout", "endpoint_file", "legacy_conch_default_images", "conch_image", "runtime_defaults", "restart_policy",
+    "idle_timeout", "idle_action", "pause_policy", "failover", "user", "group", "network", "connection", "env",
+    "create_timeout", "schedule_timeout", "endpoint_file", "legacy_conch_default_images", "conch_image",
+    "runtime_defaults", "restart_policy",
 )
 
 
@@ -484,4 +485,9 @@ def migrate_adx_sandbox(local: dict | None, deployment: dict) -> dict:
     if 'restart_policy' in result:
         from jiuwenswarm.extensions.agentos.agentos_router.adx.config import normalize_restart_policy
         result['restart_policy'] = normalize_restart_policy(result['restart_policy'], field_name='sandbox.restart_policy')
+    if result.get("runtime") != "runsc":
+        # Idle pause and failover are create-time ADX options for checkpoint-capable
+        # runtimes. Historical or non-runsc tool environments must not inherit them.
+        for key in ("idle_action", "pause_policy", "failover"):
+            result.pop(key, None)
     return select_local_rootfs(result, deployment)

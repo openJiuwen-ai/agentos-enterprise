@@ -350,8 +350,20 @@ _persist_deploy_dir() {
         error "Refusing to persist: ${SCRIPT_DIR} is already the persistence target (~/.agentos/deploy). Run install from a freshly unpacked package directory."
     fi
     mkdir -p "${persist_root}"
+    # The business dotenv is operator-owned state. A new package only ships the
+    # empty template, so keep the deployed overrides across upgrades.
+    local operator_env="${persist_dir}/jiuwenswarm/.env.custom"
+    local saved_env=""
+    if [ -f "${operator_env}" ]; then
+        saved_env="$(mktemp)"
+        cp -p "${operator_env}" "${saved_env}"
+    fi
     rm -rf "${persist_dir}"
     cp -a "${SCRIPT_DIR}" "${persist_dir}"
+    if [ -n "${saved_env}" ]; then
+        cp -p "${saved_env}" "${operator_env}"
+        rm -f "${saved_env}"
+    fi
     cp -p "${persist_dir}/config.yaml" "${persist_dir}/.config.yaml.last-sync"
     info "Persisted deploy directory to ${persist_dir}"
 }

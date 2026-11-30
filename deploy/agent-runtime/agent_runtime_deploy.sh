@@ -1105,7 +1105,7 @@ Gateway 通过本节点 Ingress 接入。
 
 Commands (Required):
   up        角色推导后生成本机部署文件并启动（默认 systemd 托管）
-  down      停止本机部署（adxctl stop，会清理本机 Environment）
+  down      停止本机部署（adxctl stop 默认 preserve：保留 Environment 与 checkpoint）
   restart   down + up
   status    只读探测状态：agent-runtime|<service>|<state>|<detail>|<version>
             （按拓扑展示本机组件；redis 状态见 ../redis.sh status）

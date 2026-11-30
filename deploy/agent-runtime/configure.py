@@ -102,6 +102,85 @@ _TOOL_ENV_SETTINGS = (
     ("TOOL_SANDBOX_IDLE_TIMEOUT", "idle_timeout", None),
 )
 
+_TOOL_IDLE_ACTIONS = ("delete", "pause")
+_PAUSE_POLICY_FIELDS = frozenset({"retention", "timeoutSeconds", "storage"})
+_PAUSE_STORAGE = ("configured", "local", "shared")
+
+
+def tool_lifecycle(runtime):
+    """Translate deployment idle-pause settings into tool sandbox keys.
+
+    ADX accepts the idle action, pause policy and failover only at environment
+    creation, so they must ship with the generated sandbox configuration. The
+    shape is validated here because the agent-core provider rejects unknown
+    fields instead of silently ignoring them.
+    """
+    action = runtime.get("tool_idle_action", "delete")
+    if action not in _TOOL_IDLE_ACTIONS:
+        raise ValueError("runtime.tool_idle_action must be delete or pause")
+    failover = runtime.get("tool_failover", False)
+    if not isinstance(failover, bool):
+        raise ValueError("runtime.tool_failover must be a boolean")
+    if action == "pause" and runtime.get("tool_runtime", "runsc") != "runsc":
+        # Non-runsc backends cannot checkpoint, and the shipped default is
+        # pause. Degrade instead of failing the deployment and every user
+        # workspace; an explicit pause would only fail later at create time.
+        logging.warning(
+            "runtime.tool_idle_action=pause requires runtime.tool_runtime=runsc; "
+            "using delete for %s", runtime.get("tool_runtime"),
+        )
+        action = "delete"
+    if action != "pause":
+        # Idle timeout keeps the deployment default (or TOOL_SANDBOX_IDLE_TIMEOUT).
+        # Failover is dropped: it restores from a checkpoint, which only an idle
+        # pause produces.
+        return {}
+    policy = runtime.get("tool_pause_policy")
+    if not isinstance(policy, dict):
+        raise ValueError("runtime.tool_pause_policy is required when tool_idle_action is pause")
+    unknown = sorted(set(policy) - _PAUSE_POLICY_FIELDS)
+    if unknown:
+        raise ValueError("runtime.tool_pause_policy has unsupported fields: " + ", ".join(unknown))
+    retention = policy.get("retention")
+    if not isinstance(retention, dict):
+        raise ValueError("runtime.tool_pause_policy.retention is required")
+    kind = retention.get("kind")
+    if kind == "forever" and set(retention) == {"kind"}:
+        pass
+    elif kind == "ttl" and set(retention) == {"kind", "ttlSeconds"}:
+        ttl = retention["ttlSeconds"]
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+            raise ValueError("runtime.tool_pause_policy.retention.ttlSeconds must be a positive integer")
+    else:
+        raise ValueError("runtime.tool_pause_policy.retention requires kind forever or ttl with ttlSeconds")
+    storage = policy.get("storage", "configured")
+    if storage not in _PAUSE_STORAGE:
+        raise ValueError("runtime.tool_pause_policy.storage must be configured, local or shared")
+    timeout = policy.get("timeoutSeconds", 300)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 3600:
+        raise ValueError("runtime.tool_pause_policy.timeoutSeconds must be between 1 and 3600")
+    idle_timeout = runtime.get("tool_idle_timeout")
+    if idle_timeout is None:
+        # A short pause window races normal Agent reasoning time; one idle hour
+        # keeps checkpoint churn bounded while still freeing idle runtimes.
+        idle_timeout = 3600
+    elif isinstance(idle_timeout, bool) or not isinstance(idle_timeout, int) or idle_timeout < 0:
+        raise ValueError("runtime.tool_idle_timeout must be a non-negative integer when tool_idle_action is pause")
+    elif idle_timeout == 0:
+        # Zero disables idle reclamation, so there is nothing to pause.
+        logging.warning("runtime.tool_idle_timeout=0 disables idle reclaim; idle pause is not applied")
+        return {}
+    return {
+        "idle_timeout": idle_timeout,
+        "idle_action": "pause",
+        "pause_policy": {
+            "retention": copy.deepcopy(retention),
+            "timeoutSeconds": timeout,
+            "storage": storage,
+        },
+        "failover": failover,
+    }
+
 
 def network_defaults():
     """Deployment policy defaults; node addresses are derived separately."""
@@ -167,6 +246,15 @@ def deployment_context(document, variables):
     if agentos:
         runtime.setdefault("tool_image", "swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/tool-sandbox:latest")
         runtime.setdefault("workspace_mount_options", ["rw", "disable_file_handle_sharing"])
+        # Tool environments pause after one idle hour and keep the checkpoint for
+        # 24 hours; operators can override these through the business dotenv.
+        runtime.setdefault("tool_idle_action", "pause")
+        runtime.setdefault("tool_pause_policy", {
+            "retention": {"kind": "ttl", "ttlSeconds": 86400},
+            "timeoutSeconds": 300,
+            "storage": "configured",
+        })
+        runtime.setdefault("tool_failover", True)
         network = settings.setdefault("network", {})
         for key, value in network_defaults().items():
             network.setdefault(key, value)
@@ -308,6 +396,62 @@ def migrate_python_environment(path):
         path.chmod(owner.st_mode & 0o777)
 
 
+def _tool_lifecycle_env_overrides(values, sandbox):
+    """Apply operator lifecycle overrides from the business dotenv to the YAML."""
+    names = (
+        "TOOL_SANDBOX_IDLE_ACTION",
+        "TOOL_SANDBOX_FAILOVER",
+        "TOOL_SANDBOX_PAUSE_RETENTION_SECONDS",
+        "TOOL_SANDBOX_PAUSE_TIMEOUT_SECONDS",
+        "TOOL_SANDBOX_PAUSE_STORAGE",
+    )
+    raw = {name: (values.get(name) or "").strip() for name in names}
+    if not any(raw.values()):
+        return sandbox
+    action = raw["TOOL_SANDBOX_IDLE_ACTION"] or sandbox.get("idle_action", "delete")
+    if action not in _TOOL_IDLE_ACTIONS:
+        raise ValueError("TOOL_SANDBOX_IDLE_ACTION must be delete or pause")
+    failover_raw = raw["TOOL_SANDBOX_FAILOVER"].lower()
+    if failover_raw and failover_raw not in ("true", "false"):
+        raise ValueError("TOOL_SANDBOX_FAILOVER must be true or false")
+    failover = failover_raw == "true" if failover_raw else bool(sandbox.get("failover", False))
+    if action != "pause":
+        # Idle deletion leaves neither a checkpoint nor a failover restore source.
+        for key in ("idle_action", "pause_policy", "failover"):
+            sandbox.pop(key, None)
+        return sandbox
+    policy = copy.deepcopy(sandbox.get("pause_policy") or {})
+    retention = raw["TOOL_SANDBOX_PAUSE_RETENTION_SECONDS"]
+    if retention:
+        try:
+            ttl = int(retention)
+        except ValueError:
+            raise ValueError("TOOL_SANDBOX_PAUSE_RETENTION_SECONDS must be an integer") from None
+        if ttl <= 0:
+            raise ValueError("TOOL_SANDBOX_PAUSE_RETENTION_SECONDS must be positive")
+        policy["retention"] = {"kind": "ttl", "ttlSeconds": ttl}
+    timeout = raw["TOOL_SANDBOX_PAUSE_TIMEOUT_SECONDS"]
+    if timeout:
+        try:
+            value = int(timeout)
+        except ValueError:
+            raise ValueError("TOOL_SANDBOX_PAUSE_TIMEOUT_SECONDS must be an integer") from None
+        if not 1 <= value <= 3600:
+            raise ValueError("TOOL_SANDBOX_PAUSE_TIMEOUT_SECONDS must be between 1 and 3600")
+        policy["timeoutSeconds"] = value
+    storage = raw["TOOL_SANDBOX_PAUSE_STORAGE"]
+    if storage:
+        if storage not in _PAUSE_STORAGE:
+            raise ValueError("TOOL_SANDBOX_PAUSE_STORAGE must be configured, local or shared")
+        policy["storage"] = storage
+    if not isinstance(policy.get("retention"), dict):
+        raise ValueError("TOOL_SANDBOX_PAUSE_RETENTION_SECONDS is required when idle action is pause")
+    sandbox["idle_action"] = "pause"
+    sandbox["pause_policy"] = policy
+    sandbox["failover"] = failover
+    return sandbox
+
+
 def migrate_tool_environment(config, path):
     """Apply supported dotenv resource inputs to the prepared YAML."""
     from dotenv import dotenv_values
@@ -331,6 +475,7 @@ def migrate_tool_environment(config, path):
         sandbox[key] = value
         if limit and sandbox.get(limit):
             sandbox[limit] = max(sandbox[limit], value)
+    _tool_lifecycle_env_overrides(values, sandbox)
     return config
 
 
@@ -467,6 +612,11 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
         # The Gateway file is generated output. User workspace policies are
         # merged separately and must retain their explicit restrictions.
         config["sandbox"].pop("network", None)
+    if deployment_owned:
+        # Lifecycle policy is regenerated from deployment settings on every run;
+        # stale values from a previous configuration must not win the merge.
+        for key in ("idle_timeout", "idle_action", "pause_policy", "failover"):
+            config["sandbox"].pop(key, None)
     defaults = {
         "enabled": runtime.get("tool_enabled", True), "type": "adx-environment",
         "runtime": runtime.get("tool_runtime", "runsc"),
@@ -477,6 +627,7 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
         "restart_policy": copy.deepcopy(runtime.get("tool_restart_policy", DEFAULT_RESTART_POLICY)),
         "connection": {"verify_tls": True},
     }
+    defaults.update(tool_lifecycle(runtime))
     if runtime.get("tool_image"):
         defaults["image"] = runtime["tool_image"]
     runsc_defaults = None
@@ -521,6 +672,10 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
     if migration_defaults is not None:
         migration_defaults.update(copy.deepcopy(defaults))
     config["sandbox"] = migrate_adx_sandbox(config.get("sandbox"), defaults)
+    if deployment_owned and settings.get("profile", "standalone") == "agentos":
+        # Operator overrides live in .env.custom so they survive package upgrades;
+        # they win over the deployment defaults written above.
+        _tool_lifecycle_env_overrides(values, config["sandbox"])
     if "local_images" in defaults and runtime.get("tool_image"):
         config["sandbox"]["deployment_image"] = runtime["tool_image"]
     else:

@@ -23,6 +23,11 @@ service_overrides:
       execd_port: 50090
       execd_env: {}
       checkpoint_dir: ${ADX_DATA_DIR}/checkpoints
+      # Recovery evidence for cross-version safety. The runtime binary path follows
+      # the installed ADX release; a checkpoint captured under another release or
+      # another binary is refused instead of being resumed with mixed versions.
+      checkpoint_runtime_binaries:
+        runsc: ${ADX_PACKAGE_DIR}/runtime/sandboxd/runsc
       resource_source:
         kind: auto
         disk_path: ${ADX_DATA_DIR}

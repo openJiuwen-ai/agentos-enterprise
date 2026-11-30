@@ -231,11 +231,42 @@ Gateway 服务环境保存 `ADX_TOKEN`，AgentServer 创建时使用应用专用
 首次启用 ACL 前排空该 AgentOS sandboxd 的旧实例，保留 workspace 和回滚配置。
 旧实例未排空或有实例运行时改变节点上下文，部署会拒绝继续。
 
+## 升级与 checkpoint
+
+工具沙箱开启空闲暂停后，节点上会保留带进程内存的 checkpoint，默认保留 24 小时。`down` 使用 ADX 默认的 `shutdown_mode: preserve`，不删除 Environment，也不清理 checkpoint，因此升级期间这些状态会跨版本存活。
+
+**版本绑定**：只有 ADX release、runsc 二进制和运行时镜像与快照捕获时一致，才允许恢复。Execd、bootstrap 属于 ADX release 的制品，随 release 身份一起校验，不单独放开。session 启动时 adxlet 测量这三项并发布为节点标签；恢复前逐项比对，不一致拒绝恢复，环境进入 `Failed`，Environment 记录与 checkpoint 均保留（可回滚旧 release 后恢复，或删除环境连带清理快照）。同名 create 命中 paused 环境时返回 409 CONFLICT 和稳定的 `environmentId`，由调用方显式 resume 或 delete，不再复用旧记录静默失败。
+
+**升级前**
+
+- `sbox list` 查看 paused 环境；`du -sh /opt/adx/data/checkpoints` 查看快照占用；
+- 首个支持版本绑定的 release 之前的快照不含版本画像；这类快照会被显式拒绝恢复（fail closed），需先清理，或等 retention TTL 过期后由 ADX 回收。
+
+**升级后**
+
+- 同版本环境的快照可正常唤醒；
+- 跨版本快照被拒绝，环境为 `Failed`；可删除不兼容环境（连带清理快照），或将 `/opt/adx/current` 切回旧 release 后重试恢复；
+- 回滚窗口内保留旧 release 目录，确认 checkpoint 全部过期或清理后再删除。
+
+`checkpoint_runtime_binaries` 在节点配置中声明 sandboxd 实际使用的 runsc 路径，未声明时快照不带版本画像，同节点恢复会跳过校验。
+
 ## 持久数据与恢复
 
 workspace 在宿主挂载 NFS/autofs，再通过 ADX Local bind 挂入；
 挂载不可用时明确失败。会话、文件和数据库不随工具空闲回收删除；不增加独占 workspace
-假设。工具沙箱默认空闲 600 秒后回收，后续调用可重建。Team 的共享 SQLite 参数继续保留。
+假设。Team 的共享 SQLite 参数继续保留。
+
+### 工具空闲暂停
+
+`runtime.tool_idle_action: pause` 让 runsc 工具环境在连续空闲 `idle_timeout`
+（暂停场景默认 3600 秒，`TOOL_SANDBOX_IDLE_TIMEOUT` 显式设置时以它为准）后暂停，
+并在下一次数据面调用时自动唤醒；进程状态来自节点本地 checkpoint，
+`pause_policy.retention` 控制恢复点的保留时间。被动命令观察、健康检查和指标探测
+不会唤醒环境。`runtime.tool_failover: true` 在执行异常退出时从最近恢复点恢复，
+只在 `pause` 动作下生效（`delete` 不产生检查点）。两者都只保证单节点；跨节点恢复
+仍需共享 checkpoint 存储（见下文）。相关键遵循 ADX 创建接口的形状，`configure.py`
+在生成配置前校验；非 runsc 工具环境无法 checkpoint，会记录告警并降级为 `delete`，
+而不是让整个部署失败。
 
 runsc 的 Execd 检查点控制 socket 使用可写的 `/tmp/adx`。默认保留节点本地 checkpoint
 目录；跨节点恢复需另准备所有执行节点可访问的共享 checkpoint store，放在用户挂载之外。

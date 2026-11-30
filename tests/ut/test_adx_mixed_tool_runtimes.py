@@ -67,3 +67,36 @@ def test_docker_user_can_select_runsc_with_a_conch_deployment_default(deployment
     assert actual['runtime']=='runsc'
     assert actual['rootfs']=={'type':'local','path':'/objects/local-digest/rootfs'}
     assert actual['runtime_identity']['user']=='1000'
+
+
+LIFECYCLE = {
+    'idle_action': 'pause',
+    'pause_policy': {
+        'retention': {'kind': 'ttl', 'ttlSeconds': 86400},
+        'timeoutSeconds': 300,
+        'storage': 'configured',
+    },
+    'failover': True,
+}
+
+
+def test_runsc_tool_environment_keeps_idle_lifecycle(deployment):
+    deployment.update(copy.deepcopy(LIFECYCLE))
+    actual = managed_adx_sandbox({'type': 'adx-environment', 'runtime': 'runsc'}, deployment)
+    assert actual['runtime'] == 'runsc'
+    assert actual['idle_action'] == 'pause'
+    assert actual['pause_policy'] == LIFECYCLE['pause_policy']
+    assert actual['failover'] is True
+
+
+@pytest.mark.parametrize('sandbox', [
+    {'type': 'yuanrong', 'executor': 'conch', 'image': 'conch:custom'},
+    {'type': 'jiuwenbox-conch', 'template_name': 'conch:custom'},
+    {'type': 'adx-environment', 'runtime': 'conch', 'image': 'conch:custom'},
+])
+def test_non_runsc_tool_environment_drops_idle_lifecycle(sandbox, deployment):
+    deployment.update(copy.deepcopy(LIFECYCLE))
+    actual = managed_adx_sandbox(sandbox, deployment)
+    assert actual['runtime'] == 'conch'
+    assert not ({'idle_action', 'pause_policy', 'failover'} & actual.keys())
+
