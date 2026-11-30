@@ -9,8 +9,8 @@
 | 产物 | 说明 |
 |------|------|
 | `AgentOS-Client.tgz` | 客户端 TUI（含全平台 jiuwenswarm_tui，不区分架构；daily/release 同逻辑） |
-| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + agent-dx + a2x_registry wheels + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
-| `AgentOS-Buildinfo.tgz` | 各部件构建信息汇总（收集 jiuwenswarm/agent-dx/agent-protocol/credential_router 各 archive 内名字含 buildinfo 关键字的文件，归入 `AgentOS-Buildinfo/` 目录后压缩；保留源文件时间戳，与 AgentOS-Server/Client 同级目录） |
+| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + agent-gateway（拆仓后独立 Gateway 包）+ agent-dx + a2x_registry wheels + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
+| `AgentOS-Buildinfo.tgz` | 各部件构建信息汇总（收集 jiuwenswarm/agent-dx/agent-protocol/agent-gateway/credential_router 各 archive 内名字含 buildinfo 关键字的文件，归入 `AgentOS-Buildinfo/` 目录后压缩；保留源文件时间戳，与 AgentOS-Server/Client 同级目录） |
 
 脚本只在 linux 上运行（无交叉编译）。client 包内含 OBS 预编译的全平台 wheel（macosx/win/linux_aarch64/linux_x86_64），server 包仅 linux 平台。
 
@@ -28,7 +28,7 @@
 可用 `ETCD_ARCHIVE=/path/to/archive.tar.gz` 指定另一份本地包，但仍须通过固定校验。
 安装仍校验本机架构及可执行版本，并原子切换 `current`；已有 etcd 数据目录及服务启停流程保持原有行为。
 
-## daily/release 共用 jiuwenswarm/agent-dx/agent-protocol 获取逻辑
+## daily/release 共用 jiuwenswarm/agent-gateway/agent-dx/agent-protocol 获取逻辑
 
 两个模式都从 OBS `last_successful_build` 下载 `archive.tar.gz` 解压取 wheel（和 jiuwenswarm 的 deploy），不再 git clone、不再逐包下载、不再依赖版本号/git tag/时间戳、不再逐小时探测。
 
@@ -36,6 +36,7 @@
 
 ```
 jiuwenswarm:     https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/jiuwenswarm/package/<build_type>/<build_target>/last_successful_build/archive.tar.gz
+agent-gateway:   https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-gateway/package/<build_type>/<build_target>/last_successful_build/archive.tar.gz
 agent-dx:        https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-dx/artifacts/<build_type>/<build_target>/last_successful_build/archive.tar.gz
 agent-protocol:  https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/<build_type>/<build_target>/last_successful_build/archive.tar.gz
 ```
@@ -68,6 +69,12 @@ archive/agent-dx_buildinfo                    -> AgentOS-Buildinfo 包（collect
 ```
 archive/a2x_registry-*-py3-none-any.whl   -> server 包（平台无关 wheel，在 archive 根目录）
 ```
+
+**agent-gateway archive**（拆仓后的独立 Gateway 包；swarm whl 的 `jiuwenswarm-gateway` 入口转发 `agent_gateway.app_gateway:main`）：
+```
+archive/agent_gateway-*-py3-none-any.whl  -> server 包（平台无关 wheel，在 archive 根目录，与 swarm/Core wheel 同级；install 时随 jiuwenswarm 模块一并 --no-deps 安装）
+```
+OBS 路径与各 sibling 组件同构；流水线实际路径不一致时可用 `AGENT_GATEWAY_PKG_BASE_URL` 覆盖下载基址。
 
 **EROFS 产物**：由独立的 `build_erofs` 获取（`EROFS_ARCHIVE` 本地离线包或 Agent-DX OBS 兜底），
 放入 server 包 `erofs/<variant>/erofs.ko`，加载逻辑由 `deploy/erofs.sh` 负责。
@@ -125,6 +132,7 @@ archive/a2x_registry-*-py3-none-any.whl   -> server 包（平台无关 wheel，�
 - 随远端 client 迁移删除 `tui-launcher` 本地构建逻辑（`TUI_LAUNCHER_VERSION`/`TUI_LAUNCHER_PACKAGES`/`build_tui_launcher`），client 包不再包含 `agentos_tui_launcher`
 - EROFS 生成独立产物 `erofs/<variant>/erofs.ko`，加载逻辑由 `deploy/erofs.sh` 负责
 - 新增 credential_router：daily/release 都从 OBS archive 获取平台相关 `credential-router*.tar.gz`（按 `${ARCH}` 取 + 平台无关 none），打入 server 包根目录与各 whl/rpm 同级
+- 新增 agent-gateway（拆仓后的独立 Gateway 包）：daily/release 都从 OBS archive 获取平台无关 `agent_gateway-*-py3-none-any.whl`，打入 server 包根目录与各 whl 同级；install 时随 jiuwenswarm 模块一并 `--no-deps` 安装（企业离线安装不解析 swarm whl 对 agent-gateway 的 git 钉死依赖，发布包必须显式携带该 wheel）
 
 ## 依赖
 
@@ -138,11 +146,14 @@ archive/a2x_registry-*-py3-none-any.whl   -> server 包（平台无关 wheel，�
 2. `build_etcd` — 按目标架构下载、校验固定版本 etcd，记录来源信息
 3. `build_agent_dx` — 下载并解压 OBS `archive.tar.gz`（agent-dx 平台相关 `adx-release.tar.gz`）
 4. `build_jiuwenswarm` — 下载并解压 OBS `archive.tar.gz`（jiuwenswarm wheels + deploy）
-5. `build_agent_gateway` — 下载并解压 OBS `archive.tar.gz`（a2x_registry wheel）
-6. `build_erofs` — 从 Agent-DX OBS 获取独立 `erofs/<variant>/erofs.ko`（也支持 EROFS_ARCHIVE 本地包）
-8. `build_credential_router` — 下载并解压 OBS `archive.tar.gz`（credential-router 平台相关 tar.gz）
-9. `pack` — 组装 client/server 两个 tgz 产物
-10. `collect_buildinfo` — 收集各部件 archive 内名字含 buildinfo 关键字的构建信息文件，以及 `build/` 目录顶层名字含 buildinfo 关键字的文件（agent-os 主仓 buildinfo 由 CI 流水线生成于此），到 `AgentOS-Buildinfo/` 目录，`cp -p` + `tar --atime-preserve` 保留源文件时间戳，压缩为 `AgentOS-Buildinfo.tgz`（与 AgentOS-Server/Client 同级；须在 pack 之后，pack 会清空 staging）
+5. `build_agent_gateway_whl` — 下载并解压 OBS `archive.tar.gz`（拆仓后的独立 agent-gateway wheel）
+6. `build_agent_gateway` — 下载并解压 OBS `archive.tar.gz`（a2x_registry wheel）
+7. `build_a4p_wheels` — 构建 A4P 并下载目标架构的离线依赖
+8. `build_conch` — 下载并解压 OBS `archive.tar.gz`（conch 沙箱模块 rpm）
+9. `build_erofs` — 从 Agent-DX OBS 获取独立 `erofs/<variant>/erofs.ko`（也支持 EROFS_ARCHIVE 本地包）
+10. `build_credential_router` — 下载并解压 OBS `archive.tar.gz`（credential-router 平台相关 tar.gz）
+11. `pack` — 组装 client/server 两个 tgz 产物
+12. `collect_buildinfo` — 收集各部件 archive 内名字含 buildinfo 关键字的构建信息文件，以及 `build/` 目录顶层名字含 buildinfo 关键字的文件（agent-os 主仓 buildinfo 由 CI 流水线生成于此），到 `AgentOS-Buildinfo/` 目录，`cp -p` + `tar --atime-preserve` 保留源文件时间戳，压缩为 `AgentOS-Buildinfo.tgz`（与 AgentOS-Server/Client 同级；须在 pack 之后，pack 会清空 staging）
 
 > agent-os 主仓 buildinfo 文件由 CI 流水线单独生成，放 `build/` 目录顶层（不受脚本 `clean` 影响，`clean` 只删 `build/dist/`）。`build-v2.sh` 不生成该文件，仅在 `collect_buildinfo` 阶段模糊匹配 `build/` 下所有含 `buildinfo` 关键字的文件纳入打包。
 

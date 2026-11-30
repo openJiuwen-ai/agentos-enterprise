@@ -17,10 +17,14 @@ jiuwenswarm_down() {
 }
 
 jiuwenswarm_install() {
-    local -a core swarm
+    local -a core swarm gateway
     shopt -s nullglob
     core=("${AGENTOS_ROOT}"/openjiuwen-*.whl)
     swarm=("${AGENTOS_ROOT}"/jiuwenswarm-*-py3-none-any.whl)
+    # 拆仓适配：gateway 代码独立为 agent-gateway 包，swarm whl 的 jiuwenswarm-gateway
+    # 入口转发 agent_gateway.app_gateway:main。企业 --no-deps 离线安装不解析该依赖，
+    # 发布包必须显式携带 agent_gateway wheel；旧版（gateway 内嵌）发布包无此 wheel，留空兼容。
+    gateway=("${AGENTOS_ROOT}"/agent_gateway-*-py3-none-any.whl)
     shopt -u nullglob
     [ "${#core[@]}" -le 1 ] || { error "release must contain at most one matching Core wheel"; return 1; }
     if [ "${#core[@]}" -eq 0 ]; then
@@ -34,6 +38,7 @@ jiuwenswarm_install() {
         }
     fi
     [ "${#swarm[@]}" -eq 1 ] || { error "release must contain exactly one Swarm wheel"; return 1; }
+    [ "${#gateway[@]}" -le 1 ] || { error "release must contain at most one agent-gateway wheel"; return 1; }
     local wheelhouse="${AGENTOS_ROOT}/wheels/a4p"
     local -a wheels=("${wheelhouse}"/a4p-*.whl)
     if [ "${#wheels[@]}" -ne 1 ] || [ ! -f "${wheels[0]}" ]; then
@@ -42,9 +47,50 @@ jiuwenswarm_install() {
     fi
     (umask 022; "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip install --no-index \
         --find-links "${wheelhouse}" "${wheels[0]}") || return 1
+    local -a install_wheels=("${core[@]}" "${swarm[0]}")
+    [ "${#gateway[@]}" -eq 1 ] && install_wheels+=("${gateway[0]}")
     (umask 022; "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip install --no-index --no-deps --force-reinstall \
-        "${core[@]}" "${swarm[0]}") || return 1
+        "${install_wheels[@]}") || return 1
+    jiuwenswarm_verify_gateway_split "${#gateway[@]}"
     "${ADX_BUSINESS_PYTHON:-python3.11}" "${SCRIPT_DIR}/agent-runtime/configure.py" components
+}
+
+# 拆仓校验：安装后探测已装 swarm 的 jiuwenswarm-gateway 入口——指向 agent_gateway 时
+# 要求包可完整导入（wheel 缺失/运行期依赖不全在 install 期报错，而非 up 期才暴露）；
+# 仍指向包内实现则视为旧版内嵌 gateway，跳过校验保持兼容。
+jiuwenswarm_verify_gateway_split() {
+    local gateway_count="$1"
+    local py="${ADX_BUSINESS_PYTHON:-python3.11}"
+    local entry=""
+    entry=$("${py}" -c '
+from importlib.metadata import distribution
+for ep in distribution("jiuwenswarm").entry_points:
+    if ep.name == "jiuwenswarm-gateway":
+        print(ep.value)
+        break
+' 2>/dev/null) || entry=""
+    case "${entry}" in
+        *agent_gateway*)
+            "${py}" -c "import agent_gateway.app_gateway" >/dev/null 2>&1 || {
+                if [ "${gateway_count}" -eq 0 ]; then
+                    error "Swarm wheel's gateway entry targets the split agent-gateway package, but the release contains no agent_gateway wheel; rebuild the release with the agent-gateway wheel"
+                else
+                    error "agent-gateway wheel installed but import failed; its runtime dependencies are missing from the business Python environment"
+                fi
+                return 1
+            }
+            ;;
+        "")
+            warning "jiuwenswarm-gateway entry not found; skipping split-gateway verification"
+            ;;
+        *)
+            if [ "${gateway_count}" -eq 1 ]; then
+                warning "Swarm wheel keeps the embedded gateway (${entry}); the bundled agent-gateway wheel is not required by this Swarm release"
+            else
+                info "Swarm wheel keeps the embedded gateway (${entry}); separate agent-gateway wheel not required"
+            fi
+            ;;
+    esac
 }
 
 jiuwenswarm_run_deploy() {
@@ -114,10 +160,11 @@ jiuwenswarm_uninstall() {
     # 先停用 systemd 服务，再卸载 pip 包，避免卸载后残留 unit 文件
     jiuwenswarm_disable_systemd
 
-    if "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip uninstall -y jiuwenswarm openjiuwen; then
-        success "jiuwenswarm and openjiuwen uninstalled on ${local_host}"
+    # agent-gateway：拆仓后的独立 Gateway 包一并卸载；旧版未安装时 pip 跳过该包（不影响退出码）
+    if "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip uninstall -y jiuwenswarm agent-gateway openjiuwen; then
+        success "jiuwenswarm, agent-gateway and openjiuwen uninstalled on ${local_host}"
     else
-        warning "jiuwenswarm/openjiuwen not installed or failed to uninstall on ${local_host}"
+        warning "jiuwenswarm/agent-gateway/openjiuwen not installed or failed to uninstall on ${local_host}"
     fi
 }
 
