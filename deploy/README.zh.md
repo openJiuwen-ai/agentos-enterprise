@@ -192,7 +192,7 @@ cluster:
 
 `FRONTEND_HOST` 是原静态 Web 监听地址，不是 YuanRong 专属字段；静态 Web 端口使用 `WEB_STATIC_PORT`。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 保留原配置入口。运行脚本统一使用 `PYTHON_VERSION`，旧键仅在升级迁移时转换；旧函数注册和调用参数不再使用。
 
-Gateway 和新用户模板沿用主干的 `config.yaml` 顶层 `trace_otlp_endpoints` 开关：取第一个 collector 的 OTLP gRPC 地址，空列表关闭。配置准备继续使用 `scripts/agentos_trace.py`，保持 `trace_enabled`、telemetry 和 Agent/Team observability 同步。
+Gateway 和新用户模板沿用主干的 `config.yaml` 顶层 `trace_otlp_endpoints` 开关：取第一个 collector 的 OTLP gRPC 地址，空列表关闭。配置准备继续使用 `scripts/agentos_trace.py`，保持 `trace_enabled`、telemetry 和 Agent/Team observability 同步。AgentServer 的 Front/Worker 生命周期轨迹由顶层 `runtime_observability` 块控制：`scripts/agentos_trace.py` 与另外两个 observability 块一样改写它的 `enabled`/`exporter`/`endpoint`，导出到同一个 collector。AgentOS 运行期跳过包内模板迁移，因此存量网关和用户配置缺少该块时，会在 `telemetry` 块后自动补入块头再写入三个键。
 
 ADX（agent-runtime）复用同一开关：`up` 把地址渲染为 `tracing.endpoints` 写入 coordinator / node / ingress-api 三份部署 YAML。ADX 只导出 OTLP/HTTP，列表中的 `4317` 自动映射为同地址的 `4318`，其他端口保持不变。`Collector` 需同时开放 gRPC `4317`（Gateway/Swarm）与 HTTP `4318`（ADX），且地址必须从沙箱内 Execd 可达（不能写 `127.0.0.1`/`localhost`）。关闭时三份 YAML 不写 `tracing`，新启动的 ADX 进程不注入 trace 环境变量；默认 `shutdown_mode: preserve` 下既有沙箱内的 Execd 保持启动时环境，需重建 Environment 才能切换。
 

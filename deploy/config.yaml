@@ -15,6 +15,8 @@
 #   ingress_virtual_ip: 统一入口虚拟 IP，抢占到 VIP 的节点部署 gateway/registry/web-server
 #   trace_otlp_endpoints: AgentGateway、AgentRuntime、JiuwenSwarm 统一 tracing 配置
 #     （host:port 形式，不要带 http:// 前缀；支持多项主备）。空列表/缺省关闭各组件配置开关。
+#     JiuwenSwarm 侧同时同步 telemetry、Agent/Team observability 与 AgentServer 运行时轨迹
+#     （runtime_observability 的 enabled/exporter/endpoint）。
 #     取第一个地址注入全部组件（部署级主备）；主地址不可达时修改本列表后重新 up 切换。
 #     AgentRuntime（ADX）只支持 OTLP/HTTP：列表中的 4317（OTLP/gRPC 默认端口）
 #     会自动映射为同地址的 4318（OTLP/HTTP 默认端口），其他端口保持不变；

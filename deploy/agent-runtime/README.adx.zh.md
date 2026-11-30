@@ -193,6 +193,10 @@ adxlet 的 `execd_env`，覆盖沙箱内 Execd。
 
 - ADX 只支持 OTLP/HTTP：`4317` 会自动映射为同地址的 `4318`，其他端口原样保留。
   Collector 需要同时提供 `4317`（Gateway/Swarm 的 gRPC）与 `4318`（ADX 的 HTTP）。
+- Gateway/Swarm 侧的 AgentServer 运行时生命周期轨迹（顶层 `runtime_observability`）
+  也随这个开关联动：`scripts/agentos_trace.py` 与其它两个 observability 块一样改写
+  `enabled`/`exporter`/`endpoint`，指向同一个 gRPC collector；存量用户配置缺该块时
+  会先补块再写入。
 - 地址必须是沙箱内 Execd 可达的节点/Collector 地址；不要写 `127.0.0.1` 或
   `localhost`（它们在沙箱内指向沙箱自身）。
 - `trace_otlp_endpoints` 为空时三份 YAML 不写 `tracing`，此后新启动的 ADX

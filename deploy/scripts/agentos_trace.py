@@ -12,6 +12,7 @@ _ENDPOINT_PATTERN = re.compile(r"[A-Za-z0-9._:~-]+")
 _TELEMETRY_KEYS = ("enabled", "exporter", "endpoint", "protocol")
 _OBSERVABILITY_BLOCKS = ("team_observability:", "agent_observability:")
 _OBSERVABILITY_KEYS = ("enabled", "exporter", "endpoint")
+_RUNTIME_OBSERVABILITY = "runtime_observability:"
 
 
 class MissingTraceBlockError(ValueError):
@@ -89,6 +90,23 @@ def _rewrite_block(lines: list[str], header: str, keys: tuple[str, ...], values:
         lines[insert_at:insert_at] = inserts
 
 
+def _has_block(lines: list[str], header: str) -> bool:
+    return any(line.rstrip() == header for line in lines)
+
+
+def _ensure_block(lines: list[str], header: str) -> None:
+    """Append a top-level block behind ``telemetry`` when the config predates it.
+
+    AgentOS skips the startup template migration, so configs generated before
+    a block existed never gain it; the block itself is created here so the
+    regular key rewrite applies to new and existing configurations alike.
+    """
+    if _has_block(lines, header):
+        return
+    _, end = _block_bounds(lines, "telemetry:")
+    lines[end:end] = [f"{header}\n"]
+
+
 def apply_template(path: Path, *, endpoint: str) -> bool:
     """Rewrite existing tracing switches and OTLP gRPC settings in the template."""
     original = path.read_text(encoding="utf-8")
@@ -113,6 +131,9 @@ def apply_template(path: Path, *, endpoint: str) -> bool:
     else:
         for header in _OBSERVABILITY_BLOCKS:
             _rewrite_block(lines, header, _OBSERVABILITY_KEYS, obs_values)
+
+    _ensure_block(lines, _RUNTIME_OBSERVABILITY)
+    _rewrite_block(lines, _RUNTIME_OBSERVABILITY, _OBSERVABILITY_KEYS, obs_values)
 
     rendered = "".join(lines)
     if rendered == original:

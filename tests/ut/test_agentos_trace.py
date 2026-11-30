@@ -34,6 +34,11 @@ agent_observability:
   exporter: file                    # otlp_grpc / otlp_http / file
   endpoint: http://localhost:4317   # OTLP gRPC endpoint（file 模式不需要）
   service_name: jiuwenswarm-agent
+runtime_observability:
+  enabled: false                    # 仅接受 YAML 布尔 true
+  exporter: ""                      # 空 = 继承 telemetry
+  endpoint: ""
+  service_name: ""
 gateway:
   session_map_scope: per_chat_bot_user
 """
@@ -89,6 +94,50 @@ class AgentOSTraceTests(unittest.TestCase):
         self.assertEqual(reverted.count("  exporter: otlp_grpc  # otlp_grpc / otlp_http / file"), 2)
         self.assertEqual(reverted.count("  endpoint:  # OTLP gRPC endpoint"), 2)
 
+    def test_runtime_observability_follows_unified_switch(self):
+        rendered = self._apply("collector:4317")
+        self.assertIn("runtime_observability:\n  enabled: true  # 仅接受 YAML 布尔 true", rendered)
+        self.assertIn("  exporter: otlp_grpc  # 空 = 继承 telemetry", rendered)
+        self.assertIn("  endpoint: http://collector:4317\n  service_name:", rendered)
+        disabled = self._apply("")
+        self.assertIn("runtime_observability:\n  enabled: false  # 仅接受 YAML 布尔 true", disabled)
+        self.assertIn("  endpoint:\n  service_name:", disabled)
+
+    def test_missing_runtime_observability_block_is_inserted(self):
+        template = TEMPLATE.split("runtime_observability:")[0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.yaml"
+            path.write_text(template, encoding="utf-8")
+            agentos_trace.apply_template(path, endpoint="collector:4317")
+            rendered = path.read_text(encoding="utf-8")
+        self.assertIn(
+            "runtime_observability:\n  enabled: true\n  exporter: otlp_grpc\n  endpoint: http://collector:4317",
+            rendered,
+        )
+        self.assertLess(rendered.index("runtime_observability:"), rendered.index("team_observability:"))
+
+    def test_missing_runtime_observability_block_is_inserted_when_disabled(self):
+        template = TEMPLATE.split("runtime_observability:")[0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.yaml"
+            path.write_text(template, encoding="utf-8")
+            agentos_trace.apply_template(path, endpoint="")
+            rendered = path.read_text(encoding="utf-8")
+        self.assertIn(
+            "runtime_observability:\n  enabled: false\n  exporter: otlp_grpc\n  endpoint:",
+            rendered,
+        )
+
+    def test_sync_existing_users_gains_runtime_switch(self):
+        legacy = TEMPLATE.split("runtime_observability:")[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "alice/.jiuwenswarm/config/config.yaml"
+            path.parent.mkdir(parents=True)
+            path.write_text(legacy, encoding="utf-8")
+            self.assertEqual(agentos_trace.sync_users(root, endpoint="collector:4317"), (1, 0, 0))
+            self.assertIn("runtime_observability:\n  enabled: true", path.read_text(encoding="utf-8"))
+
     def test_incomplete_user_tracing_configs_are_skipped_without_writes(self):
         cases = (
             "models: {}\ngateway:\n  x: 1",
@@ -101,7 +150,7 @@ class AgentOSTraceTests(unittest.TestCase):
                     root = Path(directory)
                     path = root / "alice/.jiuwenswarm/config/config.yaml"
                     path.parent.mkdir(parents=True)
-                    path.write_text(original)
+                    path.write_text(original, encoding="utf-8")
                     before = path.stat().st_mtime_ns
                     errors = io.StringIO()
                     with contextlib.redirect_stderr(errors):
@@ -109,7 +158,7 @@ class AgentOSTraceTests(unittest.TestCase):
                     self.assertIn("WARNING: Skipping tracing sync", errors.getvalue())
                     self.assertIn(str(path), errors.getvalue())
                     self.assertIn("block not found", errors.getvalue())
-                    self.assertEqual(path.read_text(), original)
+                    self.assertEqual(path.read_text(encoding="utf-8"), original)
                     self.assertEqual(path.stat().st_mtime_ns, before)
 
     def test_sync_existing_users_preserves_incomplete_configs(self):
@@ -122,8 +171,8 @@ class AgentOSTraceTests(unittest.TestCase):
             good.write_text(TEMPLATE, encoding="utf-8")
             bad.write_text("models: {}\n", encoding="utf-8")
             self.assertEqual(agentos_trace.sync_users(root, endpoint="collector:4317"), (1, 0, 0))
-            self.assertIn("session_map_scope: per_chat_bot_user", good.read_text())
-            self.assertEqual(bad.read_text(), "models: {}\n")
+            self.assertIn("session_map_scope: per_chat_bot_user", good.read_text(encoding="utf-8"))
+            self.assertEqual(bad.read_text(encoding="utf-8"), "models: {}\n")
             self.assertEqual(agentos_trace.sync_users(root, endpoint="collector:4317"), (0, 1, 0))
 
     def test_sync_cli_succeeds_when_legacy_user_is_skipped(self):
@@ -170,7 +219,7 @@ class AgentOSTraceTests(unittest.TestCase):
             path.write_text("telemetry:\n  enabled: false\nobservability:\n  team:\n    enabled: false\n  agent:\n    enabled: false\n  exporter: file\n  endpoint: old:4317\n  redact_prompts: true\n", encoding="utf-8")
             for endpoint, enabled in (("collector:4317", "true"), ("", "false")):
                 agentos_trace.apply_template(path, endpoint=endpoint)
-                rendered = path.read_text()
+                rendered = path.read_text(encoding="utf-8")
                 self.assertEqual(rendered.count(f"    enabled: {enabled}"), 2)
                 self.assertIn("  exporter: otlp_grpc", rendered)
                 self.assertIn("  redact_prompts: true", rendered)
