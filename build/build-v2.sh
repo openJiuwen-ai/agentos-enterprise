@@ -3,7 +3,7 @@
 set -e
 
 # AgentOS b050 交付产物打包脚本。详细说明（产物清单/archive 结构/路径规则/重构要点/依赖）见 README-v2.zh.md。
-# daily/release 共用 OBS archive.tar.gz 获取 jiuwenswarm/agent-gateway/agent-dx/agent-protocol，client 包不区分架构（含全平台 jiuwenswarm_tui），server 包按 ${ARCH} 打。
+# daily/release 共用 OBS archive.tar.gz 获取 jiuwenswarm/agent-dx/agent-protocol，client 包不区分架构（含全平台 jiuwenswarm_tui），server 包按 ${ARCH} 打。
 # Conch 代码/脚本随 server 包保留；Conch 运行时产物（conch/stratovirt/virtiofsd/erofs-utils RPM、根级 oe2203*/erofs.ko）不进入 server 包。
 # EROFS 作为独立产物打入 server 包的 erofs/<variant>/erofs.ko；默认从 Agent-DX OBS erofs.tar.gz 获取。
 
@@ -25,6 +25,7 @@ JIUWENSWARM_ARCHIVE_ROOT=""     # jiuwenswarm archive.tar.gz 解压根目录（p
 JIUWENSWARM_DEPLOY_DIR=""       # selected application deployment scripts from the Swarm archive
 
 SELECTED_CORE_WHEEL=""
+SELECTED_AGENT_GATEWAY_WHEEL=""  # 拆仓 agent-gateway（独立 Gateway 包）wheel，参考 Core 依赖区版本化交付
 A4P_WHEELHOUSE=""
 
 AGENT_DX_BASE=""                # agent-dx archive 下载基址（configure_* 设置）
@@ -32,7 +33,6 @@ AGENT_DX_ARCHIVE_ROOT=""        # agent-dx archive.tar.gz 解压根目录（pack
 
 AGENT_GATEWAY_BASE=""           # agent-protocol archive 下载基址（configure_* 设置）
 AGENT_GATEWAY_ARCHIVE_ROOT=""    # agent-protocol archive.tar.gz 解压根目录（pack 取 wheel）
-AGENT_GATEWAY_WHL_ARCHIVE_ROOT="" # 拆仓 agent-gateway（独立 Gateway 包）archive.tar.gz 解压根目录（pack 取 wheel）
 
 CONCH_BASE=""                   # conch archive 下载基址（configure_* 设置）
 CONCH_ARCHIVE_ROOT=""           # conch archive.tar.gz 解压根目录（pack 取 rpm，沙箱模块）
@@ -59,8 +59,8 @@ Environment:
   A4P_BUILD_PYTHON       Python 3.11+ executable for A4P packaging (default: python3.11)
   OPENJIUWEN_VERSION     Core wheel version directory to download (required, e.g. 26.3.0.50)
   AGENT_CORE_BASE_URL    Core wheel download base (default: AgentOS OBS dependencies/agent-core)
-  AGENT_GATEWAY_PKG_BASE_URL  拆仓 agent-gateway wheel 的 OBS archive 下载基址
-                         （default: AgentOS OBS agent-gateway/package/<build_type>/<build_target>/last_successful_build）
+  GATEWAY_VERSION        拆仓 agent-gateway wheel 的版本（required，如 9.9.9）
+  GATEWAY_BASE_URL       agent-gateway wheel 下载基址（default: AgentOS OBS dependencies/agent-gateway）
 
 Examples:
   $(basename "$0") --build-type=daily --build-target=agentos_b050
@@ -319,39 +319,6 @@ build_agent_gateway() {
   fi
 }
 
-build_agent_gateway_whl() {
-  echo "==> build_agent_gateway_whl (${BUILD_TYPE})"
-
-  # 拆仓后的独立 agent-gateway 包（swarm whl 的 jiuwenswarm-gateway 入口转发
-  # agent_gateway.app_gateway:main）。与 build_agent_gateway 取的 agent-protocol/a2x_registry
-  # 是两个不同组件；本函数取 gateway 本体 wheel。OBS 路径与各 sibling 组件同构，
-  # 流水线路径不一致时用 AGENT_GATEWAY_PKG_BASE_URL 覆盖（同 AGENT_CORE_BASE_URL 先例）。
-  local timestamp tmp_dir archive_url base
-  timestamp="$(date +%Y%m%d%H%M%S)"
-  tmp_dir="${BUILD_DIR}/tmp_agent_gateway_whl_${timestamp}"
-  base="${AGENT_GATEWAY_PKG_BASE_URL:-https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-gateway/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build}"
-  archive_url="${base}/archive.tar.gz"
-
-  mkdir -p "${tmp_dir}"
-  download_file "${archive_url}" "${tmp_dir}/archive.tar.gz"
-
-  tar --atime-preserve -xzf "${tmp_dir}/archive.tar.gz" -C "${tmp_dir}"
-  rm -f "${tmp_dir}/archive.tar.gz"
-
-  # archive.tar.gz 含 archive/ 顶层目录
-  AGENT_GATEWAY_WHL_ARCHIVE_ROOT="${tmp_dir}"
-  if [[ -d "${tmp_dir}/archive" ]]; then
-    AGENT_GATEWAY_WHL_ARCHIVE_ROOT="${tmp_dir}/archive"
-  fi
-
-  # 校验 wheel 存在（平台无关，位于 archive 根目录；与 a2x_registry 同布局约定）
-  local -a gateway_wheels=("${AGENT_GATEWAY_WHL_ARCHIVE_ROOT}"/agent_gateway-*-py3-none-any.whl)
-  if [[ "${#gateway_wheels[@]}" -ne 1 || ! -f "${gateway_wheels[0]}" ]]; then
-    echo "error: expected exactly one agent_gateway wheel in ${AGENT_GATEWAY_WHL_ARCHIVE_ROOT}" >&2
-    return 1
-  fi
-}
-
 build_conch() {
   echo "==> build_conch (${BUILD_TYPE})"
 
@@ -449,6 +416,22 @@ prepare_core_wheel() {
   download_file "${core_base%/}/${OPENJIUWEN_VERSION}/dist/$(basename "${SELECTED_CORE_WHEEL}")" "${SELECTED_CORE_WHEEL}"
 }
 
+prepare_agent_gateway_wheel() {
+  SELECTED_AGENT_GATEWAY_WHEEL=""
+  if [[ -z "${GATEWAY_VERSION}" ]]; then
+    echo "error: GATEWAY_VERSION is required to download the agent-gateway wheel (e.g. 9.9.9)" >&2
+    return 1
+  fi
+  # 参考 Core 的依赖区版本化交付，但无 dist 层级：<base>/<GATEWAY_VERSION>/<wheel>。
+  # gateway 拆仓后 wheel 不随组件 archive（last_successful_build）获取，而是像 Core
+  # 一样按版本目录从 OBS dependencies 区取，由构建参数与 Swarm/Openjiuwen Core 显式配对。
+  local gateway_base
+  gateway_base="${GATEWAY_BASE_URL:-https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/agent-gateway}"
+  mkdir -p "${DOWNLOAD_DIR}/agent-gateway"
+  SELECTED_AGENT_GATEWAY_WHEEL="${DOWNLOAD_DIR}/agent-gateway/agent_gateway-${GATEWAY_VERSION}-py3-none-any.whl"
+  download_file "${gateway_base%/}/${GATEWAY_VERSION}/$(basename "${SELECTED_AGENT_GATEWAY_WHEEL}")" "${SELECTED_AGENT_GATEWAY_WHEEL}"
+}
+
 build_a4p_wheels() {
   local python_version
   local build_python="${A4P_BUILD_PYTHON:-python3.11}"
@@ -479,6 +462,7 @@ if sys.version_info < (3, 11):
 pack() {
   echo "==> pack"
   prepare_core_wheel || return 1
+  prepare_agent_gateway_wheel || return 1
   local -a a4p_wheels=("${A4P_WHEELHOUSE}"/a4p-*-py3-none-any.whl)
   [[ -n "${A4P_WHEELHOUSE}" && "${#a4p_wheels[@]}" -eq 1 && -f "${a4p_wheels[0]}" ]] || {
     echo "error: A4P wheelhouse is missing" >&2
@@ -532,18 +516,14 @@ pack() {
   if [[ -n "${SELECTED_CORE_WHEEL}" ]]; then
     cp -p "${SELECTED_CORE_WHEEL}" "${server_staging}/"
   fi
+  # 拆仓 agent-gateway（独立 Gateway 包）wheel：与 swarm/Core wheel 同级打入 server 包根目录，
+  # install 时随 jiuwenswarm 模块一并 --no-deps 安装（企业离线安装不解析 swarm whl 对
+  # agent-gateway 的 git 钉死依赖，发布包必须显式携带该 wheel）。
+  if [[ -n "${SELECTED_AGENT_GATEWAY_WHEEL}" ]]; then
+    cp -p "${SELECTED_AGENT_GATEWAY_WHEEL}" "${server_staging}/"
+  fi
   mkdir -p "${server_staging}/wheels/a4p"
   cp -p "${A4P_WHEELHOUSE}"/*.whl "${server_staging}/wheels/a4p/"
-
-  # 拆仓 agent-gateway（独立 Gateway 包）wheel：与 swarm/Core wheel 同级打入 server 包根目录，
-  # install 时随 jiuwenswarm 模块一并 --no-deps 安装（build_agent_gateway_whl 已校验存在，
-  # 此处再校验一次防御 archive 变更）。
-  local -a agent_gateway_wheels=("${AGENT_GATEWAY_WHL_ARCHIVE_ROOT}"/agent_gateway-*-py3-none-any.whl)
-  [[ "${#agent_gateway_wheels[@]}" -eq 1 && -f "${agent_gateway_wheels[0]}" ]] || {
-    echo "error: agent-gateway wheel missing from ${AGENT_GATEWAY_WHL_ARCHIVE_ROOT}" >&2
-    return 1
-  }
-  cp -p "${agent_gateway_wheels[0]}" "${server_staging}/"
 
   # agent-dx：平台相关整包 adx-release.tar.gz 从 agent-dx archive ${ARCH} 目录取（build_agent_dx 已校验），打入 server 包根目录与各 whl/rpm 同级
   cp -p "${AGENT_DX_ARCHIVE_ROOT}/${ARCH}/adx-release.tar.gz" "${server_staging}/"
@@ -618,7 +598,6 @@ collect_buildinfo() {
     "jiuwenswarm|${JIUWENSWARM_ARCHIVE_ROOT}"
     "agent-dx|${AGENT_DX_ARCHIVE_ROOT}"
     "agent-gateway|${AGENT_GATEWAY_ARCHIVE_ROOT}"
-    "agent-gateway-whl|${AGENT_GATEWAY_WHL_ARCHIVE_ROOT}"
     "conch|${CONCH_ARCHIVE_ROOT}"
     "credential-router|${CREDENTIAL_ROUTER_ARCHIVE_ROOT}"
     "etcd|${ETCD_ARCHIVE_ROOT}"
@@ -689,7 +668,6 @@ main() {
   build_etcd                           # 下载并校验固定版本 etcd，供部署离线安装
   build_agent_dx                       # 下载并解压 OBS archive.tar.gz（agent-dx adx-release.tar.gz）
   build_jiuwenswarm                    # 下载并解压 OBS archive.tar.gz（jiuwenswarm wheels + deploy）
-  build_agent_gateway_whl              # 下载并解压 OBS archive.tar.gz（拆仓后的独立 agent-gateway wheel）
   build_agent_gateway                  # 下载并解压 OBS archive.tar.gz（a2x_registry wheel）
   build_a4p_wheels                      # 构建 A4P 并下载目标架构的离线依赖
   build_conch                          # 下载并解压 OBS archive.tar.gz（conch 沙箱模块 rpm）
