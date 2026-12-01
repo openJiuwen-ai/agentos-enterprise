@@ -47,6 +47,9 @@ A4P 及其依赖由服务端包 `wheels/a4p/` 交付，其他依赖按发布包�
 版本目录。宿主 `agentos` UID/GID 写入 OCI 配置，需与 workspace 属主相符。
 默认 Supervisor AgentServer 使用节点上登记的 `agentos-supervisor:v1` 启动绑定，
 由目标节点提供启动器和本节点工具入口；该名称不触发 OCI 镜像拉取。
+Supervisor 的 `run_as_user/run_as_group` 均为 `agentos`，Execd 以该账号启动；
+启动绑定省略 `process.user`，AgentServer 直接继承相同的 UID/GID。
+该配置需要配套使用支持省略镜像启动 `user` 的 ADX；旧版会在解析节点配置时拒绝启动。
 默认工具沙箱镜像为
 `swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/tool-sandbox:latest`，可通过 `.env.custom` 的
 `TOOL_SANDBOX_IMAGE` 选择部署镜像。
