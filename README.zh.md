@@ -36,8 +36,8 @@ AgentOS Enterprise是 openJiuwen 体系的一站式 Agent 基础设施集成交�
 **方式一：下载发布包（推荐）**
 
 ```bash
-# x86_64（请替换为最新发布日期路径；aarch64 将 x86_64 改为 aarch64）
-wget https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agentos-enterprise/package/release/dist/20260715/x86_64/AgentOS-Server.tgz
+# x86_64（aarch64 将 x86_64 改为 aarch64）
+wget https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/package/release/agentos-26.3.0-B050/last_successful_build/x86_64/AgentOS-Server-x86_64.tgz
 ```
 
 **方式二：源码构建**
@@ -67,7 +67,7 @@ git add jiuwenswarm
 
 ```bash
 # 1. 解压安装包并安装系统依赖
-tar -xzf AgentOS-Server.tgz && cd AgentOS-Server
+tar -xzf AgentOS-Server-x86_64.tgz && cd AgentOS-Server
 bash deploy/install_deps.sh
 
 # 2. 配置集群拓扑：编辑 deploy/config.yaml，

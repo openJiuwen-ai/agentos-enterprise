@@ -36,8 +36,8 @@ AgentOS is a one-stop integration and delivery repository for the openJiuwen age
 **Option 1: Download a release package (recommended)**
 
 ```bash
-# x86_64 (replace with the latest release date path; for aarch64 change x86_64 to aarch64)
-wget https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agentos-enterprise/package/release/dist/20260715/x86_64/AgentOS-Server.tgz
+# x86_64 (for aarch64 change x86_64 to aarch64)
+wget https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/package/release/agentos-26.3.0-B050/last_successful_build/x86_64/AgentOS-Server-x86_64.tgz
 ```
 
 **Option 2: Build from source**
@@ -67,7 +67,7 @@ Single-machine deployment example (for multi-machine deployment see the [Deploym
 
 ```bash
 # 1. Extract the package and install system dependencies
-tar -xzf AgentOS-Server.tgz && cd AgentOS-Server
+tar -xzf AgentOS-Server-x86_64.tgz && cd AgentOS-Server
 bash deploy/install_deps.sh
 
 # 2. Configure the cluster topology: edit deploy/config.yaml and replace
