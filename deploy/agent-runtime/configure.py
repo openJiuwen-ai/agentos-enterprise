@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 def conch_module_enabled():
@@ -145,6 +146,7 @@ def deployment_context(document, variables):
         options.setdefault(key, value)
     if agentos:
         vip = variables.get("ADX_INGRESS_VIP", "127.0.0.1")
+        options.setdefault("advertise_host", vip)
         application = options.setdefault("agentos", {})
         application.setdefault("auth_enabled", True)
         application.setdefault("auth_service_url", f"http://{vip}:8090")
@@ -153,6 +155,7 @@ def deployment_context(document, variables):
             "A2X_REGISTRY_PORT", maximum=65535,
         )
         application.setdefault("registry", {}).setdefault("endpoint", f"http://{vip}:{port}")
+        application["registry"].setdefault("node", variables.get("ADX_NODE_IP", vip))
     runtime = settings.setdefault("runtime", {})
     for key, value in {
         "user": (variables.get("WORKSPACE_USER") or workspace.get("WORKSPACE_USER") or "agentos") if agentos else pwd.getpwuid(os.getuid()).pw_name,
@@ -196,6 +199,65 @@ def business_environment(settings):
     retained = _business_values(installed)
     retained.update({key: value for key, value in values.items() if value})
     return retained
+
+
+def gateway_template(settings):
+    """Render the Swarm deployment template shipped in the Server package.
+
+    The wheel's personal-workspace defaults are not AgentOS deployment defaults.
+    Regenerate the managed Gateway YAML from this template on every up; existing
+    user workspaces are migrated separately and keep their business settings.
+    """
+    import yaml
+
+    options = settings.get("gateway", {})
+    deploy = Path(__file__).resolve().parents[1]
+    template = Path(options.get("base_config") or
+                    deploy / "jiuwenswarm/conf/gateway-config.template.yaml")
+    if not template.is_file() and not options.get("base_config"):
+        # Source checkout layout; packaged installs use deploy/jiuwenswarm/conf.
+        template = deploy.parent / "jiuwenswarm/deploy/adx/conf/gateway-config.template.yaml"
+    values = business_environment(settings)
+    runtime = settings["runtime"]
+    application = options.get("agentos", {})
+    registry = application.get("registry", {})
+    vip = options.get("advertise_host", "127.0.0.1")
+    cluster_path = deploy / "config.yaml"
+    cluster = read_yaml(cluster_path).get("cluster", {}) if cluster_path.is_file() else {}
+    etcd_port = os.environ.get("ETCD_CLIENT_PORT", "32379")
+    defaults = {
+        "GATEWAY_SESSION_MAP_SCOPE": options.get("session_map_scope", "per_chat_bot_user"),
+        "CRON_STORE_BACKEND": "etcd",
+        "ETCD_ENDPOINTS": ",".join(f"http://{node}:{etcd_port}" for node in cluster.get("etcd_nodes", [])),
+        "AGENTOS_CODE_GRAPH_PROFILE": "off", "SSH_PORT": 2223,
+        "TOOL_SANDBOX_TYPE": "adx-environment", "TOOL_SANDBOX_ENABLE": True,
+        "TOOL_SANDBOX_EXECUTOR": runtime.get("tool_runtime", "runsc"),
+        "TOOL_SANDBOX_IMAGE": runtime.get("tool_image", ""),
+        "TOOL_SANDBOX_CPU": runtime.get("tool_cpu", 2000),
+        "TOOL_SANDBOX_MEMORY": runtime.get("tool_memory", 4096),
+        "TOOL_SANDBOX_USER": "", "TOOL_SANDBOX_GROUP": "",
+        "CONCH_TEMPLATE_NAME": "", "CONCH_SDK_CONFIG": "",
+        "AGENTOS_AUTH_SERVICE_URL": application.get("auth_service_url", f"http://{vip}:8090"),
+        "AGENTOS_AUTH_TIMEOUT": application.get("timeout", 10),
+    }
+    defaults.update({key: value for key, value in values.items() if value})
+    defaults.update({
+        "INGRESS_VIP": vip, "MASTER_NODE_IP": registry.get("node", vip),
+        "REGISTRY_PORT": urllib.parse.urlsplit(registry.get("endpoint", "http://localhost:4003")).port or 4003,
+        "ADX_INGRESS_URL": settings["ingress_url"], "ADX_TENANT": settings["tenant"],
+        "ADX_AGENTSERVER_IMAGE": runtime.get("agent_image", "agentos-supervisor:v1"),
+        "ADX_AGENTSERVER_RUNTIME": runtime.get("agent_runtime", "supervisor"),
+    })
+
+    def replace(match):
+        key = match.group(1)
+        if key not in defaults:
+            raise ValueError(f"Missing Gateway template variable: {key}")
+        value = defaults[key]
+        return str(value).lower() if isinstance(value, bool) else str(value)
+
+    rendered = re.sub(r"<<([A-Z][A-Z0-9_]*)>>", replace, template.read_text())
+    return yaml.safe_load(rendered)
 
 
 def _positive_env_int(values, name, *, maximum=None):
@@ -738,7 +800,9 @@ def preflight(settings):
     check_business(settings)
     validate_user_configs(settings)
     config = data_directory(settings) / "config/config.yaml"
-    if config.is_file():
+    if settings.get("profile", "standalone") == "agentos":
+        gateway_config(gateway_template(settings), settings, deployment_owned=True)
+    elif config.is_file():
         env_file = config.with_name(".env")
         migrate_tool_environment(gateway_config(read_yaml(config), settings, env_file, deployment_owned=True), env_file)
 
@@ -786,7 +850,12 @@ def configure(settings):
             write_yaml(config, read_yaml(options["base_config"]))
     env_file = data / "config/.env"
     custom = Path(settings.get("business_env_file") or Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom")
-    value = gateway_config(read_yaml(config), settings, env_file if env_file.exists() else custom,
+    if fresh or not env_file.exists():
+        # init_workspace seeds the wheel's personal defaults. Replace that seed
+        # before rendering so sample values cannot become deployment inputs.
+        write_private(env_file, custom.read_text() if custom.exists() else "")
+    source = gateway_template(settings) if settings.get("profile", "standalone") == "agentos" else read_yaml(config)
+    value = gateway_config(source, settings, env_file if env_file.exists() else custom,
                            deployment_owned=True)
     agentos = value["gateway"].setdefault("agentos", {})
     if settings.get("profile", "standalone") == "standalone":
@@ -806,8 +875,6 @@ def configure(settings):
     user_updates = validate_user_configs(settings, failures=failures)
     template = write_user_template(value, settings)
     settings.setdefault("gateway", {})["agentos"] = value["gateway"]["agentos"]
-    if fresh or not env_file.exists():
-        write_private(env_file, custom.read_text() if custom.exists() else "")
     migrate_python_environment(custom)
     update_environment(env_file, settings, service=True)
     # Prepare the dotenv seed for application workspace initialization.
