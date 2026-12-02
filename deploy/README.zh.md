@@ -59,7 +59,8 @@ deploy/
 │   ├── module.sh             # jiuwenswarm 钩子函数
 │   └── .env.custom           # jiuwenswarm 配置文件
 └── scripts/
-    └── config.py             # 集群配置解析与角色推导工具
+    ├── config.py             # 集群配置解析与角色推导工具
+    └── security_certs.py     # 请求认证证书校验 / 部署侧解密分发 / check 实现
 ```
 
 ## 架构设计
@@ -321,7 +322,8 @@ bash etcd.sh clean-yr-data
 | `up` | 按声明顺序部署全部应用组件（前置检查 etcd / redis 可达，不可达则提示先 `init`） |
 | `down` | 逆序停止全部应用组件（不动 etcd / redis） |
 | `status` | 一键查询各组件运行状态（只读探测，输出状态表 + 汇总计数；含 etcd + redis + 各模块；退出码：0=全 running/stopped，1=有 failed） |
-| `deinit` | 停 etcd + redis + 删 unit（委托 `etcd.sh down` / `redis.sh down`，保留数据） |
+| `check` / `preflight` | 只读部署校验，可重复执行且不修改系统状态。当前阶段只校验请求认证证书：`security.certificate_path` 开关、external 目录布局/权限、有效期、SAN（internal 需含节点 IP + sandboxd 配置的沙箱网桥 IP）、EKU、私钥匹配、证书链、解密可用性。开关为空时提示严格模式关闭并返回 0；证书缺失/非法时返回非零并定位检查项 |
+| `deinit` | 停 etcd + redis + 删 unit（委托 `etcd.sh down` / `redis.sh down`，保留数据）；结束清理明文证书副本 |
 | `uninstall` | 在本机卸载全部组件的 whl 包。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**：whl 包装在该解释器的 site-packages 下，卸载前请先恢复该环境（如 `export PATH=/opt/buildtools/python3.11/bin:$PATH`）；缺失时不回退其他解释器，所有卸载直接判失败并在结尾汇总告警（不中断、不误报全部成功） |
 | `restart` | 重启全部应用组件（先 down 再 up；不含 init/deinit） |
 | `migrate` | 数据迁移（须先于 `down` 执行）：从 `config.yaml` 的 `cluster_nodes` 取节点 → HRW 归属 → rsync 本节点归属用户到存储目录 → 写 etcd 归属记录（一次完成，幂等可重跑）。**须在新解压的安装包目录中执行，不可在 `~/.agentos/deploy` 持久化目录中执行**（原因见上文「数据迁移（migrate）」） |
@@ -332,7 +334,34 @@ bash etcd.sh clean-yr-data
 
 #### config.yaml（集群拓扑）
 
-配置文件：`deploy/config.yaml`。角色推导由 `scripts/config.py` 解析，支持 `local-ip`、`is-etcd-node`、`is-master-node`、`etcd-name`、`initial-cluster`、`etcd-advertise-ip`、`cluster-nodes`、`etcd-nodes`、`ingress-vip`、`all` 等子命令。
+配置文件：`deploy/config.yaml`。角色推导由 `scripts/config.py` 解析，支持 `local-ip`、`is-etcd-node`、`is-master-node`、`etcd-name`、`initial-cluster`、`etcd-advertise-ip`、`cluster-nodes`、`etcd-nodes`、`ingress-vip`、`effective-config`、`security-certificate-path`、`all` 等子命令。
+
+#### security（请求认证证书）
+
+`security` 段由 `agentos.sh` 统一读取，证书相关逻辑集中在 `scripts/security_certs.py`：
+
+```yaml
+security:
+  certificate_path: ""                # 非空=开启；空/缺省=关闭
+```
+
+- **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。
+- **证书来源**：manager 统一签发的 `/opt/agentos/deploy/external/`，目录结构 `ca.crt` + `public/`、`internal/`、`common/`（每个档位含 `server.crt`、`server.key`、`cert.json`）。本工具不生成/续签证书，只消费路径。
+- **档位与消费方**：`internal` 用于 ADX（agent-runtime）与 AFS；`common` 用于 etcd、Redis、workspace-storage 的 etcd 客户端。Execd / Runtime Control 无证书，不参与校验；jiuwenswarm/jiuwenbox/agent-gateway 不在本期证书路径校验范围。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
+- **部署侧解密**：三档私钥均为口令加密 PEM；`public`/`internal` 的 `cert.json` 存 CBB 密文口令（需 `agentos_certs`/CBB UDS），`common` 的 `cert.json` 存明文口令（manager 约定，供无工具链消费方，不依赖 CBB）。`prepare` 通过 `agentos_certs`（`AGENTOS_CERTS_PY` 或 `${AGENTOS_DEPLOY_DIR:-/root/.agentos/.agent-manager}/cbb/agentos_certs.py`）取口令，把 **0600 明文私钥** 原子写入受保护运行目录（默认 `/run/agentos/certs`，tmpfs），同时复制 `ca.crt`（0444）与 `server.crt`（0644）。明文不经过系统 `/tmp`，不记录口令。**明文私钥（无 `cert.json`）在严格模式下判失败**，不会静默放行。
+- **运行权限**：运行目录默认 `/run/agentos/certs`（tmpfs，`root:root 0700`）、私钥 `0600`。`prepare` 拒绝 symlink、非当前用户所有、group/world-writable 或非空但无本工具 manifest 的目录；`AGENTOS_CERT_RUNTIME_DIR` 指到 `/run`、`/dev/shm` 之外时会告警（明文可能跨重启保留）。当前 ADX/AFS/etcd/redis 原生进程均以 root 运行；若后续组件以非 root 运行，需部署侧调整 owner/专用组，不得放宽为 world-readable。
+- **组件路径契约**：`prepare` 生成 `${AGENTOS_CERT_RUNTIME_DIR}/material.env` 并由 `agentos.sh` 导出：
+  - `AGENTOS_CERT_CA`
+  - `AGENTOS_CERT_INTERNAL_{DIR,CERT,KEY}`
+  - `AGENTOS_CERT_COMMON_{DIR,CERT,KEY}`
+  - `AGENTOS_CERT_PROFILES`、`AGENTOS_CERT_NODE_IP`、`AGENTOS_CERT_SANDBOX_BRIDGE_IP`
+
+  `agent-runtime`/`afs`/`etcd.sh`/`redis.sh` 等部署脚本应直接读取这些路径，不再自行解密或解析 `cert.json`。
+- **SAN 契约**：`internal` 证书 SAN 必须包含节点 IP、`127.0.0.1` 与 sandboxd 配置的沙箱网桥 IP；`common` 至少包含节点 IP 与 `127.0.0.1`。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
+- **沙箱网桥 IP 来源**：代码不硬编码网桥地址，按优先级从现有部署信息推导：`AGENTOS_SANDBOX_BRIDGE_IP`（可选显式覆盖）→ `/etc/agentos/sandboxd/sandboxd.toml` 的 `[plugin.network] ip_range` → ADX 发布包 `etc/examples/sandboxd/sandboxd.toml` → 运行中的 `sandbox0` 网卡。internal 档位必需但无法确定时 `check`/`prepare` 失败并提示显式覆盖；`common`-only 部署不需要该地址。
+- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
+- **check 当前范围**：只做证书相关检查（开关、布局、权限、有效期、SAN、EKU、密钥强度、私钥匹配、证书链、解密可用性）。证书链校验兼容 OpenSSL 1.1.1/3.x（`-no-CAstore` 仅在 `openssl verify` 支持时传入）。`peers`/`trusted_node_certs`、ACL、workspace token、监听矩阵等检查项待对应组件开发完成后再接入。
+- **只读约束**：`check` 不创建/修改任何文件（含不写 `__pycache__`）；`prepare` 只写 `AGENTOS_CERT_RUNTIME_DIR`，且只复用空目录或带 `security_certs` manifest、runtime 指针一致的目录（允许 `certificate_path` 切换后复用；写材料前先写占位 manifest，半途失败后仍可重新 prepare/clean）；`clean` 只删除带 `security_certs` manifest 的目录，未知目录（含空目录）默认拒绝，`--force` 仅用于确认过的目录。
 
 #### workspace-storage
 

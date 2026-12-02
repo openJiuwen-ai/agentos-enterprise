@@ -38,6 +38,19 @@ cluster:
   # 统一入口虚拟 IP（抢占成功后启动 gateway/registry/web-server）
   ingress_virtual_ip: "127.0.0.1"
 
+# 请求认证（严格模式）开关：只配置证书路径，由 agentos.sh 统一读取。
+#   certificate_path 非空 = 开启：init/up 前必须完成证书校验与部署侧解密
+#     （/opt/agentos/deploy/external/ 的 ca.crt + public/internal/common），
+#     agentos.sh check 按严格模式校验；证书缺失/非法时 fail-closed。
+#   certificate_path 为空或缺省 = 关闭：跳过证书校验与准备（仅开发/隔离/受控
+#     维护窗口使用）。
+# 当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；
+# 各组件改造完成后改回推荐值 /opt/agentos/deploy/external/。
+# 严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
+# （从 /etc/agentos/sandboxd/sandboxd.toml 或运行中的 sandbox0 推导）。
+security:
+  certificate_path: ""
+
 # 非空时统一开启现有 tracing 开关并使用 OTLP gRPC；空列表关闭这些开关，修改后执行 up。
 # JiuwenSwarm 的演进、轨迹 UI 和调试采集继续遵循各自已有规则。
 # AgentGateway / JiuwenSwarm 使用 OTLP gRPC，ADX 使用 OTLP/HTTP（见上方 4317→4318 映射）。

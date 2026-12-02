@@ -211,6 +211,31 @@ def load_trace_endpoints(config_path: Path = DEFAULT_CONFIG_PATH) -> list:
     return [e.strip() for e in endpoints]
 
 
+def load_security_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict:
+    """读取顶层 security 段（请求认证 / 证书配置）。
+
+    security.certificate_path 是请求认证（严格模式）的总开关：
+      - 非空：开启，agentos.sh check/init/up 按严格模式校验并准备证书；
+      - 空或缺省：关闭（仅开发/隔离/受控维护窗口使用）。
+    当前阶段各组件 TLS 改造尚未完成，模板默认留空；组件改造完成后改回
+    /opt/agentos/deploy/external/。
+    """
+    data = load_full_config(config_path)
+    section = data.get("security")
+    if section is None:
+        section = {}
+    if not isinstance(section, dict):
+        raise ValueError(f"Invalid config: 'security' must be a mapping in {config_path}")
+    certificate_path = section.get("certificate_path", "")
+    # 空值归一：PyYAML 对裸键返回 None；内联解析器对裸键返回 {}。
+    # 两者都表示"未配置/关闭"，不能因解析器差异报 must be a string。
+    if certificate_path is None or certificate_path == {}:
+        certificate_path = ""
+    if not isinstance(certificate_path, str):
+        raise ValueError("Invalid config: 'security.certificate_path' must be a string")
+    return {"certificate_path": certificate_path.strip()}
+
+
 def get_local_ip() -> str:
     """获取本机 IP（与 agentos.sh 角色推导用的 IP 对齐）。
 
@@ -340,34 +365,47 @@ def _loopback_inventory(cluster: dict) -> bool:
         for value in addresses)
 
 
+def select_deploy_config(source: Path, destination: Path) -> Path:
+    """Return the config file init/up would consume, without modifying the system.
+
+    This mirrors the selection rules of prepare_deploy_config so read-only callers
+    (agentos.sh check) validate exactly the inventory a later init/up will use.
+    """
+    source, destination = source.resolve(), destination.resolve()
+    if source == destination or not source.exists():
+        return destination
+    if not destination.exists():
+        return source
+    incoming = source.read_text(encoding="utf-8")
+    current = destination.read_text(encoding="utf-8")
+    if incoming == current:
+        return destination
+    baseline = destination.with_name(".config.yaml.last-sync")
+    if baseline.exists():
+        previous = baseline.read_text(encoding="utf-8")
+        if current == previous:
+            return source
+        if incoming != previous:
+            raise ValueError(f"Deployment configs changed on both sides: {source} and {destination}; "
+                             "reconcile these files before init/up/restart")
+        return destination
+    if _loopback_inventory(load_config(destination)):
+        return source
+    if not _loopback_inventory(load_config(source)):
+        raise ValueError(f"Deployment configs differ without an install baseline: {source} and {destination}; "
+                         "reconcile these files before init/up/restart")
+    return destination
+
+
 def prepare_deploy_config(source: Path, destination: Path, local_ips: str, requested_ip: str = "") -> str:
     """Reconcile edits since install before any service consumes the inventory."""
     source, destination = source.resolve(), destination.resolve()
     baseline = destination.with_name(".config.yaml.last-sync")
-    selected = destination
     if source == destination or not source.exists():
         return select_adx_node_ip(load_config(destination), local_ips, requested_ip)
-    incoming = source.read_text(encoding="utf-8")
-    if not destination.exists():
-        selected = source
-    else:
-        current = destination.read_text(encoding="utf-8")
-        if incoming == current:
-            pass
-        elif baseline.exists():
-            previous = baseline.read_text(encoding="utf-8")
-            if current == previous:
-                selected = source
-            elif incoming != previous:
-                raise ValueError(f"Deployment configs changed on both sides: {source} and {destination}; "
-                                 "reconcile these files before init/up/restart")
-        elif _loopback_inventory(load_config(destination)):
-            selected = source
-        elif not _loopback_inventory(load_config(source)):
-            raise ValueError(f"Deployment configs differ without an install baseline: {source} and {destination}; "
-                             "reconcile these files before init/up/restart")
+    selected = select_deploy_config(source, destination)
     node_ip = select_adx_node_ip(load_config(selected), local_ips, requested_ip)
-    content = incoming if selected == source else current
+    content = selected.read_text(encoding="utf-8")
     peer = destination if selected == source else source
     if not peer.exists() or peer.read_text(encoding="utf-8") != content:
         _write_config_atomic(peer, content)
@@ -471,6 +509,15 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     prepare = sub.add_parser("prepare", help="Reconcile deployment configs and validate this node before startup")
     prepare.add_argument("--destination", type=Path, default=DEFAULT_CONFIG_PATH)
+    effective = sub.add_parser(
+        "effective-config",
+        help="Print the config file init/up would consume, without modifying any file",
+    )
+    effective.add_argument("--destination", type=Path, default=DEFAULT_CONFIG_PATH)
+    sub.add_parser(
+        "security-certificate-path",
+        help="Print security.certificate_path (empty means request authentication is disabled)",
+    )
     sub.add_parser("adx-node-ip", help="Select a configured node IP from local interfaces")
     sub.add_parser("local-ip", help="Print local IP")
     sub.add_parser("is-etcd-node", help="Exit 0 if local IP is in etcd_nodes")
@@ -493,6 +540,12 @@ def main():
     args = parser.parse_args()
     if args.cmd == "prepare":
         _LOGGER.info(prepare_deploy_config(Path(args.config), args.destination, args.local_ips, args.ip))
+        return
+    if args.cmd == "effective-config":
+        _LOGGER.info(str(select_deploy_config(Path(args.config), args.destination)))
+        return
+    if args.cmd == "security-certificate-path":
+        _LOGGER.info(load_security_config(Path(args.config))["certificate_path"])
         return
     cluster = load_config(Path(args.config))
     if args.cmd == "adx-node-ip":

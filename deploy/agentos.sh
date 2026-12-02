@@ -168,6 +168,106 @@ _validate_bind_ip() {
     export BIND_IP
 }
 
+# ===== 请求认证 / 证书（security.certificate_path）=====
+# 证书路径解析、校验、解密与分发全部收敛在 scripts/security_certs.py：
+#   - 本脚本只读取开关、在 init/up 前准备 0600 明文副本、在 deinit/uninstall 后清理；
+#   - 证书档位按最终 MODULES 推导：agent-runtime/afs -> internal，etcd/redis/
+#     workspace-storage -> common；Execd/Runtime Control 无证书，jiuwenswarm/
+#     jiuwenbox/agent-gateway 不在本期证书路径校验范围。
+#   - 组件的消费契约是 ${AGENTOS_CERT_RUNTIME_DIR}/material.env（prepare 生成并导出）。
+_security_config_path() {
+    local source="${SCRIPT_DIR}/config.yaml"
+    local destination="${HOME:-/root}/.agentos/deploy/config.yaml"
+    python3 -B "${SCRIPT_DIR}/scripts/config.py" --config "${source}" \
+        effective-config --destination "${destination}"
+}
+
+_security_certificate_path() {
+    python3 -B "${SCRIPT_DIR}/scripts/config.py" --config "$1" security-certificate-path
+}
+
+# check 的 --ip 必须按"本次实际会消费的配置"校验；不能用 install 时持久化的旧配置，
+# 否则安装后只改包内 config.yaml 再 --ip check 会被误拒。
+_validate_check_bind_ip() {
+    [ -z "${BIND_IP}" ] && return 0
+    local config local_ips
+    config=$(_security_config_path) \
+        || error "Cannot resolve the effective deployment config for check"
+    local_ips="$(_get_local_ips || true)"
+    BIND_IP=$(python3 -B "${SCRIPT_DIR}/scripts/config.py" --config "${config}" \
+        --local-ips "${local_ips}" --ip "${BIND_IP}" adx-node-ip) \
+        || error "Requested --ip is not a valid local node address for ${config}"
+    export BIND_IP
+}
+
+_security_cert_helper() {
+    local cmd="$1"
+    shift
+    # -B：check 只读，不写 __pycache__（脚本自身也会设置 sys.dont_write_bytecode）。
+    python3 -B "${SCRIPT_DIR}/scripts/security_certs.py" "${cmd}" "$@"
+}
+
+# init/up 前完成证书校验与部署侧解密（证书必须前置，不支持懒加载）。
+_prepare_security_certs() {
+    local config cert_path modules_arg
+    local -a node_args=() local_args=()
+    config=$(_security_config_path) \
+        || error "Cannot resolve the effective deployment config for certificate preparation"
+    cert_path=$(_security_certificate_path "${config}") \
+        || error "Cannot read security.certificate_path from ${config}"
+    if [ -z "${cert_path}" ]; then
+        info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
+        return 0
+    fi
+    modules_arg="${MODULES[*]}"
+    [ -n "${BIND_IP}" ] && node_args=(--node-ip "${BIND_IP}")
+    # _get_local_ips 在无可用地址时返回非零；裸赋值不能让它触发 errexit。
+    local_args=(--local-ips "$(_get_local_ips || true)")
+    info "Preparing request-authentication certificates from ${cert_path} (modules: ${modules_arg})"
+    # 档位由 security_certs.py 按 MODULES 推导；无证书消费模块时它会显式告警，
+    # 避免在调用侧传空 --profiles 导致"未校验任何档位却返回 0"。
+    _security_cert_helper prepare --config "${config}" "${node_args[@]}" "${local_args[@]}" \
+        --modules "${modules_arg}" \
+        --runtime-dir "${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}" \
+        || error "Certificate preparation failed; refusing to start (fail-closed)"
+    _security_export_material
+}
+
+# 导出 material.env（只有路径，无密钥内容），供模块钩子/子进程读取。
+_security_export_material() {
+    local runtime_dir="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+    local env_file="${runtime_dir}/material.env"
+    [ -f "${env_file}" ] || return 0
+    set -a
+    # shellcheck source=/dev/null
+    . "${env_file}"
+    set +a
+    export AGENTOS_CERT_RUNTIME_DIR
+}
+
+# deinit/uninstall 后删除明文副本（down 不删：etcd/redis 仍可能在用 common 证书）。
+_cleanup_security_certs() {
+    local runtime_dir="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+    [ -d "${runtime_dir}" ] || return 0
+    info "Removing prepared certificate material: ${runtime_dir}"
+    _security_cert_helper clean --runtime-dir "${runtime_dir}" \
+        || warning "Failed to clean ${runtime_dir}; remove it manually"
+}
+
+# 运行目录同时包含 common（etcd/redis/workspace）与 internal（ADX/AFS）明文证书。
+# uninstall 默认不停止任何服务，只有确认所有证书消费服务都已停止才允许清理；
+# 正常流程应为 down → deinit → uninstall。
+_security_cert_consumers_running() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    local service
+    for service in         agentos-etcd         agentos-redis         agentos-workspace         agentos-adx         agentos-adx-node         agentos-adx-ingress         agentos-sandboxd         agentos-afs-meta         agentos-afs-node; do
+        if systemctl is-active --quiet "${service}" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ===== 加载所有模块 =====
 load_modules() {
     local mod
@@ -296,22 +396,28 @@ run_hooks() {
 CMD=""
 EXTRA_ARGS=()
 
+# 只有第一个命令位置识别命令；create-user 的用户名等位置参数不能再被当作命令
+# （例如 `create-user check` 必须保留 check 作为用户名）。
+_take_command() {
+    local token="$1"
+    if [ -n "${CMD}" ]; then
+        EXTRA_ARGS+=("${token}")
+        return 0
+    fi
+    case "${token}" in
+        check|preflight) CMD="check" ;;
+        *)               CMD="${token}" ;;
+    esac
+}
+
 parse_args() {
     local i=0
     local args=("$@")
 
     while [ $i -lt ${#args[@]} ]; do
         case "${args[$i]}" in
-            up|down|restart|install|uninstall|init|deinit|status)
-                CMD="${args[$i]}"
-                i=$((i+1))
-                ;;
-            create-user)
-                CMD="create-user"
-                i=$((i+1))
-                ;;
-            migrate)
-                CMD="migrate"
+            up|down|restart|install|uninstall|init|deinit|status|check|preflight|create-user|migrate)
+                _take_command "${args[$i]}"
                 i=$((i+1))
                 ;;
             --ip)
@@ -333,7 +439,7 @@ parse_args() {
     done
 
     if [ -z "${CMD}" ]; then
-        error "Command not specified! Use 'install', 'init', 'up', 'down', 'status', 'deinit', 'uninstall', 'restart', 'create-user' or 'migrate'"
+        error "Command not specified! Use 'install', 'init', 'up', 'down', 'status', 'check', 'deinit', 'uninstall', 'restart', 'create-user' or 'migrate'"
     fi
 }
 
@@ -609,6 +715,7 @@ deploy_up() {
     info "Starting full deployment (up)"
     _prepare_node_config
     info "Deployment node IP: ${BIND_IP}"
+    _prepare_security_certs
     ensure_agentos_user
     ensure_etcd_ready
     ensure_redis_ready
@@ -634,6 +741,7 @@ deploy_init() {
     echo ""
     info "Initializing etcd + redis (bootstrap)"
     _prepare_node_config
+    _prepare_security_certs
     [ -r "${ETCD_SH}" ] || error "etcd script not found or not readable: ${ETCD_SH}"
     bash "${ETCD_SH}" up || error "etcd init failed"
     [ -r "${REDIS_SH}" ] || error "redis script not found or not readable: ${REDIS_SH}"
@@ -651,6 +759,13 @@ deploy_deinit() {
     bash "${REDIS_SH}" down || error "redis deinit failed"
     [ -r "${ETCD_SH}" ] || error "etcd script not found or not readable: ${ETCD_SH}"
     bash "${ETCD_SH}" down || error "etcd deinit failed"
+    # deinit 只停 etcd/redis；ADX/AFS/workspace 仍可能由 systemd 运行并持有
+    # internal/common 明文证书。正常流程应先 down，未停止时保留材料。
+    if _security_cert_consumers_running; then
+        warning "certificate-consuming application services are still running; keeping prepared certificate material (run './agentos.sh down' first)"
+    else
+        _cleanup_security_certs
+    fi
     success "etcd + redis deinit completed"
 }
 
@@ -670,6 +785,33 @@ deploy_restart() {
     deploy_down
     echo ""
     deploy_up
+}
+
+# ===== check/preflight: 可重复的只读部署校验 =====
+# 当前阶段只实现证书相关项（security.certificate_path / 证书布局 / 有效期 /
+# SAN / EKU / 私钥匹配 / 证书链 / 解密可用性）；ACL、workspace token、监听矩阵
+# 等项待对应组件开发完成后再接入。校验入口不修改系统状态。
+deploy_check() {
+    echo ""
+    info "Checking request-authentication certificates (read-only)"
+    local config cert_path modules_arg
+    local -a node_args=() local_args=()
+    config=$(_security_config_path) \
+        || error "Cannot resolve the effective deployment config for check"
+    cert_path=$(_security_certificate_path "${config}") \
+        || error "Cannot read security.certificate_path from ${config}"
+    if [ -z "${cert_path}" ]; then
+        warning "security.certificate_path is empty; request authentication (strict mode) is disabled"
+        info "Set security.certificate_path (recommended: /opt/agentos/deploy/external/) to enable certificate checks"
+        return 0
+    fi
+    modules_arg="${MODULES[*]}"
+    [ -n "${BIND_IP}" ] && node_args=(--node-ip "${BIND_IP}")
+    local_args=(--local-ips "$(_get_local_ips || true)")
+    _security_cert_helper check --config "${config}" "${node_args[@]}" "${local_args[@]}" \
+        --modules "${modules_arg}" \
+        || error "Security certificate check failed"
+    success "Security certificate check passed"
 }
 
 deploy_install() {
@@ -710,6 +852,11 @@ deploy_uninstall() {
         if systemctl is-active --quiet agentos-redis 2>/dev/null; then
             warning "agentos-redis is still running; run './agentos.sh deinit' to stop it (data preserved)"
         fi
+    fi
+    if _security_cert_consumers_running; then
+        warning "certificate-consuming services are still running; keeping prepared certificate material (run './agentos.sh down' and './agentos.sh deinit' first)"
+    else
+        _cleanup_security_certs
     fi
     _print_summary uninstall
 }
@@ -1023,6 +1170,13 @@ Commands (Required):
               缺失时模块卸载失败会被记录并在结尾汇总告警（不中断、不误报全部成功），
               卸载前建议先 export PATH=<python3.11 的 bin 目录>:$PATH
   status      查询全部组件运行状态（只读探测，不启停服务；含 etcd + redis + MODULES）
+  check       只读部署校验，可重复执行且不修改系统状态。当前阶段只校验请求认证
+              证书：security.certificate_path 开关、external 目录布局、有效期、
+              SAN（internal 需含节点 IP + 沙箱网桥 IP）、EKU、私钥匹配、证书链、
+              解密可用性。开关为空时提示严格模式关闭并返回 0。
+              待 peers/trusted_node_certs、ACL、workspace token、监听矩阵等组件
+              开发完成后再接入其余检查项。
+  preflight   check 的别名
   restart     重启全部应用组件（先 down 再 up；不含 init/deinit）
   migrate     数据迁移（须先于 down 执行，且必须在新安装包目录中执行）
               从 config.yaml 的 cluster_nodes 取节点 → HRW 归属
@@ -1051,6 +1205,14 @@ etcd / redis 数据清理（独立操作，需交互确认；-y 跳过确认）:
   适用场景: 拓扑变更（增减节点）、数据损坏修复、全新 re-bootstrap
 
 Config:
+  security    deploy/config.yaml 的 security.certificate_path 是请求认证（严格模式）
+              开关：非空=开启，空/缺省=关闭。开启时 init/up 在启动任何组件前完成
+              证书校验与部署侧解密（agentos_certs/CBB 解口令），把 0600 明文副本
+              落到 AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）并生成
+              material.env；证书缺失/非法时 fail-closed 拒绝启动。deinit/uninstall
+              结束时清理明文副本。当前组件 TLS 改造未完成，模板默认留空。
+              严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
+              （从 sandboxd.toml 或运行中的 sandbox0 推导）。
   storage      存储后端二选一: AGENTOS_STORAGE_BACKEND=autofs-nfs / afs
               （默认 autofs-nfs=交付基线；切到 AFS 需显式 AGENTOS_STORAGE_BACKEND=afs）
               autofs-nfs — workspace-storage（NFS + autofs；deploy/workspace-storage/workspace_storage.conf:
@@ -1149,6 +1311,10 @@ Examples:
   # 指定本机 IP 迁移（多网卡环境）
   ./agentos.sh --ip 192.168.1.1 migrate
 
+  # 12. 部署前/后只读校验请求认证证书（security.certificate_path 非空时生效）
+  ./agentos.sh check
+  ./agentos.sh --ip 192.168.1.1 preflight
+
 扩展模块:
   新增组件只需两步:
   1. 在 deploy/ 下新建 <module>/ 目录，放入 module.sh（实现 <module>_up/down/install/uninstall/status 钩子）
@@ -1177,6 +1343,7 @@ main() {
     parse_args "$@"
     case "${CMD}" in
         init|up|restart) ;; # Reconcile the inventory before validating --ip.
+        check) if [ -n "${BIND_IP}" ]; then _validate_check_bind_ip; fi ;;
         *) _validate_bind_ip ;;
     esac
     [ -n "${BIND_IP}" ] && info "BIND_IP=${BIND_IP}"
@@ -1184,6 +1351,9 @@ main() {
         create-user)
             # create-user 不依赖任何部署模块，无需 load_modules
             deploy_create_user ;;
+        check)
+            # check 只读：不 load_modules，不触发模块钩子
+            deploy_check ;;
         migrate)
             load_modules
             deploy_migrate ;;
