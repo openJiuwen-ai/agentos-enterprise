@@ -54,8 +54,8 @@ service_overrides:
           supervisor:
             policy:
               process:
-                run_as_user: root
-                run_as_group: root
+                run_as_user: agentos
+                run_as_group: agentos
               namespace:
                 user: false
             images:
@@ -69,7 +69,6 @@ service_overrides:
                   - --port
                   - '18092'
                   cwd: /home/agentos
-                  user: agentos
           conch:
             images:
               agentos-tools:v1:
