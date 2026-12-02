@@ -145,6 +145,9 @@ def deployment_context(document, variables):
     }.items():
         options.setdefault(key, value)
     if agentos:
+        persistent_config = Path.home() / ".agentos/deploy/config.yaml"
+        settings.setdefault("cluster_config", variables.get("ADX_CLUSTER_CONFIG") or str(
+            persistent_config if persistent_config.is_file() else deploy / "config.yaml"))
         vip = variables.get("ADX_INGRESS_VIP", "127.0.0.1")
         options.setdefault("advertise_host", vip)
         application = options.setdefault("agentos", {})
@@ -208,27 +211,30 @@ def gateway_template(settings):
     Regenerate the managed Gateway YAML from this template on every up; existing
     user workspaces are migrated separately and keep their business settings.
     """
-    import yaml
-
     options = settings.get("gateway", {})
     deploy = Path(__file__).resolve().parents[1]
-    template = Path(options.get("base_config") or
-                    deploy / "jiuwenswarm/conf/gateway-config.template.yaml")
-    if not template.is_file() and not options.get("base_config"):
+    if options.get("base_config"):
+        # Explicit base_config is already YAML, including any literal <<text>>.
+        return validate_gateway_cron(read_yaml(options["base_config"]))
+    template = deploy / "jiuwenswarm/conf/gateway-config.template.yaml"
+    if not template.is_file():
         # Source checkout layout; packaged installs use deploy/jiuwenswarm/conf.
         template = deploy.parent / "jiuwenswarm/deploy/adx/conf/gateway-config.template.yaml"
+    if not template.is_file():
+        raise ValueError(f"Gateway deployment template is missing: {template}; "
+                         "use the Server deployment package or initialize the Swarm submodule")
     values = business_environment(settings)
     runtime = settings["runtime"]
     application = options.get("agentos", {})
     registry = application.get("registry", {})
     vip = options.get("advertise_host", "127.0.0.1")
-    cluster_path = deploy / "config.yaml"
-    cluster = read_yaml(cluster_path).get("cluster", {}) if cluster_path.is_file() else {}
+    cluster_path = Path(settings.get("cluster_config") or deploy / "config.yaml")
+    cluster = (read_yaml(cluster_path).get("cluster") or {}) if cluster_path.is_file() else {}
     etcd_port = os.environ.get("ETCD_CLIENT_PORT", "32379")
     defaults = {
         "GATEWAY_SESSION_MAP_SCOPE": options.get("session_map_scope", "per_chat_bot_user"),
         "CRON_STORE_BACKEND": "etcd",
-        "ETCD_ENDPOINTS": ",".join(f"http://{node}:{etcd_port}" for node in cluster.get("etcd_nodes", [])),
+        "ETCD_ENDPOINTS": ",".join(f"http://{node}:{etcd_port}" for node in (cluster.get("etcd_nodes") or [])),
         "AGENTOS_CODE_GRAPH_PROFILE": "off", "SSH_PORT": 2223,
         "TOOL_SANDBOX_TYPE": "adx-environment", "TOOL_SANDBOX_ENABLE": True,
         "TOOL_SANDBOX_EXECUTOR": runtime.get("tool_runtime", "runsc"),
@@ -249,15 +255,53 @@ def gateway_template(settings):
         "ADX_AGENTSERVER_RUNTIME": runtime.get("agent_runtime", "supervisor"),
     })
 
-    def replace(match):
-        key = match.group(1)
+    def lookup(key):
         if key not in defaults:
             raise ValueError(f"Missing Gateway template variable: {key}")
-        value = defaults[key]
-        return str(value).lower() if isinstance(value, bool) else str(value)
+        return defaults[key]
 
-    rendered = re.sub(r"<<([A-Z][A-Z0-9_]*)>>", replace, template.read_text())
-    return yaml.safe_load(rendered)
+    numeric = {"SSH_PORT": int, "TOOL_SANDBOX_CPU": int, "TOOL_SANDBOX_MEMORY": int,
+               "AGENTOS_AUTH_TIMEOUT": float}
+
+    def replace(value):
+        if isinstance(value, dict):
+            return {key: replace(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [replace(item) for item in value]
+        if not isinstance(value, str):
+            return value
+        whole = re.fullmatch(r"<<([A-Z][A-Z0-9_]*)>>", value)
+        if whole:
+            key = whole.group(1)
+            item = lookup(key)
+            if key in numeric:
+                try:
+                    return numeric[key](item)
+                except (ValueError, TypeError):
+                    raise ValueError(f"Invalid numeric Gateway template variable: {key}") from None
+            if key == "TOOL_SANDBOX_ENABLE":
+                boolean = str(item).lower()
+                if boolean not in ("true", "false", "yes", "no", "on", "off"):
+                    raise ValueError("TOOL_SANDBOX_ENABLE must be a boolean")
+                return boolean in ("true", "yes", "on")
+            return str(item)
+        return re.sub(r"<<([A-Z][A-Z0-9_]*)>>", lambda match: str(lookup(match.group(1))), value)
+
+    # Replace parsed scalar values, so quotes, newlines and YAML-like strings
+    # from dotenv cannot change the document structure or its field types.
+    return validate_gateway_cron(replace(read_yaml(template)))
+
+
+def validate_gateway_cron(config):
+    cron = (config.get("gateway") or {}).get("cron") or {}
+    if str(cron.get("store_backend") or "").strip().lower() == "etcd":
+        endpoints = cron.get("etcd_endpoints") or []
+        if isinstance(endpoints, str):
+            endpoints = endpoints.split(",")
+        if not any(str(endpoint).strip() for endpoint in endpoints):
+            raise ValueError("gateway.cron.store_backend=etcd requires etcd_endpoints; "
+                             "set ETCD_ENDPOINTS or configure cluster.etcd_nodes")
+    return config
 
 
 def _positive_env_int(values, name, *, maximum=None):
@@ -850,11 +894,13 @@ def configure(settings):
             write_yaml(config, read_yaml(options["base_config"]))
     env_file = data / "config/.env"
     custom = Path(settings.get("business_env_file") or Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom")
-    if fresh or not env_file.exists():
+    initialize_env = fresh or not env_file.exists()
+    agentos_profile = settings.get("profile", "standalone") == "agentos"
+    if agentos_profile and initialize_env:
         # init_workspace seeds the wheel's personal defaults. Replace that seed
         # before rendering so sample values cannot become deployment inputs.
         write_private(env_file, custom.read_text() if custom.exists() else "")
-    source = gateway_template(settings) if settings.get("profile", "standalone") == "agentos" else read_yaml(config)
+    source = gateway_template(settings) if agentos_profile else read_yaml(config)
     value = gateway_config(source, settings, env_file if env_file.exists() else custom,
                            deployment_owned=True)
     agentos = value["gateway"].setdefault("agentos", {})
@@ -869,12 +915,14 @@ def configure(settings):
     value["gateway"]["adx"].pop("workspace_config_template", None)
     write_yaml(config, value)
     if settings.get("profile", "standalone") == "agentos":
-        apply_deployment_tracing(config, Path(__file__).resolve().parents[1] / "config.yaml",
+        apply_deployment_tracing(config, Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml"),
                                  users_root=Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users")))
         value = read_yaml(config)
     user_updates = validate_user_configs(settings, failures=failures)
     template = write_user_template(value, settings)
     settings.setdefault("gateway", {})["agentos"] = value["gateway"]["agentos"]
+    if not agentos_profile and initialize_env:
+        write_private(env_file, custom.read_text() if custom.exists() else "")
     migrate_python_environment(custom)
     update_environment(env_file, settings, service=True)
     # Prepare the dotenv seed for application workspace initialization.

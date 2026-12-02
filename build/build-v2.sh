@@ -536,6 +536,10 @@ pack() {
   done
 
   cp -a "${DEPLOY_DIR}/." "${server_staging}/deploy/"
+  [[ -s "${JIUWENSWARM_DEPLOY_DIR:-}/conf/gateway-config.template.yaml" ]] || {
+    echo "error: Swarm deploy artifact is missing conf/gateway-config.template.yaml" >&2
+    return 1
+  }
   [[ -f "${JIUWENSWARM_DEPLOY_DIR:-}/deploy.sh" && -f "${JIUWENSWARM_DEPLOY_DIR:-}/gateway_handler.sh" && -f "${JIUWENSWARM_DEPLOY_DIR:-}/web_handler.sh" ]] \
     && { grep -q -- 'agentos_handler.sh' "${JIUWENSWARM_DEPLOY_DIR}/deploy.sh" \
         || grep -q -- '--require-adx-router' "${JIUWENSWARM_DEPLOY_DIR}/gateway_handler.sh"; } || {
