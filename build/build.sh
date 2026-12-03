@@ -561,6 +561,10 @@ pack() {
   rm -rf "${server_staging}"/oe2203*
   local swarm_deploy_source="${DOWNLOAD_DIR}/jiuwenswarm_src/deploy/adx"
   [[ -d "${swarm_deploy_source}" ]] || swarm_deploy_source="${DOWNLOAD_DIR}/jiuwenswarm_src/deploy/yuanrong"
+  [[ -s "${swarm_deploy_source}/conf/gateway-config.template.yaml" ]] || {
+    echo "error: Swarm deploy source is missing conf/gateway-config.template.yaml" >&2
+    return 1
+  }
   cp -a "${swarm_deploy_source}/." "${server_staging}/deploy/jiuwenswarm/"
 
   local client_tgz="${BUILD_DIR}/AgentOS-Client.tgz"
