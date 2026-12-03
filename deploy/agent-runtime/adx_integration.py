@@ -752,6 +752,8 @@ def _persist_redis_ca(config_dir, source):
 def prepare_environment(config_path, output, node_ip, python, config_dir, *, sandbox_bridge, redis_host=None):
     config = read_yaml(config_path)
     values = deployment_variables(config, node_ip, python, config_dir)
+    # Carry the inventory selected by the launcher to all configuration consumers.
+    values["ADX_CLUSTER_CONFIG"] = str(Path(config_path).resolve())
     settings = application_settings(values)
     if not Path(settings["token_file"]).is_file():
         raise ValueError("business credential is missing; run Master up and verify the deployment SSH connection")
