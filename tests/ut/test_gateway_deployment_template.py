@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """AgentOS uses deployment defaults rather than the personal wheel template."""
 import importlib.util
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -45,13 +45,14 @@ sandbox:
   conch_sdk_config: "<<CONCH_SDK_CONFIG>>"
 """)
     (package / "config.yaml").write_text(
-        "cluster:\n  etcd_nodes: [192.168.77.10, 192.168.77.11]\n  master_nodes: [192.168.77.10]\n")
+        "cluster:\n  etcd_nodes: [gateway.example.test, worker.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n")
     monkeypatch.setattr(deploy, "__file__", str(package / "agent-runtime/configure.py"))
     monkeypatch.setenv("HOME", str(tmp_path / "operator"))
     monkeypatch.setenv("ETCD_CLIENT_PORT", "32379")
     settings = deploy.deployment_context({}, {
-        "ADX_CONFIG_DIR": str(tmp_path / "adx"), "ADX_INGRESS_VIP": "192.168.77.10",
-        "ADX_NODE_IP": "192.168.77.11", "A2X_REGISTRY_PORT": "4503",
+        "ADX_CONFIG_DIR": str(tmp_path / "adx"), "ADX_INGRESS_VIP": "gateway.example.test",
+        "ADX_NODE_IP": "worker.example.test", "A2X_REGISTRY_PORT": "4503",
         "ADX_GATEWAY_HOME": str(tmp_path / "gateway-home"),
     })
     return settings, template
@@ -62,14 +63,15 @@ def test_new_gateway_retains_agentos_web_proxy_defaults(deployment):
     actual = deploy.gateway_template(settings)
     assert actual["channels"]["web_proxy"] == {
         "enabled": True, "auth_enabled": True,
-        "listen_host": "192.168.77.10", "advertise_host": "192.168.77.10",
+        "listen_host": "gateway.example.test", "advertise_host": "gateway.example.test",
     }
     assert actual["channels"]["ssh"]["listen_port"] == 2223
     assert actual["gateway"]["agentos"]["registry"] == {
-        "endpoint": "http://192.168.77.10:4503", "node": "192.168.77.11",
+        "endpoint": "http://gateway.example.test:4503", "node": "worker.example.test",
     }
     assert actual["gateway"]["cron"] == {
-        "store_backend": "etcd", "etcd_endpoints": "http://192.168.77.10:32379,http://192.168.77.11:32379",
+        "store_backend": "etcd",
+        "etcd_endpoints": "http://gateway.example.test:32379,http://worker.example.test:32379",
     }
     assert actual["models"]["api_key"] == "${API_KEY}"
     assert actual["sandbox"]["enabled"] is True
@@ -98,7 +100,7 @@ def test_template_honors_deployment_inputs(deployment):
     assert actual["gateway"]["cron"] == {"store_backend": "file", "etcd_endpoints": "http://custom:12379"}
     assert actual["channels"]["ssh"]["listen_port"] == 2233
     assert actual["gateway"]["agentos"]["auth_service_url"] == "http://iam:8090"
-    assert actual["channels"]["web_proxy"]["listen_host"] == "192.168.77.10"
+    assert actual["channels"]["web_proxy"]["listen_host"] == "gateway.example.test"
     assert actual["sandbox"]["enabled"] is False
 
 
@@ -163,20 +165,22 @@ def test_empty_etcd_addresses_fail_before_gateway_start(deployment, contents):
 def test_selected_inventory_wins_over_package_inventory(deployment, tmp_path):
     settings, _ = deployment
     selected = tmp_path / "selected.yaml"
-    selected.write_text("cluster: {etcd_nodes: [192.0.2.20]}\n")
+    selected.write_text("cluster: {etcd_nodes: [selected-etcd.example.test]}\n")
     settings.pop("cluster_config")
     settings = deploy.deployment_context(settings, {"ADX_CLUSTER_CONFIG": str(selected)})
-    assert deploy.gateway_template(settings)["gateway"]["cron"]["etcd_endpoints"] == "http://192.0.2.20:32379"
+    assert deploy.gateway_template(settings)["gateway"]["cron"]["etcd_endpoints"] == (
+        "http://selected-etcd.example.test:32379")
 
 
 def test_old_bindings_use_the_persisted_inventory(deployment):
     settings, _ = deployment
     persisted = Path.home() / ".agentos/deploy/config.yaml"
     persisted.parent.mkdir(parents=True)
-    persisted.write_text("cluster: {etcd_nodes: [192.0.2.30]}\n")
+    persisted.write_text("cluster: {etcd_nodes: [persisted-etcd.example.test]}\n")
     settings.pop("cluster_config")
     settings = deploy.deployment_context(settings, {})
-    assert deploy.gateway_template(settings)["gateway"]["cron"]["etcd_endpoints"] == "http://192.0.2.30:32379"
+    assert deploy.gateway_template(settings)["gateway"]["cron"]["etcd_endpoints"] == (
+        "http://persisted-etcd.example.test:32379")
 
 
 @pytest.mark.parametrize("profile", ["agentos", "standalone"])
