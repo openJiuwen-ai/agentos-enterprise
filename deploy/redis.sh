@@ -31,6 +31,9 @@ AGENT_RUNTIME_REDIS_DATA_DIR="/var/lib/agentos/redis"
 AGENT_RUNTIME_REDIS_ETC_DIR="/etc/agentos"
 AGENT_RUNTIME_REDIS_CONF="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis.conf"
 AGENT_RUNTIME_REDIS_PASSWORD_FILE="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-password"
+# 持久化 TLS 材料目录：/run 是 tmpfs，主机重启后会被清空，而 unit 随开机自启，
+# 不能引用 /run 下的证书。up 时把本次使用的 common 证书复制到这里并引用副本。
+AGENT_RUNTIME_REDIS_TLS_DIR="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-tls"
 # 与 agent-runtime 部署同端口（ADX_REDIS_PORT），master/worker 及 coordinator 引用保持一致
 ADX_REDIS_PORT="${ADX_REDIS_PORT:-6379}"
 YR_HEALTH_CHECK_RETRIES="${YR_HEALTH_CHECK_RETRIES:-30}"
@@ -64,6 +67,186 @@ _yr_cfg() {
     else
         "$(_yr_python)" "${AGENT_RUNTIME_CONFIG_PY}" "$@"
     fi
+}
+
+# ===== Redis TLS =====
+# 严格模式下使用 common 档位：服务端证书 + 私钥 + CA；客户端只校验服务端，
+# 不要求客户端证书（tls-auth-clients no）。
+REDIS_TLS_ENABLED=0
+REDIS_TLS_CA=""
+REDIS_TLS_CERT=""
+REDIS_TLS_KEY=""
+REDIS_BIND_IP="127.0.0.1"
+REDIS_BIND_ADDRS="127.0.0.1"
+REDIS_TLS_CIPHERS="ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+REDIS_TLS_CIPHERSUITES="TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
+
+# $1=0 时为只读 status 探测：材料缺失返回非零并复位变量，而不是 exit。
+_redis_tls_material() {
+    local fatal="${1:-1}"
+    REDIS_TLS_ENABLED=0
+    REDIS_TLS_CA=""
+    REDIS_TLS_CERT=""
+    REDIS_TLS_KEY=""
+
+    local cert_path runtime envfile
+    cert_path=$(_yr_cfg security-certificate-path 2>/dev/null || true)
+    [ -n "${cert_path}" ] || return 0
+
+    REDIS_TLS_ENABLED=1
+    if [ -n "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+        && [ -n "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+        && [ -n "${AGENTOS_CERT_CA:-}" ]; then
+        REDIS_TLS_CA="${AGENTOS_CERT_CA}"
+        REDIS_TLS_CERT="${AGENTOS_CERT_COMMON_CERT}"
+        REDIS_TLS_KEY="${AGENTOS_CERT_COMMON_KEY}"
+    else
+        runtime="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+        envfile="${runtime}/material.env"
+        if [ -f "${envfile}" ]; then
+            set -a
+            # shellcheck source=/dev/null
+            . "${envfile}"
+            set +a
+        fi
+        REDIS_TLS_CA="${AGENTOS_CERT_CA:-}"
+        REDIS_TLS_CERT="${AGENTOS_CERT_COMMON_CERT:-}"
+        REDIS_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
+    fi
+
+    # 主机重启后 /run 被清空，但 unit 仍会开机自启；回退到 up 时落盘的持久副本，
+    # 使 status/check 与 redis-server 使用同一套材料。
+    if [ -z "${REDIS_TLS_CA}" ] || [ ! -r "${REDIS_TLS_CA}" ] \
+        || [ -z "${REDIS_TLS_CERT}" ] || [ ! -r "${REDIS_TLS_CERT}" ] \
+        || [ -z "${REDIS_TLS_KEY}" ] || [ ! -r "${REDIS_TLS_KEY}" ]; then
+        if [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt" ] \
+            && [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt" ] \
+            && [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key" ]; then
+            REDIS_TLS_CA="${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt"
+            REDIS_TLS_CERT="${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt"
+            REDIS_TLS_KEY="${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key"
+        fi
+    fi
+
+    local file
+    for file in "${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}"; do
+        if [ -z "${file}" ] || [ ! -r "${file}" ]; then
+            if [ "${fatal}" = "0" ]; then
+                # 只读调用方（status）据返回值输出 failed，避免 error() 让整行状态消失。
+                REDIS_TLS_ENABLED=0
+                REDIS_TLS_CA=""
+                REDIS_TLS_CERT=""
+                REDIS_TLS_KEY=""
+                return 1
+            fi
+            error "strict mode enabled but common certificate material is missing (ca/cert/key); run './agentos.sh init' first"
+        fi
+    done
+}
+
+# 把本次使用的 common 证书复制到持久目录（0700/0600），供开机自启的 unit 引用；
+# 同时把 REDIS_TLS_* 指向持久副本，避免 redis.conf 写死 tmpfs 路径。
+_redis_stage_tls_material() {
+    local dir="${AGENT_RUNTIME_REDIS_TLS_DIR}"
+    if [ "${REDIS_TLS_ENABLED}" != "1" ]; then
+        # 只清理本脚本落盘的三个文件，保留运维自备的证书等其他内容。
+        rm -f "${dir}/ca.crt" "${dir}/server.crt" "${dir}/server.key"
+        return 0
+    fi
+    install -d -m 700 "${dir}"
+    [ "${REDIS_TLS_CA}" = "${dir}/ca.crt" ] \
+        || install -m 600 "${REDIS_TLS_CA}" "${dir}/ca.crt"
+    [ "${REDIS_TLS_CERT}" = "${dir}/server.crt" ] \
+        || install -m 600 "${REDIS_TLS_CERT}" "${dir}/server.crt"
+    [ "${REDIS_TLS_KEY}" = "${dir}/server.key" ] \
+        || install -m 600 "${REDIS_TLS_KEY}" "${dir}/server.key"
+    REDIS_TLS_CA="${dir}/ca.crt"
+    REDIS_TLS_CERT="${dir}/server.crt"
+    REDIS_TLS_KEY="${dir}/server.key"
+}
+
+# 本机 IPv4 地址列表（用于在多 master 拓扑中选出本机 master IP）。
+_redis_local_ips() {
+    if command -v hostname >/dev/null 2>&1; then
+        hostname -I 2>/dev/null | tr ' ' '\n'
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+    fi
+}
+
+# 单机只绑回环；多机绑本机匹配到的 master IP（不能固定 master_nodes[0]）。
+# 宿主机侧禁止通配监听。
+_redis_bind_ip() {
+    local single_node master node ip
+    single_node=$(_yr_cfg single-node 2>/dev/null || echo "0")
+    if [ "${single_node}" = "1" ]; then
+        REDIS_BIND_IP="127.0.0.1"
+        REDIS_BIND_ADDRS="127.0.0.1"
+        export REDIS_BIND_IP REDIS_BIND_ADDRS
+        return 0
+    fi
+
+    local -a local_ips=()
+    while IFS= read -r ip; do
+        [ -n "${ip}" ] && local_ips+=("${ip}")
+    done < <(_redis_local_ips)
+
+    for node in $(_yr_cfg master-nodes 2>/dev/null || true); do
+        for ip in "${local_ips[@]}"; do
+            if [ "${node}" = "${ip}" ]; then
+                REDIS_BIND_IP="${node}"
+                # 本机 ADX 默认经 127.0.0.1 访问；同时保留节点 IP 供 worker 访问。
+                REDIS_BIND_ADDRS="127.0.0.1 ${node}"
+                export REDIS_BIND_IP REDIS_BIND_ADDRS
+                return 0
+            fi
+        done
+    done
+
+    # 兼容 master_nodes 写成通配地址的单机调试配置：选本机非回环地址。
+    master=$(_yr_cfg coordinator-ip 2>/dev/null || true)
+    case "${master}" in
+        0.0.0.0|::|\[::\])
+            for ip in "${local_ips[@]}"; do
+                case "${ip}" in
+                    127.*|0.0.0.0|::*) ;;
+                    *) master="${ip}"; break ;;
+                esac
+            done
+            ;;
+    esac
+    [ -n "${master}" ] || error "Cannot determine a local master IP for Redis bind"
+    case "${master}" in
+        0.0.0.0|::|\[::\]) error "Redis bind IP must not be a wildcard address: ${master}" ;;
+    esac
+    # 回退值必须是本机地址，否则 redis-server 会因 Cannot assign requested address 启动失败。
+    local master_is_local=0
+    for ip in "${local_ips[@]}"; do
+        [ "${ip}" = "${master}" ] && { master_is_local=1; break; }
+    done
+    [ "${master_is_local}" = "1" ] \
+        || error "master IP ${master} is not an address of this host; cannot determine a local Redis bind IP"
+    warning "no local master IP matched master_nodes; falling back to ${master}"
+    REDIS_BIND_IP="${master}"
+    if [ "${master}" = "127.0.0.1" ]; then
+        REDIS_BIND_ADDRS="127.0.0.1"
+    else
+        REDIS_BIND_ADDRS="127.0.0.1 ${master}"
+    fi
+    export REDIS_BIND_IP REDIS_BIND_ADDRS
+}
+
+# Redis 二进制是否带 TLS 支持（BUILD_TLS=yes）。
+_redis_binary_tls_supported() {
+    local bin="$1"
+    if command -v ldd >/dev/null 2>&1 && ldd "${bin}" 2>/dev/null | grep -qiE 'libssl|libcrypto'; then
+        return 0
+    fi
+    if command -v strings >/dev/null 2>&1 && strings "${bin}" 2>/dev/null | grep -q 'tls-port'; then
+        return 0
+    fi
+    return 1
 }
 
 # ===== 定位 redis-server（显式路径 → ADX release → 系统 PATH） =====
@@ -143,11 +326,25 @@ _redis_ensure_data_dir() {
 
 # ===== 生成 redis.conf（口令内联，0600；日志走 journald） =====
 _redis_generate_conf() {
-    local pw
+    local pw port_lines="" tls_lines=""
     pw=$(cat "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}")
+    if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
+        port_lines="port 0
+tls-port ${ADX_REDIS_PORT}"
+        tls_lines="tls-cert-file ${REDIS_TLS_CERT}
+tls-key-file ${REDIS_TLS_KEY}
+tls-ca-cert-file ${REDIS_TLS_CA}
+tls-auth-clients no
+tls-protocols \"TLSv1.2 TLSv1.3\"
+tls-ciphers \"${REDIS_TLS_CIPHERS}\"
+tls-ciphersuites \"${REDIS_TLS_CIPHERSUITES}\""
+    else
+        port_lines="port ${ADX_REDIS_PORT}"
+    fi
     cat > "${AGENT_RUNTIME_REDIS_CONF}" <<EOF
-bind 0.0.0.0
-port ${ADX_REDIS_PORT}
+bind ${REDIS_BIND_ADDRS}
+${port_lines}
+${tls_lines}
 requirepass ${pw}
 dir ${AGENT_RUNTIME_REDIS_DATA_DIR}
 appendonly yes
@@ -187,15 +384,32 @@ EOF
 }
 
 # ===== 健康探测：redis-cli AUTH PING（优先，验证口令一致性）→ TCP 连通（兜底） =====
+# 端口连通探测（不校验口令/TLS）：worker 首次 up 时口令尚未从 master 下发，
+# 前置检查只需确认 master 侧 Redis 已监听。
+_redis_port_open() {
+    local host="${1:-${REDIS_BIND_IP}}"
+    timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${ADX_REDIS_PORT}" 2>/dev/null
+}
+
 _redis_ping() {
-    local bin pw
+    local host="${1:-${REDIS_BIND_IP}}" bin pw
     bin=$(_redis_bin_path 2>/dev/null) || bin=""
+    # worker 首次 up 时本机口令文件还不存在（由 agent-runtime 后续从 master 下发）。
+    [ -r "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ] || return 1
     pw=$(cat "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}")
     if [ -n "${bin}" ] && [ -x "${bin%/*}/redis-cli" ]; then
-        "${bin%/*}/redis-cli" -h 127.0.0.1 -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
-            | grep -q PONG
+        if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
+            "${bin%/*}/redis-cli" --tls --cacert "${REDIS_TLS_CA}" \
+                -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
+                | grep -q PONG
+        else
+            "${bin%/*}/redis-cli" -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
+                | grep -q PONG
+        fi
+    elif [ "${REDIS_TLS_ENABLED}" = "1" ]; then
+        return 1
     else
-        timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/${ADX_REDIS_PORT}" 2>/dev/null
+        timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${ADX_REDIS_PORT}" 2>/dev/null
     fi
 }
 
@@ -222,6 +436,15 @@ redis_up() {
     fi
 
     info "This host is a master node, generating ${AGENT_RUNTIME_REDIS_SVC} unit"
+    _redis_tls_material
+    _redis_bind_ip
+    _redis_stage_tls_material
+    if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
+        local redis_bin
+        redis_bin=$(_redis_bin_path) || error "Cannot locate redis-server; run './agentos.sh install' first or set REDIS_BIN_PATH"
+        _redis_binary_tls_supported "${redis_bin}" \
+            || error "redis-server does not support TLS; rebuild with BUILD_TLS=yes (${redis_bin})"
+    fi
     _redis_ensure_password
     _redis_ensure_data_dir
     _redis_generate_conf
@@ -245,6 +468,11 @@ redis_down() {
     rm -f "${AGENT_RUNTIME_REDIS_UNIT}"
     systemctl reset-failed "${AGENT_RUNTIME_REDIS_SVC}" 2>/dev/null || true
     systemctl daemon-reload
+    # unit 已删除，本脚本落盘的证书副本不再需要；只删管理的三个文件，
+    # 保留运维自备的证书等其他内容。
+    rm -f "${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt" \
+        "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt" \
+        "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key"
     success "${AGENT_RUNTIME_REDIS_SVC} down (data preserved at ${AGENT_RUNTIME_REDIS_DATA_DIR})"
 }
 
@@ -253,20 +481,35 @@ redis_down() {
 # 不可达返回 1，调用方据此提示用户先执行 init。
 redis_check() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
+    _redis_tls_material
 
-    local host
+    local host is_master=0
     if _yr_cfg is-master-node 2>/dev/null; then
-        host="127.0.0.1"
+        is_master=1
+        _redis_bind_ip
+        host="${REDIS_BIND_IP}"
     else
         host=$(_yr_cfg coordinator-ip 2>/dev/null || echo "")
         [ -n "${host}" ] || error "Cannot determine master IP (master_nodes) from config.yaml"
     fi
 
-    if timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${ADX_REDIS_PORT}" 2>/dev/null; then
-        info "redis reachable at ${host}:${ADX_REDIS_PORT}"
+    if [ -r "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ]; then
+        if _redis_ping "${host}"; then
+            info "redis reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED})"
+            return 0
+        fi
+        # 口令文件已存在说明凭据已下发，此时 PING 失败是真实的口令/TLS 问题，
+        # 不能再退化为端口探测把它误判为可达。
+        warning "redis ping failed at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED}); check password/certificate material"
+        return 1
+    fi
+    # worker 首次 up 时 /etc/agentos/redis-password 尚未由 agent-runtime 从 master
+    # 下发；只有这种“口令尚未就绪”的情况才退化为端口连通探测。
+    if [ "${is_master}" = "0" ] && _redis_port_open "${host}"; then
+        info "redis reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED}, credentials not provisioned yet)"
         return 0
     fi
-    warning "redis not reachable at ${host}:${ADX_REDIS_PORT}"
+    warning "redis not reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED})"
     return 1
 }
 
@@ -304,6 +547,13 @@ redis_status() {
         echo "redis|${AGENT_RUNTIME_REDIS_SVC}.service|stopped|unit not found|${redis_ver}"
         return 0
     fi
+    # status 只读：证书材料缺失时输出 failed + 原因，不能 error() 退出，
+    # 否则 agentos.sh status 过滤后整行消失，运维看不到真实原因。
+    if ! _redis_tls_material 0; then
+        echo "redis|${AGENT_RUNTIME_REDIS_SVC}.service|failed|certificate material missing (ca/cert/key); run './agentos.sh init'|${redis_ver}"
+        return 1
+    fi
+    _redis_bind_ip
 
     # is-failed 优先：failed 状态下 is-active 也会返回非 active，先判 failed 避免误判
     if systemctl is-failed --quiet "${AGENT_RUNTIME_REDIS_SVC}" 2>/dev/null; then
@@ -316,7 +566,9 @@ redis_status() {
 
     if [ "${unit_state}" = "active" ]; then
         if _redis_ping; then
-            echo "redis|${AGENT_RUNTIME_REDIS_SVC}.service|running|127.0.0.1:${ADX_REDIS_PORT}|${redis_ver}"
+            local scheme="redis"
+            [ "${REDIS_TLS_ENABLED}" = "1" ] && scheme="rediss"
+            echo "redis|${AGENT_RUNTIME_REDIS_SVC}.service|running|${scheme}://${REDIS_BIND_IP}:${ADX_REDIS_PORT}|${redis_ver}"
             return 0
         fi
         echo "redis|${AGENT_RUNTIME_REDIS_SVC}.service|failed|unit active, ping failed|${redis_ver}"

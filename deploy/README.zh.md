@@ -469,6 +469,16 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
 - `init` 委托 `etcd.sh up`，保留已有数据（有数据用 existing 状态恢复，无数据全新 bootstrap）
 - `down` 保留数据，便于 `restart`；彻底清数据用独立 `./etcd.sh clean`
 - `up` 前置检查 etcd 可达性（`etcd.sh check`），不可达则报错引导先 `init`
+- **TLS**：`security.certificate_path` 非空时，`etcd.sh up` 使用 manager 的 common 证书/私钥/CA 启动
+  `https://` client/peer URL，并启用 `client-cert-auth` / `peer-client-cert-auth`；`check`/`status`/
+  `clean-yr-data` 使用 etcdctl + 客户端证书。监听只绑回环或节点 IP，不再使用 `0.0.0.0`；
+  `etcd_nodes: ["0.0.0.0"]` 的单机调试配置会在 `up` 时解析为本机具体地址。
+  明文数据切 TLS 需先 `./etcd.sh down` 再 `up`（或走 `deinit → init`）；**单机** existing 数据可直接以 TLS 恢复。
+  **多节点 existing 数据**的 member peer URL 已固化为 `http://`，切到 `https://`（或把通配 advertise IP 解析为具体 IP）
+  后不能直接复用，必须全停后 `./etcd.sh clean -y` 或使用 `--force-new-cluster` 重新 bootstrap；`etcd.sh up`
+  会检测这类不一致并显式报错。
+  **限制**：`jiuwenbox`/`jiuwenswarm` 当前 etcd 客户端只支持明文 endpoint；严格模式下它们会收到显式 warning，
+  其 etcd-backed policy/cron 同步需在组件支持客户端证书后才能使用。
 
 #### redis（外置）
 
@@ -504,6 +514,14 @@ Redis 从 ADX coordinator 部署（supervisor 托管服务）中拆出，单独�
 | `ADX_REDIS_PORT` | redis 端口（与 agent-runtime 部署一致） | `6379` |
 | `ADX_REDIS_PASSWORD` | 显式指定口令（优先于已有/迁移/生成） | 空 |
 | `REDIS_BIN_PATH` | redis-server 显式路径 | ADX release 内 |
+
+**TLS**：`security.certificate_path` 非空时，`redis.sh up` 使用 manager 的 common 证书
+启动 `tls-port`（`port 0`），启用 TLS1.2/1.3 与显式安全套件，`bind` 收敛为
+`127.0.0.1` + 本机节点 IP（多 master 拓扑取本机匹配到的 master IP，不固定 `master_nodes[0]`）；
+健康检查使用 `redis-cli --tls --cacert`。redis-server 必须由 `BUILD_TLS=yes` 构建；
+ADX 侧 `redis_url` 使用 `rediss://`，CA 路径通过 `ADX_REDIS_TLS_CA` 注入各 ADX 进程。
+外置 Redis 设置 `ADX_REDIS_URL` 时直接使用该 URL（`rediss://` 需显式 `ADX_REDIS_TLS_CA`），
+不依赖本机 common 档位/口令文件。明文数据切 TLS 需先 `./redis.sh down` 再 `up`（或走 `deinit → init`）。
 
 #### agent-gateway
 

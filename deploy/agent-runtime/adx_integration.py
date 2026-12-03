@@ -678,6 +678,77 @@ def system_ca_file(exclude=None):
     raise ValueError("System CA bundle is missing; install ca-certificates before deployment")
 
 
+def _redis_tls_ca(config):
+    """Return the Redis CA path when strict mode is enabled, else an empty string.
+
+    The switch is ``security.certificate_path``. Certificate material is read
+    from AGENTOS_CERT_* first, then from the runtime material.env, so an
+    independently executed agent_runtime_deploy.sh still sees prepared certs.
+    """
+    security = config.get("security") or {}
+    enabled = bool(str(security.get("certificate_path") or "").strip())
+    ca = os.environ.get("AGENTOS_CERT_CA", "").strip()
+    cert = os.environ.get("AGENTOS_CERT_COMMON_CERT", "").strip()
+    key = os.environ.get("AGENTOS_CERT_COMMON_KEY", "").strip()
+    if not (ca and cert and key):
+        env_file = Path(os.environ.get("AGENTOS_CERT_RUNTIME_DIR", "/run/agentos/certs")) / "material.env"
+        if env_file.is_file():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    name, value = line.split("=", 1)
+                    parsed = shlex.split(value)
+                    value = parsed[0] if parsed else ""
+                    if name == "AGENTOS_CERT_CA":
+                        ca = value
+                    elif name == "AGENTOS_CERT_COMMON_CERT":
+                        cert = value
+                    elif name == "AGENTOS_CERT_COMMON_KEY":
+                        key = value
+            except OSError as exc:
+                raise ValueError(f"cannot read certificate material {env_file}: {exc}") from exc
+    if not enabled:
+        return ""
+    if not (ca and cert and key):
+        # 外置 Redis 不需要本机 common 档位；由调用方通过 ADX_REDIS_TLS_CA 提供 CA。
+        if os.environ.get("ADX_REDIS_URL", "").strip():
+            return ""
+        raise ValueError(
+            "security.certificate_path is enabled but Redis TLS material is not prepared; "
+            "run agentos.sh init/up first (or set ADX_REDIS_URL for an external Redis)"
+        )
+    return ca
+
+
+def _persist_redis_ca(config_dir, source):
+    """Copy the Redis CA into ADX's persistent config tree and return its path.
+
+    ``ADX_REDIS_TLS_CA`` is written into deployment.env, which survives reboots;
+    pointing it at the tmpfs ``/run/agentos/certs`` would break TLS Redis after
+    a reboot before ``agentos.sh init/up`` recreates the material.
+    """
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise ValueError(f"Redis TLS CA is not readable: {source_path}")
+    destination = Path(config_dir) / "tls" / "redis-ca.crt"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source_path.resolve() != destination.resolve():
+        fd, temporary = tempfile.mkstemp(prefix=".redis-ca-", dir=destination.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(source_path.read_bytes())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, destination)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    else:
+        os.chmod(destination, 0o600)
+    return str(destination)
+
+
 def prepare_environment(config_path, output, node_ip, python, config_dir, *, sandbox_bridge, redis_host=None):
     config = read_yaml(config_path)
     values = deployment_variables(config, node_ip, python, config_dir)
@@ -726,12 +797,40 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         with os.fdopen(fd, "w") as stream:
             stream.write(secrets.token_hex(32) + "\n")
     from urllib.parse import quote
-    password = Path(os.environ.get("ADX_REDIS_PASSWORD_FILE", "/etc/agentos/redis-password")).read_text().strip()
-    if not password:
-        raise ValueError("Redis password is empty; run init first")
-    master = config["cluster"]["master_nodes"][0]
-    host = "127.0.0.1" if node_ip in config["cluster"]["master_nodes"] or master in ("127.0.0.1", "0.0.0.0", "localhost") else master
-    values["ADX_DEPLOY_REDIS_URL"] = "redis://:" + quote(password, safe="") + "@" + (redis_host or host) + ":6379/"
+    # 外置 Redis（ADX_REDIS_URL）不依赖本机 common 档位/口令文件；直接使用
+    # 调用方提供的 URL。rediss:// 时要求显式提供 ADX_REDIS_TLS_CA。
+    security = config.get("security") or {}
+    strict_mode = bool(str(security.get("certificate_path") or "").strip())
+    external_redis = os.environ.get("ADX_REDIS_URL", "").strip()
+    if external_redis:
+        if not external_redis.startswith(("redis://", "rediss://")):
+            raise ValueError("ADX_REDIS_URL must use redis:// or rediss://")
+        # 严格模式不允许用外置地址绕开 TLS 强制：明文 redis:// 在链路上无加密。
+        if strict_mode and not external_redis.startswith("rediss://"):
+            raise ValueError(
+                "security.certificate_path is enabled; ADX_REDIS_URL must use rediss:// "
+                "(plaintext external Redis is not allowed)"
+            )
+        values["ADX_DEPLOY_REDIS_URL"] = external_redis
+        if external_redis.startswith("rediss://"):
+            external_ca = os.environ.get("ADX_REDIS_TLS_CA", "").strip()
+            if not external_ca:
+                raise ValueError("external rediss:// requires ADX_REDIS_TLS_CA")
+            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(config_dir, external_ca)
+    else:
+        password = Path(os.environ.get("ADX_REDIS_PASSWORD_FILE", "/etc/agentos/redis-password")).read_text().strip()
+        if not password:
+            raise ValueError("Redis password is empty; run init first")
+        master = config["cluster"]["master_nodes"][0]
+        host = "127.0.0.1" if node_ip in config["cluster"]["master_nodes"] or master in ("127.0.0.1", "0.0.0.0", "localhost") else master
+        # 严格模式下使用 rediss://，并把 CA 路径注入 ADX 进程环境；否则保持 redis://。
+        redis_tls_ca = _redis_tls_ca(config)
+        redis_scheme = "rediss" if redis_tls_ca else "redis"
+        values["ADX_DEPLOY_REDIS_URL"] = (
+            f"{redis_scheme}://:" + quote(password, safe="") + "@" + (redis_host or host) + ":6379/"
+        )
+        if redis_tls_ca:
+            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(config_dir, redis_tls_ca)
     spec = importlib.util.spec_from_file_location("agentos_local_images", Path(__file__).with_name("local_images.py"))
     images = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(images)

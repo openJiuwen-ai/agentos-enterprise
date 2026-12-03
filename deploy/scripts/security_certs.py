@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""AgentOS 请求认证证书助手（W6：证书路径 / 校验 / 部署侧解密分发）。
+"""AgentOS 请求认证证书助手（证书路径 / 校验 / 部署侧解密分发）。
 
 职责（只处理证书，不启动/停止任何组件）：
   - 读取 deploy/config.yaml 的 security.certificate_path 开关；
@@ -1506,7 +1506,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="AgentOS request-authentication certificate helper (W6)"
+        description="AgentOS request-authentication certificate helper"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

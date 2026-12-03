@@ -219,6 +219,16 @@ _prepare_security_certs() {
         info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
         return 0
     fi
+    # jiuwenbox/jiuwenswarm 的 etcd 客户端目前只支持明文 endpoint，不具备
+    # client-cert-auth 能力；严格模式下其 etcd 同步会失败，显式告警避免静默。
+    local module
+    for module in "${MODULES[@]}"; do
+        case "${module}" in
+            jiuwenbox|jiuwenswarm)
+                warning "${module} still uses plaintext etcd endpoints; its etcd-backed sync will fail against mTLS etcd until ${module} supports client certificates"
+                ;;
+        esac
+    done
     modules_arg="${MODULES[*]}"
     [ -n "${BIND_IP}" ] && node_args=(--node-ip "${BIND_IP}")
     # _get_local_ips 在无可用地址时返回非零；裸赋值不能让它触发 errexit。

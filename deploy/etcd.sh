@@ -45,6 +45,17 @@ AGENT_RUNTIME_CONFIG_PY="${SCRIPT_DIR}/scripts/config.py"
 AGENT_RUNTIME_ETCD_SVC="agentos-etcd"
 AGENT_RUNTIME_ETCD_UNIT="/etc/systemd/system/${AGENT_RUNTIME_ETCD_SVC}.service"
 AGENT_RUNTIME_ETCD_DATA_DIR="/var/lib/agentos/etcd"
+# 持久化 TLS 材料目录：/run 是 tmpfs，主机重启后会被清空，而 unit 随开机自启，
+# 不能引用 /run 下的证书。up 时把本次使用的 common 证书复制到这里并引用副本。
+AGENT_RUNTIME_ETCD_TLS_DIR="/etc/agentos/etcd-tls"
+# bootstrap 成功后记录实际使用的 peer URL scheme（http/https）。
+# member/ 内的 peer URL 启动后固化，scheme 切换会改变 --initial-advertise-peer-urls，
+# etcd 可能拒绝复用旧数据；用该标记区分“本来就用 https bootstrap 的数据”与明文旧数据。
+# 使用非隐藏文件名，确保 ./etcd.sh clean 的 rm -rf "${DATA_DIR}"/* 能一并清除。
+AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE="${AGENT_RUNTIME_ETCD_DATA_DIR}/agentos-peer-scheme"
+# _yr_generate_etcd_unit 的输出：1=数据来源已确定，启动后可安全落 scheme 标记；
+# 0=来源未知（无标记的旧多成员数据），禁止落标记，否则会把不兼容的数据“洗白”。
+ETCD_PEER_SCHEME_RECORD=0
 YR_ETCD_CLIENT_PORT="${YR_ETCD_CLIENT_PORT:-32379}"
 YR_HEALTH_CHECK_RETRIES="${YR_HEALTH_CHECK_RETRIES:-30}"
 
@@ -73,6 +84,140 @@ _yr_cfg() {
     else
         "$(_yr_python)" "${AGENT_RUNTIME_CONFIG_PY}" "$@"
     fi
+}
+
+# ===== etcd TLS =====
+# 严格模式（security.certificate_path 非空）下使用 common 档位：
+#   --cert-file/--key-file/--trusted-ca-file + client-cert-auth
+#   --peer-cert-file/--peer-key-file/--peer-trusted-ca-file + peer-client-cert-auth
+# 证书路径由 security_certs.py prepare 落到运行目录，agentos.sh init 会导出
+# AGENTOS_CERT_*；standalone 执行时回落到 material.env。
+ETCD_TLS_ENABLED=0
+ETCD_TLS_CA=""
+ETCD_TLS_CERT=""
+ETCD_TLS_KEY=""
+ETCD_CLIENT_SCHEME="http"
+_ETCD_CTL_ARGS=()
+
+# $1=0 时为只读 status 探测：材料缺失返回非零并复位变量，而不是 exit。
+_etcd_tls_material() {
+    local fatal="${1:-1}"
+    ETCD_TLS_ENABLED=0
+    ETCD_TLS_CA=""
+    ETCD_TLS_CERT=""
+    ETCD_TLS_KEY=""
+    ETCD_CLIENT_SCHEME="http"
+    _ETCD_CTL_ARGS=()
+
+    local cert_path runtime envfile
+    cert_path=$(_yr_cfg security-certificate-path 2>/dev/null || true)
+    [ -n "${cert_path}" ] || return 0
+
+    ETCD_TLS_ENABLED=1
+    if [ -n "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+        && [ -n "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+        && [ -n "${AGENTOS_CERT_CA:-}" ]; then
+        ETCD_TLS_CA="${AGENTOS_CERT_CA}"
+        ETCD_TLS_CERT="${AGENTOS_CERT_COMMON_CERT}"
+        ETCD_TLS_KEY="${AGENTOS_CERT_COMMON_KEY}"
+    else
+        runtime="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+        envfile="${runtime}/material.env"
+        if [ -f "${envfile}" ]; then
+            set -a
+            # shellcheck source=/dev/null
+            . "${envfile}"
+            set +a
+        fi
+        ETCD_TLS_CA="${AGENTOS_CERT_CA:-}"
+        ETCD_TLS_CERT="${AGENTOS_CERT_COMMON_CERT:-}"
+        ETCD_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
+    fi
+
+    # 主机重启后 /run 被清空，但 unit 仍会开机自启；回退到 up 时落盘的持久副本，
+    # 使 status/check 与 etcd 进程使用同一套材料。
+    if [ -z "${ETCD_TLS_CA}" ] || [ ! -r "${ETCD_TLS_CA}" ] \
+        || [ -z "${ETCD_TLS_CERT}" ] || [ ! -r "${ETCD_TLS_CERT}" ] \
+        || [ -z "${ETCD_TLS_KEY}" ] || [ ! -r "${ETCD_TLS_KEY}" ]; then
+        if [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" ] \
+            && [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" ] \
+            && [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key" ]; then
+            ETCD_TLS_CA="${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt"
+            ETCD_TLS_CERT="${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt"
+            ETCD_TLS_KEY="${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key"
+        fi
+    fi
+
+    local file
+    for file in "${ETCD_TLS_CA}" "${ETCD_TLS_CERT}" "${ETCD_TLS_KEY}"; do
+        if [ -z "${file}" ] || [ ! -r "${file}" ]; then
+            if [ "${fatal}" = "0" ]; then
+                # 只读调用方（status）据返回值输出 failed，避免 error() 让整行状态消失。
+                ETCD_TLS_ENABLED=0
+                ETCD_TLS_CA=""
+                ETCD_TLS_CERT=""
+                ETCD_TLS_KEY=""
+                ETCD_CLIENT_SCHEME="http"
+                _ETCD_CTL_ARGS=()
+                return 1
+            fi
+            error "strict mode enabled but common certificate material is missing (ca/cert/key); run './agentos.sh init' first"
+        fi
+    done
+    ETCD_CLIENT_SCHEME="https"
+    _ETCD_CTL_ARGS=(--cacert "${ETCD_TLS_CA}" --cert "${ETCD_TLS_CERT}" --key "${ETCD_TLS_KEY}")
+}
+
+# 把本次使用的 common 证书复制到持久目录（0700/0600），供开机自启的 unit 引用；
+# 同时把 ETCD_TLS_* 指向持久副本，避免 unit 写死 tmpfs 路径。
+_etcd_stage_tls_material() {
+    local dir="${AGENT_RUNTIME_ETCD_TLS_DIR}"
+    if [ "${ETCD_TLS_ENABLED}" != "1" ]; then
+        # 只清理本脚本落盘的三个文件，保留运维自备的客户端证书等其他内容。
+        rm -f "${dir}/ca.crt" "${dir}/server.crt" "${dir}/server.key"
+        return 0
+    fi
+    install -d -m 700 "${dir}"
+    [ "${ETCD_TLS_CA}" = "${dir}/ca.crt" ] \
+        || install -m 600 "${ETCD_TLS_CA}" "${dir}/ca.crt"
+    [ "${ETCD_TLS_CERT}" = "${dir}/server.crt" ] \
+        || install -m 600 "${ETCD_TLS_CERT}" "${dir}/server.crt"
+    [ "${ETCD_TLS_KEY}" = "${dir}/server.key" ] \
+        || install -m 600 "${ETCD_TLS_KEY}" "${dir}/server.key"
+    ETCD_TLS_CA="${dir}/ca.crt"
+    ETCD_TLS_CERT="${dir}/server.crt"
+    ETCD_TLS_KEY="${dir}/server.key"
+    _ETCD_CTL_ARGS=(--cacert "${ETCD_TLS_CA}" --cert "${ETCD_TLS_CERT}" --key "${ETCD_TLS_KEY}")
+}
+
+# 将通配地址替换为具体本机/节点地址（兼容 etcd_nodes: ["0.0.0.0"] 的单机调试配置）。
+_etcd_concrete_address() {
+    local ip="$1" candidate
+    case "${ip}" in
+        0.0.0.0|::|\[::\]) ;;
+        *) printf '%s' "${ip}"; return 0 ;;
+    esac
+    candidate="${BIND_IP:-}"
+    if [ -z "${candidate}" ]; then
+        candidate=$(_yr_cfg local-ip 2>/dev/null || true)
+    fi
+    [ -n "${candidate}" ] || return 1
+    case "${candidate}" in
+        0.0.0.0|::|\[::\]) return 1 ;;
+    esac
+    printf '%s' "${candidate}"
+}
+
+# ===== etcd TLS 最低版本/安全套件（Go TLS 名称）=====
+ETCD_TLS_CIPHER_SUITES="TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+
+# 单节点可达性探测：只验证 client 端口 TCP 连通，不要求 quorum。
+# 明文与 TLS 统一使用同一口径：init/up 逐台启动、部分节点尚未起来时，
+# 需要 quorum 的 endpoint health 会把“端口已监听但集群未凑齐”误判为不可达。
+_etcd_port_open() {
+    local node="$1"
+    node=$(_etcd_concrete_address "${node}" 2>/dev/null || printf '%s' "${node}")
+    timeout 3 bash -c "exec 3<>/dev/tcp/${node}/${YR_ETCD_CLIENT_PORT}" 2>/dev/null
 }
 
 # ===== 定位 etcd（显式路径 → 独立安装 → 旧版 yr 包） =====
@@ -166,22 +311,140 @@ AGENT_RUNTIME_ETCD_DATA_PREFIXES=("/datasystem/" "/scheduler/" "/yr/")
 #   - 数据目录为空 → new（全新 bootstrap）
 # etcd 3.5 实测：有数据时即使写 new 也会自动检测并从 WAL 恢复，但写 existing 语义更明确。
 _yr_generate_etcd_unit() {
-    local etcd_bin node_name initial_cluster advertise_ip cluster_state
+    local etcd_bin node_name initial_cluster advertise_ip cluster_state single_node wildcard_resolved=0
+    local etcd_nodes etcd_member_count=0 _node
     etcd_bin=$(_yr_etcd_bin_path) \
         || error "Cannot locate etcd; run agentos.sh install or set ETCD_BIN_PATH"
     node_name=$(_yr_cfg etcd-name) || error "Failed to derive etcd node name"
     initial_cluster=$(_yr_cfg initial-cluster) || error "Failed to build initial-cluster"
     advertise_ip=$(_yr_cfg etcd-advertise-ip) \
         || error "Failed to derive etcd advertise IP"
+    single_node=$(_yr_cfg single-node 2>/dev/null || echo "0")
+    # scheme 兼容性按“etcd 成员数”判断：整个集群的 single_node 只表示 cluster_nodes
+    # 长度为 1，多节点集群可以只有 1 个 etcd 节点；单成员 etcd 会采纳新的 peer URL，
+    # 而多成员数据换 scheme 后可能互不握手（无 quorum），不能用 single_node 代替。
+    etcd_nodes=$(_yr_cfg etcd-nodes 2>/dev/null || true)
+    for _node in ${etcd_nodes}; do
+        etcd_member_count=$((etcd_member_count + 1))
+    done
 
-    # 有 member/ 子目录说明已有 etcd 数据，用 existing 状态恢复；否则用 new 全新启动
+    # 宿主机侧禁止通配监听：通配配置仅允许单机调试，并解析为具体本机地址。
+    case "${advertise_ip}" in
+        0.0.0.0|::|\[::\])
+            [ "${single_node}" = "1" ] \
+                || error "wildcard etcd advertise IP requires a single-node debug inventory: ${advertise_ip}"
+            advertise_ip=$(_etcd_concrete_address "${advertise_ip}") \
+                || error "cannot resolve wildcard etcd advertise IP to a local address"
+            initial_cluster="${initial_cluster//\[::\]/${advertise_ip}}"
+            initial_cluster="${initial_cluster//0.0.0.0/${advertise_ip}}"
+            initial_cluster="${initial_cluster//::/${advertise_ip}}"
+            wildcard_resolved=1
+            info "etcd wildcard advertise IP resolved to ${advertise_ip}"
+            ;;
+    esac
+    ETCD_BIND_IP="${advertise_ip}"
+
+    local scheme="http"
+    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
+        scheme="https"
+        # initial-cluster 由 config.py 以 http:// 生成，TLS 模式下统一改为 https://。
+        initial_cluster="${initial_cluster//http:\/\//https:\/\/}"
+    fi
+
+    # 有 member/ 子目录说明已有 etcd 数据，用 existing 状态恢复；否则用 new 全新启动。
+    # existing 数据的 member peer URL 已固化：TLS scheme 切换或通配地址解析会改变
+    # --initial-advertise-peer-urls，etcd 可能拒绝启动。
+    # 是否“真的切换了 scheme”以 bootstrap 时写入的标记为准，而不是仅凭
+    # “存在数据 + TLS 开启 + 多节点”推断；否则用 https bootstrap 的多节点集群
+    # 每次重启/升级都会被误判为明文旧数据而永久无法启动。
     if [ -d "${AGENT_RUNTIME_ETCD_DATA_DIR}/member" ]; then
+        # 通配 advertise IP 只允许单机调试配置；单成员 etcd 会采纳解析后的新 peer URL，
+        # 二次 up 不应被拒绝。只有多成员数据仍禁止（可能无 quorum）。
+        if [ "${wildcard_resolved}" = "1" ] && [ "${etcd_member_count}" -gt 1 ]; then
+            error "existing multi-member etcd data uses a wildcard advertise IP resolved to ${advertise_ip}; run './etcd.sh clean -y' (or use --force-new-cluster) before up"
+        fi
+        local recorded_scheme=""
+        if [ -r "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" ]; then
+            recorded_scheme=$(tr -d '[:space:]' < "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" 2>/dev/null || true)
+        fi
+        if [ -z "${recorded_scheme}" ]; then
+            # 标记引入之前的旧数据：无法判断来源。单成员 etcd 会采纳新 peer URL；
+            # 多成员数据换 scheme 后可能进程存活但互不握手（无 quorum），etcd 不会退出，
+            # 因此不能按“启动失败”兜底，也绝不能把当前 scheme 写成标记（会掩盖问题）。
+            if [ "${etcd_member_count}" -le 1 ]; then
+                ETCD_PEER_SCHEME_RECORD=1
+            else
+                ETCD_PEER_SCHEME_RECORD=0
+                if [ "${scheme}" = "https" ]; then
+                    warning "existing multi-member etcd data has no recorded peer scheme; starting it as-is with https:// peer URLs, but compatibility cannot be verified (etcd may stay active without quorum if the data was bootstrapped with http:// peers). After all nodes are up, verify with 'etcdctl endpoint health'; if unhealthy, stop all nodes and re-bootstrap (./etcd.sh clean -y or --force-new-cluster). Scheme marker is not written until this is resolved."
+                fi
+            fi
+        elif [ "${recorded_scheme}" != "${scheme}" ]; then
+            if [ "${etcd_member_count}" -le 1 ]; then
+                warning "existing single-member etcd data was bootstrapped with ${recorded_scheme}:// peer URLs; reusing it with ${scheme}:// (single-member etcd adopts the new peer URL)"
+                ETCD_PEER_SCHEME_RECORD=1
+            else
+                error "existing etcd data was bootstrapped with ${recorded_scheme}:// peer URLs and cannot be reused with ${scheme}://; stop all nodes and re-bootstrap (./etcd.sh clean -y or --force-new-cluster)"
+            fi
+        else
+            ETCD_PEER_SCHEME_RECORD=1
+        fi
         cluster_state="existing"
-        info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, state=existing (data preserved)"
+        info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=existing (data preserved)"
     else
         cluster_state="new"
-        info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, state=new (clean bootstrap)"
+        ETCD_PEER_SCHEME_RECORD=1
+        info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=new (clean bootstrap)"
     fi
+
+    # 客户端监听保留回环 + 节点 IP：节点 IP 服务跨机/配置中的 etcd_nodes，
+    # 回环服务本机未显式配置 endpoint 的消费者（避免 127.0.0.1 回退链失效）。
+    local client_listen="${scheme}://${advertise_ip}:${YR_ETCD_CLIENT_PORT}"
+    if [ "${advertise_ip}" != "127.0.0.1" ]; then
+        client_listen="${scheme}://127.0.0.1:${YR_ETCD_CLIENT_PORT},${client_listen}"
+    fi
+    local -a etcd_args=(
+        "--name ${node_name}"
+        "--data-dir ${AGENT_RUNTIME_ETCD_DATA_DIR}"
+        "--unsafe-no-fsync=false"
+        "--auto-compaction-mode=revision"
+        "--auto-compaction-retention=100000"
+        "--quota-backend-bytes=8589934592"
+        "--snapshot-count=10000"
+        "--heartbeat-interval=250"
+        "--election-timeout=2500"
+        "--pre-vote=true"
+        "--strict-reconfig-check=true"
+        "--listen-client-urls ${client_listen}"
+        "--advertise-client-urls ${scheme}://${advertise_ip}:${YR_ETCD_CLIENT_PORT}"
+        "--listen-peer-urls ${scheme}://${advertise_ip}:32380"
+        "--initial-advertise-peer-urls ${scheme}://${advertise_ip}:32380"
+    )
+    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
+        etcd_args+=(
+            "--cert-file ${ETCD_TLS_CERT}"
+            "--key-file ${ETCD_TLS_KEY}"
+            "--trusted-ca-file ${ETCD_TLS_CA}"
+            "--client-cert-auth=true"
+            "--peer-cert-file ${ETCD_TLS_CERT}"
+            "--peer-key-file ${ETCD_TLS_KEY}"
+            "--peer-trusted-ca-file ${ETCD_TLS_CA}"
+            "--peer-client-cert-auth=true"
+            "--tls-min-version TLS1.2"
+            "--cipher-suites ${ETCD_TLS_CIPHER_SUITES}"
+        )
+    fi
+    etcd_args+=(
+        "--initial-cluster ${initial_cluster}"
+        "--initial-cluster-state ${cluster_state}"
+        "--initial-cluster-token etcd-cluster-1"
+    )
+
+    local exec_args="" arg sep=""
+    for arg in "${etcd_args[@]}"; do
+        exec_args+="${sep}    ${arg}"
+        sep=" \\"$'\n'
+    done
 
     cat > "${AGENT_RUNTIME_ETCD_UNIT}" <<EOF
 [Unit]
@@ -193,24 +456,7 @@ StartLimitBurst=5
 
 [Service]
 ExecStart=${etcd_bin} \\
-    --name ${node_name} \\
-    --data-dir ${AGENT_RUNTIME_ETCD_DATA_DIR} \\
-    --unsafe-no-fsync=false \\
-    --auto-compaction-mode=revision \\
-    --auto-compaction-retention=100000 \\
-    --quota-backend-bytes=8589934592 \\
-    --snapshot-count=10000 \\
-    --heartbeat-interval=250 \\
-    --election-timeout=2500 \\
-    --pre-vote=true \\
-    --strict-reconfig-check=true \\
-    --listen-client-urls http://0.0.0.0:32379 \\
-    --advertise-client-urls http://${advertise_ip}:32379 \\
-    --listen-peer-urls http://0.0.0.0:32380 \\
-    --initial-advertise-peer-urls http://${advertise_ip}:32380 \\
-    --initial-cluster ${initial_cluster} \\
-    --initial-cluster-state ${cluster_state} \\
-    --initial-cluster-token etcd-cluster-1
+${exec_args}
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=0
@@ -235,8 +481,11 @@ etcd_up() {
     fi
 
     info "This host is an etcd node, generating ${AGENT_RUNTIME_ETCD_SVC} unit"
+    _etcd_tls_material
+    _etcd_stage_tls_material
     mkdir -p "${AGENT_RUNTIME_ETCD_DATA_DIR}"
 
+    ETCD_PEER_SCHEME_RECORD=0
     _yr_generate_etcd_unit
     systemctl daemon-reload
     systemctl enable --now "${AGENT_RUNTIME_ETCD_SVC}" || error "Failed to start ${AGENT_RUNTIME_ETCD_SVC}"
@@ -248,6 +497,28 @@ etcd_up() {
     done
     systemctl is-active --quiet "${AGENT_RUNTIME_ETCD_SVC}" \
         || error "${AGENT_RUNTIME_ETCD_SVC} not active, see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
+    local advertise_ip i
+    advertise_ip="${ETCD_BIND_IP:-$(_yr_cfg etcd-advertise-ip)}" \
+        || error "Failed to derive etcd advertise IP"
+    # 只探测端口监听：多节点逐台 init/up 时集群尚未形成 quorum，
+    # endpoint health 会误判；TLS 握手与 quorum 由各消费组件连接时验证。
+    for i in $(seq 1 "${YR_HEALTH_CHECK_RETRIES}"); do
+        _etcd_port_open "${advertise_ip}" && break
+        sleep 1
+    done
+    _etcd_port_open "${advertise_ip}" \
+        || error "${AGENT_RUNTIME_ETCD_SVC} client port not listening (${advertise_ip}:${YR_ETCD_CLIENT_PORT}), see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
+    # 启动成功后再落 scheme 标记：启动失败或来源未知时不写入，下次仍走兼容路径。
+    local scheme="http"
+    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
+        scheme="https"
+    fi
+    if [ "${ETCD_PEER_SCHEME_RECORD}" = "1" ]; then
+        printf '%s\n' "${scheme}" > "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" \
+            || warning "Failed to record etcd peer scheme at ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}"
+    else
+        warning "etcd peer scheme marker not written (prior scheme unknown); after verifying cluster health, record it with: echo ${scheme} > ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}"
+    fi
     success "${AGENT_RUNTIME_ETCD_SVC} up"
 }
 
@@ -261,6 +532,11 @@ etcd_down() {
     rm -f "${AGENT_RUNTIME_ETCD_UNIT}"
     systemctl reset-failed "${AGENT_RUNTIME_ETCD_SVC}" 2>/dev/null || true
     systemctl daemon-reload
+    # unit 已删除，本脚本落盘的证书副本不再需要；只删管理的三个文件，
+    # 保留运维自备的客户端证书等其他内容。
+    rm -f "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" \
+        "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" \
+        "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key"
     success "${AGENT_RUNTIME_ETCD_SVC} down (data preserved at ${AGENT_RUNTIME_ETCD_DATA_DIR})"
 }
 
@@ -333,6 +609,7 @@ EOF
 
     etcdctl=$(_yr_etcdctl_path) \
         || error "Cannot locate etcdctl binary (tried: PATH, yr config dump, yr third_party)"
+    _etcd_tls_material
 
     # 从 config 读取 etcd 节点列表，构造 endpoints
     local nodes
@@ -341,10 +618,11 @@ EOF
 
     endpoints=""
     for node in ${nodes}; do
+        node=$(_etcd_concrete_address "${node}" 2>/dev/null || printf '%s' "${node}")
         if [ -n "${endpoints}" ]; then
             endpoints="${endpoints},"
         fi
-        endpoints="${endpoints}http://${node}:${YR_ETCD_CLIENT_PORT}"
+        endpoints="${endpoints}${ETCD_CLIENT_SCHEME}://${node}:${YR_ETCD_CLIENT_PORT}"
     done
 
     local -a prefixes=("${AGENT_RUNTIME_ETCD_DATA_PREFIXES[@]}")
@@ -365,7 +643,7 @@ EOF
     info "Cleaning legacy openyuanrong etcd data (endpoints: ${endpoints})..."
     for prefix in "${prefixes[@]}"; do
         local deleted
-        deleted=$(ETCDCTL_API=3 "${etcdctl}" --endpoints="${endpoints}" del "${prefix}" --prefix 2>/dev/null) \
+        deleted=$(ETCDCTL_API=3 "${etcdctl}" --endpoints="${endpoints}" "${_ETCD_CTL_ARGS[@]}" del "${prefix}" --prefix 2>/dev/null) \
             && info "  cleaned prefix: ${prefix} (${deleted} keys)" \
             || warning "  failed to clean prefix: ${prefix} (may not exist)"
     done
@@ -379,19 +657,29 @@ EOF
 etcd_check() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
 
+    # 连通性检查只验 TCP，不依赖证书；证书材料缺失时给出告警后继续探测，
+    # 不能在这里 error 退出而遮蔽“etcd 是否可达”这个真实原因。
+    local cert_path scheme="http"
+    cert_path=$(_yr_cfg security-certificate-path 2>/dev/null || true)
+    [ -n "${cert_path}" ] && scheme="https"
+    if _etcd_tls_material 0; then
+        scheme="${ETCD_CLIENT_SCHEME}"
+    else
+        warning "strict mode enabled but common certificate material is missing (ca/cert/key); checking TCP reachability only"
+    fi
+
     local nodes node
     nodes=$(_yr_cfg etcd-nodes) || error "Failed to read etcd_nodes from config"
     [ -n "${nodes}" ] || error "etcd_nodes is empty in config"
 
     for node in ${nodes}; do
-        # bash /dev/tcp 探测：3s 超时，成功即返回
-        if timeout 3 bash -c "exec 3<>/dev/tcp/${node}/${YR_ETCD_CLIENT_PORT}" 2>/dev/null; then
-            info "etcd reachable at ${node}:${YR_ETCD_CLIENT_PORT}"
+        if _etcd_port_open "${node}"; then
+            info "etcd reachable at ${scheme}://${node}:${YR_ETCD_CLIENT_PORT}"
             return 0
         fi
     done
 
-    warning "No etcd node reachable on port ${YR_ETCD_CLIENT_PORT} (checked: ${nodes})"
+    warning "No etcd node reachable on ${scheme}://...:${YR_ETCD_CLIENT_PORT} (checked: ${nodes})"
     return 1
 }
 
@@ -432,6 +720,12 @@ etcd_status() {
         echo "etcd|${AGENT_RUNTIME_ETCD_SVC}.service|stopped|unit not found|${etcd_ver}"
         return 0
     fi
+    # status 只读：证书材料缺失时输出 failed + 原因，不能 error() 退出，
+    # 否则 agentos.sh status 过滤后整行消失，运维看不到真实原因。
+    if ! _etcd_tls_material 0; then
+        echo "etcd|${AGENT_RUNTIME_ETCD_SVC}.service|failed|certificate material missing (ca/cert/key); run './agentos.sh init'|${etcd_ver}"
+        return 1
+    fi
 
     local unit_state nodes node reachable
 
@@ -448,13 +742,13 @@ etcd_status() {
         nodes=$(_yr_cfg etcd-nodes 2>/dev/null || true)
         reachable=""
         for node in ${nodes}; do
-            if timeout 3 bash -c "exec 3<>/dev/tcp/${node}/${YR_ETCD_CLIENT_PORT}" 2>/dev/null; then
+            if _etcd_port_open "${node}"; then
                 reachable="${node}"
                 break
             fi
         done
         if [ -n "${reachable}" ]; then
-            echo "etcd|${AGENT_RUNTIME_ETCD_SVC}.service|running|${reachable}:${YR_ETCD_CLIENT_PORT}|${etcd_ver}"
+            echo "etcd|${AGENT_RUNTIME_ETCD_SVC}.service|running|${ETCD_CLIENT_SCHEME}://${reachable}:${YR_ETCD_CLIENT_PORT}|${etcd_ver}"
             return 0
         fi
         echo "etcd|${AGENT_RUNTIME_ETCD_SVC}.service|failed|unit active, port unreachable|${etcd_ver}"

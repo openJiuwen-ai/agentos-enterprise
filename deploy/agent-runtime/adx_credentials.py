@@ -36,10 +36,12 @@ def install(path, value):
         os.unlink(temporary)
 
 
-def provision(master, token_file, redis_file, master_local=False):
-    paths = [Path(token_file), Path(redis_file)]
+def provision(master, token_file, redis_file=None, master_local=False):
+    paths = [Path(token_file)]
+    if redis_file:
+        paths.append(Path(redis_file))
     if master_local:
-        if not paths[1].is_file() or not paths[1].read_bytes().strip():
+        if len(paths) > 1 and (not paths[1].is_file() or not paths[1].read_bytes().strip()):
             raise ValueError("Master Redis password is missing; run init first")
         if not paths[0].exists():
             install(paths[0], (secrets.token_hex(32) + "\n").encode())
@@ -57,7 +59,7 @@ def provision(master, token_file, redis_file, master_local=False):
     if result.returncode:
         raise RuntimeError("Master credential fetch failed; the deployment SSH account must have verified host trust and permission to read the generated credential files")
     values = json.loads(result.stdout)
-    if not isinstance(values, list) or len(values) != 2:
+    if not isinstance(values, list) or len(values) != len(paths):
         raise ValueError("invalid Master credential response")
     decoded = [base64.b64decode(value, validate=True) for value in values]
     if any(not value.strip() or len(value) > 4096 for value in decoded):
@@ -75,6 +77,6 @@ if __name__ == "__main__":
     parser.add_argument("--master", required=True)
     parser.add_argument("--master-local", action="store_true")
     parser.add_argument("--token-file", required=True)
-    parser.add_argument("--redis-file", required=True)
+    parser.add_argument("--redis-file", default="")
     args = parser.parse_args()
     provision(args.master, args.token_file, args.redis_file, args.master_local)

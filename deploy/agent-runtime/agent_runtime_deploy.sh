@@ -95,10 +95,11 @@ _adx_prepare_environment() {
     fi
     local credential_args=()
     [ "${IS_MASTER}" != "1" ] || credential_args+=(--master-local)
+    # 外置 Redis（ADX_REDIS_URL）不需要本机 Redis 口令文件；只取业务 token。
+    [ -n "${ADX_REDIS_URL:-}" ] || credential_args+=(--redis-file "${ADX_REDIS_PASSWORD_FILE}")
     "${ADX_BUSINESS_PYTHON}" "${SCRIPT_DIR}/adx_credentials.py" \
         --master "$(_adx_cfg coordinator-ip)" "${credential_args[@]}" \
         --token-file "${ADX_SECRETS_DIR}/agentos-tenant-key" \
-        --redis-file "${ADX_REDIS_PASSWORD_FILE}" \
         || error "Failed to provision ADX credentials through deployment SSH"
     local redis_host="${ADX_MASTER_HOST}"
     [ "${IS_MASTER}" != "1" ] || redis_host="127.0.0.1"
@@ -379,7 +380,7 @@ _adx_assert_effective_config() {
     node_ip=$(get_local_ip)
     case "${role}" in
         coordinator)
-            printf '%s' "${dump}" | grep -q "redis_url: redis://" \
+            printf '%s' "${dump}" | grep -Eq "redis_url: rediss?://" \
                 || error "effective config check: redis_url missing/invalid in ${conf}"
             printf '%s' "${dump}" | grep -q "metrics_listen: " \
                 || error "effective config check: coordinator metrics_listen missing in ${conf}"
@@ -401,7 +402,7 @@ _adx_assert_effective_config() {
                 || error "effective config check: node metrics_listen missing in ${conf}"
             ;;
         ingress-api)
-            printf '%s' "${dump}" | grep -q "redis_url: redis://" \
+            printf '%s' "${dump}" | grep -Eq "redis_url: rediss?://" \
                 || error "effective config check: redis_url missing/invalid in ${conf}"
             ;;
     esac
