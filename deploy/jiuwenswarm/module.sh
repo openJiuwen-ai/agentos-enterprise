@@ -98,6 +98,15 @@ jiuwenswarm_run_deploy() {
     shift
     local entry="${JIUWENSWARM_DEPLOY_DIR}/deploy.sh"
     [ -f "${entry}" ] || error "Swarm archive is missing the application deploy.sh entrypoint; rebuild the release with an ADX-capable Swarm artifact"
+    # AgentOS 前端由管理面提供，未显式选择 web 模块时清掉旧部署遗留的静态 Web。
+    # up 在主备判定之前执行，因此 standby 节点同样会被清理。
+    local module web_selected=0
+    for module in "$@"; do
+        if [ "${module}" = web ]; then web_selected=1; fi
+    done
+    if [ "${web_selected}" -eq 0 ]; then
+        jiuwenswarm_retire_web_service
+    fi
     export SWARM_PYTHON="${ADX_BUSINESS_PYTHON:-python3.11}"
     # Existing Swarm archives select the AgentOS handlers with this nonempty marker.
     export SWARM_SETTINGS=agentos
@@ -127,6 +136,20 @@ jiuwenswarm_run_deploy() {
     )
 }
 
+# 停用并删除指定 systemd unit 的 unit 文件、drop-in 与开机自启链接（本机）。
+# 返回非零表示 disable 失败，调用方可据此提示自启残留风险。
+jiuwenswarm_disable_unit() {
+    local svc_name="$1" disabled=0
+    if systemctl disable --now "${svc_name}" >/dev/null 2>&1; then
+        disabled=1
+    fi
+    systemctl reset-failed "${svc_name}" 2>/dev/null || true
+    rm -rf "/etc/systemd/system/${svc_name}.service" \
+        "/etc/systemd/system/${svc_name}.service.d" \
+        "/etc/systemd/system/multi-user.target.wants/${svc_name}.service"
+    [ "${disabled}" -eq 1 ]
+}
+
 # 停用并禁用 jiuwenswarm-gateway 和 jiuwenswarm-web 的 systemd 服务（本机），清理 unit 文件与 drop-in
 # uninstall 是本机操作（与 install 对称），故仅处理本机 systemd 服务；
 jiuwenswarm_disable_systemd() {
@@ -139,9 +162,7 @@ jiuwenswarm_disable_systemd() {
         local svc_name
         svc_name=$(basename "${unit_file}" .service)
         info "Disabling systemd service ${svc_name}..."
-        systemctl disable --now "${svc_name}" 2>/dev/null || true
-        systemctl reset-failed "${svc_name}" 2>/dev/null || true
-        rm -rf "${unit_file}" "/etc/systemd/system/${svc_name}.service.d"
+        jiuwenswarm_disable_unit "${svc_name}" || true
     done
 
     systemctl daemon-reload 2>/dev/null || true
@@ -150,6 +171,48 @@ jiuwenswarm_disable_systemd() {
     else
         info "No jiuwenswarm systemd unit found, skipping"
     fi
+}
+
+# 清理旧部署遗留的 Swarm 静态 Web 服务（jiuwenswarm-web，5173）。
+# AgentOS 前端由管理面提供，该服务无消费方；显式选择 web 模块（调试入口）时不清理。
+jiuwenswarm_retire_web_service() {
+    local unit_file svc_name pidfile pid cmdline
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        for unit_file in /etc/systemd/system/jiuwenswarm-web*.service; do
+            [ -f "${unit_file}" ] || continue
+            svc_name=$(basename "${unit_file}" .service)
+            info "Retiring ${svc_name}; AgentOS does not use the Swarm static web UI"
+            # disable 失败时仍删除 unit，由下面的进程清理兜底，避免 5173 继续监听。
+            jiuwenswarm_disable_unit "${svc_name}" \
+                || warning "Failed to disable ${svc_name}; falling back to process cleanup"
+        done
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    # 停止 nohup 模式（或 systemd 停止失败）遗留的进程。/tmp 下的 pidfile 可被任意
+    # 本地用户创建、替换或仿冒：只接受属主为当前用户的普通文件，且 /proc/<pid>/cmdline
+    # 确认是 jiuwenswarm-web 时才结束该 PID；其余情况只删除文件本身。
+    for pidfile in /tmp/jiuwenswarm-web*.pid; do
+        [ -e "${pidfile}" ] || [ -L "${pidfile}" ] || continue
+        if [ ! -L "${pidfile}" ] && [ -f "${pidfile}" ] \
+            && [ "$(stat -c %u "${pidfile}" 2>/dev/null)" = "${EUID}" ]; then
+            pid=$(head -c 32 "${pidfile}" 2>/dev/null | tr -d '[:space:]') || pid=""
+            case "${pid}" in
+                ''|*[!0-9]*) ;;
+                *)
+                    cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null) || cmdline=""
+                    case "${cmdline}" in
+                        *jiuwenswarm-web*) kill "${pid}" 2>/dev/null || true ;;
+                    esac
+                    ;;
+            esac
+        fi
+        rm -f "${pidfile}"
+    done
+    pkill -f '[j]iuwenswarm-web' >/dev/null 2>&1 || true
+    if pgrep -f '[j]iuwenswarm-web' >/dev/null 2>&1; then
+        warning "jiuwenswarm-web is still running; stop it manually (port 5173)"
+    fi
+    return 0
 }
 
 jiuwenswarm_uninstall() {
@@ -169,7 +232,7 @@ jiuwenswarm_uninstall() {
 }
 
 # 只读探测本机 jiuwenswarm 运行状态
-# 检测 jiuwenswarm-gateway 和 jiuwenswarm-web 两个服务
+# 只检测 jiuwenswarm-gateway；静态 Web(jiuwenswarm-web) 不参与 AgentOS 服务编排
 # 输出格式: jiuwenswarm|<service>|<state>|<detail>|<version>
 jiuwenswarm_status() {
     local rc=0
@@ -180,24 +243,22 @@ jiuwenswarm_status() {
     pkg_ver=$("${ADX_BUSINESS_PYTHON:-python3.11}" -c "from importlib.metadata import version; print(version('jiuwenswarm'))" 2>/dev/null || true)
     [ -n "${pkg_ver}" ] && jwsw_ver="${pkg_ver}"
 
-    # systemd 模式：枚举 gateway 和 web 两类 unit
+    # systemd 模式：枚举 gateway unit
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         local unit_file found=0
-        for unit_file in /etc/systemd/system/jiuwenswarm-gateway*.service /etc/systemd/system/jiuwenswarm-web*.service; do
+        for unit_file in /etc/systemd/system/jiuwenswarm-gateway*.service; do
             [ -f "${unit_file}" ] || continue
             found=1
             local svc_name
             svc_name=$(basename "${unit_file}" .service)
 
-            # gateway 类 unit 受 ExecStartPre VIP 门控（agentos-check-ingress-master）：
+            # gateway unit 受 ExecStartPre VIP 门控（agentos-check-ingress-master）：
             # 本机为 master_nodes 成员但未持有 ingress VIP 时，unit 拒启进入 failed 属预期待命形态，
             # 应与 agent-gateway_status 一致判 n/a（不计数 failed、不拉高 RC），而非误报故障。
-            if [[ "${svc_name}" == jiuwenswarm-gateway* ]]; then
-                if ! command -v /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1 \
-                    || ! /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1; then
-                    echo "jiuwenswarm|${svc_name}|n/a|not ingress master"
-                    continue
-                fi
+            if ! command -v /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1 \
+                || ! /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1; then
+                echo "jiuwenswarm|${svc_name}|n/a|not ingress master"
+                continue
             fi
 
             local state detail
@@ -220,34 +281,19 @@ jiuwenswarm_status() {
         # 无 unit 文件，落入进程模式
     fi
 
-    # 进程模式：pgrep 检测 jiuwenswarm-gateway 和 jiuwenswarm-web
-    _jwsw_pids_of() {
-        local pat="$1"
-        if command -v pgrep >/dev/null 2>&1; then
-            pgrep -f "${pat}" 2>/dev/null || true
-        else
-            ps -ef 2>/dev/null | grep "${pat}" | grep -v grep | awk '{print $2}' || true
-        fi
-    }
-
-    local gw_pids web_pids gw_alive=0 web_alive=0
-    gw_pids=$(_jwsw_pids_of 'jiuwenswarm-gateway')
-    [ -n "${gw_pids}" ] && gw_alive=1
-    web_pids=$(_jwsw_pids_of 'jiuwenswarm-web')
-    [ -n "${web_pids}" ] && web_alive=1
+    # 进程模式：pgrep 检测 jiuwenswarm-gateway
+    local gw_alive=0
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -f 'jiuwenswarm-gateway' >/dev/null 2>&1; then gw_alive=1; fi
+    elif ps -ef 2>/dev/null | grep 'jiuwenswarm-gateway' | grep -v grep >/dev/null 2>&1; then
+        gw_alive=1
+    fi
 
     # gateway 状态
     if [ "${gw_alive}" -eq 1 ]; then
         echo "jiuwenswarm|jiuwenswarm-gateway|running|active|${jwsw_ver}"
     else
         echo "jiuwenswarm|jiuwenswarm-gateway|stopped|no process|${jwsw_ver}"
-    fi
-
-    # web 状态
-    if [ "${web_alive}" -eq 1 ]; then
-        echo "jiuwenswarm|jiuwenswarm-web|running|active|${jwsw_ver}"
-    else
-        echo "jiuwenswarm|jiuwenswarm-web|stopped|no process|${jwsw_ver}"
     fi
 
     return ${rc}

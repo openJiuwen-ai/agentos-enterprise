@@ -34,11 +34,26 @@ swarm_export_environment() {
     export PATH="$(dirname "${executable}"):${PATH}"
 }
 
+# Whether the current invocation explicitly selected a module (MODULES is
+# already resolved by args_handler.sh).
+swarm_module_selected() {
+    local module
+    for module in "${MODULES[@]}"; do
+        [ "${module}" = "$1" ] && return 0
+    done
+    return 1
+}
+
 swarm_prepare_service_environment() {
     local host service temporary directory key value
+    local -a services=("$(gateway_service_name)")
     host=$(get_local_ip)
     gateway_has_systemd "${host}" || return 0
-    for service in "$(gateway_service_name)" "$(web_service_name)"; do
+    # AgentOS serves the frontend through the management plane, so the static
+    # web service is not part of the default deployment; its drop-in is only
+    # prepared when the web module is explicitly selected.
+    swarm_module_selected web && services+=("$(web_service_name)")
+    for service in "${services[@]}"; do
         directory="/etc/systemd/system/${service}.service.d"
         temporary=$(mktemp)
         {
@@ -98,7 +113,10 @@ main() {
     for argument in "$@"; do
         case "${argument}" in gateway|web|jiuwenswarm) explicit=1 ;; esac
     done
-    if [ "${explicit}" -eq 0 ]; then set -- "$@" gateway web; fi
+    # AgentOS serves the frontend through the management plane, so the Swarm
+    # static web service is not started by default; `up web` remains available
+    # for explicit debugging.
+    if [ "${explicit}" -eq 0 ]; then set -- "$@" gateway; fi
     parse_args "$@"
     check_dependency
     case "${CMD}" in

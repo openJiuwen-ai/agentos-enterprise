@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|
 | JiuwenSwarm Gateway | jiuwenswarm-gateway | **19001** | 主机ip | HTTP/REST | 网关 API |
 | JiuwenSwarm Web/WS | jiuwenswarm-gateway | **19000** | 主机ip | HTTP/WebSocket | WebSocket 通道 |
-| JiuwenSwarm 静态 Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Web UI |
+| JiuwenSwarm 静态 Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | 仅显式 `up web` 调试时启动；AgentOS 默认不部署（前端由管理面提供） |
 | JiuwenSwarm 业务 SSH | jiuwenswarm-gateway | **2223** | 主机ip | SSH | 业务 SSH 入口 |
 | A2X 注册中心 | agent-gateway 模块 | **4003** | 主机ip | HTTP/REST | agent-registry |
 | ADX 数据面 Ingress | agentos-adx-ingress | **8080** | 沙箱网桥ip | HTTP | 沙箱侧入口 |

@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|
 | JiuwenSwarm Gateway | jiuwenswarm-gateway | **19001** | host IP | HTTP/REST | Gateway API |
 | JiuwenSwarm Web/WS | jiuwenswarm-gateway | **19000** | host IP | HTTP/WebSocket | WebSocket channel |
-| JiuwenSwarm Static Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Web UI |
+| JiuwenSwarm Static Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Started only by an explicit `up web` for debugging; not deployed by default on AgentOS (the management plane serves the frontend) |
 | JiuwenSwarm Business SSH | jiuwenswarm-gateway | **2223** | host IP | SSH | Business SSH entry |
 | A2X Registry | agent-gateway module | **4003** | host IP | HTTP/REST | agent-registry |
 | ADX Data-Plane Ingress | agentos-adx-ingress | **8080** | sandbox bridge IP | HTTP | Sandbox-side entry |

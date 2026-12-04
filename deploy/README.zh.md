@@ -189,9 +189,9 @@ cluster:
 
 新用户模板保持 `<目录>/config/config.yaml`、`<目录>/config/.env` 布局。create-user 和 Workspace API 使用同一个初始化入口；已有文件和值、所有者与权限保留。没有应用描述文件时，默认模板目录为 `~/.jiuwenswarm`。
 
-`.env.custom` 的监听与会话字段留空表示未显式覆盖，先使用已安装 `.env` 的有效值，再使用运行时默认值。默认仍为 Gateway 19001、WebSocket 19000、静态 Web 5173，Python 3.11。这样升级不会用包内默认端口覆盖已安装的非默认端口。
+`.env.custom` 的监听与会话字段留空表示未显式覆盖，先使用已安装 `.env` 的有效值，再使用运行时默认值。默认仍为 Gateway 19001、WebSocket 19000、Python 3.11，静态 Web 配置端口为 5173。这样升级不会用包内默认端口覆盖已安装的非默认端口。静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
 
-`FRONTEND_HOST` 是原静态 Web 监听地址，不是 YuanRong 专属字段；静态 Web 端口使用 `WEB_STATIC_PORT`。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 保留原配置入口。运行脚本统一使用 `PYTHON_VERSION`，旧键仅在升级迁移时转换；旧函数注册和调用参数不再使用。
+`FRONTEND_HOST` 是原静态 Web 监听地址，不是 YuanRong 专属字段；静态 Web 端口使用 `WEB_STATIC_PORT`。这些配置项仍会保留在生成的 `.env` 中，供显式启动静态 Web 时使用。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 保留原配置入口。运行脚本统一使用 `PYTHON_VERSION`，旧键仅在升级迁移时转换；旧函数注册和调用参数不再使用。
 
 Gateway 和新用户模板沿用主干的 `config.yaml` 顶层 `trace_otlp_endpoints` 开关：取第一个 collector 的 OTLP gRPC 地址，空列表关闭。配置准备继续使用 `scripts/agentos_trace.py`，保持 `trace_enabled`、telemetry 和 Agent/Team observability 同步。AgentServer 的 Front/Worker 生命周期轨迹由顶层 `runtime_observability` 块控制：`scripts/agentos_trace.py` 与另外两个 observability 块一样改写它的 `enabled`/`exporter`/`endpoint`，导出到同一个 collector。AgentOS 运行期跳过包内模板迁移，因此存量网关和用户配置缺少该块时，会在 `telemetry` 块后自动补入块头再写入三个键。
 
