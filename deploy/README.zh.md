@@ -12,8 +12,8 @@ Python Gateway + Supervisor AgentServer + gVisor（runsc）工具沙箱接线、
 | --- | --- | --- |
 | `jiuwenbox` | 沙箱服务 | 每台机器同构启动 jiuwenbox-server（随 jiuwenswarm whl 安装） |
 | `etcd` | etcd 独立二进制安装 | 从发布包内置压缩包安装 etcd 3.5.24，校验 SHA256、ELF 架构及版本；无需安装元戎 wheel |
-| `workspace-storage` | workspace 存储（autofs-nfs 后端） | NFS + autofs 共享挂载 + 每节点 agentos-workspace 服务（HTTP API / watchdog / autofs 缓存） |
-| `afs` | workspace 存储（AFS 后端，`AGENTOS_STORAGE_BACKEND=afs` 时顶替 workspace-storage） | Agent DX AFS 集群（afs-meta + afs-node，systemd 托管；二进制随 `--with-afs` ADX release 分发） |
+| `workspace-storage` | workspace 存储（autofs-nfs 兼容/回退后端，需显式选择） | NFS + autofs 共享挂载 + 每节点 agentos-workspace 服务（HTTP API / watchdog / autofs 缓存） |
+| `afs` | workspace 存储（默认后端） | Agent DX AFS 集群（afs-meta + afs-node，systemd 托管；二进制随 `--with-afs` ADX release 分发） |
 | `agent-runtime` | Agent 分布式运行时（具体选型: Agent DX 集群） | adxctl 安装/启停（systemd 托管；install 支持 adx-release 本地目录兜底） |
 | `agent-gateway` | A2X 注册中心 | a2x-registry 后端（sqlite 存储），优先 systemd 托管，抢占 ingress VIP 的节点启动 |
 | `jiuwenswarm` | jiuwenswarm gateway + web | gateway 进程 + web 前端（拆仓后 gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 一并安装；旧版 whl 内嵌 gateway，无独立 wheel 时兼容跳过） |
@@ -67,9 +67,9 @@ deploy/
 
 核心机制：**模块注册 + 钩子函数 + 调度引擎**。
 
-1. **模块注册**：`agentos.sh` 按存储后端（`AGENTOS_STORAGE_BACKEND`，默认 `autofs-nfs`）动态选择模块数组及其部署顺序：
-   - `autofs-nfs`（默认）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`
-   - `afs`（须显式指定）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`（`afs` 顶替 `workspace-storage`；两后端互斥，切换流程见下文「afs」）
+1. **模块注册**：`agentos.sh` 按存储后端（`AGENTOS_STORAGE_BACKEND`，默认 `afs`）动态选择模块数组及其部署顺序：
+   - `afs`（默认）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`
+   - `autofs-nfs`（显式回退）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`（`workspace-storage` 顶替 `afs`；两后端互斥，切换流程见下文「afs」）
    其中 `etcd`、`redis` 为**仅安装型模块**（`INSTALL_ONLY_MODULES`）：只参与 `install`/`uninstall`，`up`/`down`/`restart`/`status` 不调度（服务生命周期由 `etcd.sh` / `redis.sh` 的 `init`/`deinit` 管理）。
 2. **钩子约定**：每个模块在 `deploy/<module>/module.sh` 中实现 5 个钩子函数：
    - `<module>_up` — 启动/部署
@@ -390,9 +390,9 @@ workspace 目录通过 NFS + autofs 共享，归属记录存放在 etcd 单键�
 
 #### afs
 
-AFS（OwnerFs）workspace 存储模块：`AGENTOS_STORAGE_BACKEND=afs` 时启用，顶替 `workspace-storage`（autofs + NFS）成为 workspace 后端。`install` 校验 ADX release 包 `manifest.json` 的 `with_afs` 标记（`true` 才放行），并把包内 `bin/{afs-meta,afs-node}` 装到 `${AFS_ROOT}/bin`（默认 `/opt/agentos/afs`）——逐字节比对后**内容不同才覆盖**，换新 release 包重装即完成二进制升级；包内无 AFS 载荷（离线重跑、未打 AFS 的包）时保留现有二进制并告警，首次安装则会硬失败。`certificate_path` 非空时 AFS 读取 `material.env` 中的 Root CA、本节点 `internal` 证书链和私钥路径，节点间启用加密 mTLS，同时以同一内部证书连接启用客户端认证的 etcd。路径为空时 AFS 渲染无证书 Plain 配置并使用 HTTP etcd。两种模式都要求 `cluster_nodes` 为具体、非回环且不重复的 IPv4 地址，并将其渲染进两份 TOML，AFS 内部 NFS export 也仅向这些节点开放。Meta 只在 `master_nodes[0]` 启动并固定使用 `meta_store = "etcd"`；endpoint 依次取 `AFS_META_ETCD_ENDPOINTS`、`ETCD_ENDPOINT`、`config.yaml` 的 `etcd_nodes`，无协议地址按认证模式补全 `https://` 或 `http://`，显式协议不匹配时在启动前失败。`up` 幂等重渲染 unit 后启动 `agentos-afs-meta` / `agentos-afs-node`（systemd 托管，ExecStartPre 只准备本地 outlet 与 egress tmpfs）；Meta 就绪由 Node 的 AFS 注册重试判断。unit 内容有变化且服务已在跑时会 restart 使之生效。独立 `restart` 和 `agentos.sh restart` 都会在停服前按当前配置生成候选 TOML，并调用已安装 AFS 二进制校验；首个 master 校验 Meta 和 Node，其他节点只校验 Node。校验通过后才停服并替换配置，启动时直接复用已校验文件。AFS mTLS 使用实际 TCP 对端 IP 校验证书 SAN，多网卡主机必须通过 `--ip` 指定实际集群网卡，节点间不支持 SNAT/NAT 地址转换。
+AFS（OwnerFs）是默认 workspace 存储模块，顶替 `workspace-storage`（autofs + NFS）成为 workspace 后端。`install` 校验 ADX release 包 `manifest.json` 的 `with_afs` 标记（`true` 才放行），并把包内 `bin/{afs-meta,afs-node}` 装到 `${AFS_ROOT}/bin`（默认 `/opt/agentos/afs`）——逐字节比对后**内容不同才覆盖**，换新 release 包重装即完成二进制升级；包内无 AFS 载荷（离线重跑、未打 AFS 的包）时保留现有二进制并告警，首次安装则会硬失败。`certificate_path` 非空时 AFS 读取 `material.env` 中的 Root CA、本节点 `internal` 证书链和私钥路径，节点间启用加密 mTLS，同时以同一内部证书连接启用客户端认证的 etcd。路径为空时 AFS 渲染无证书 Plain 配置并使用 HTTP etcd。两种模式都要求 `cluster_nodes` 为具体、非回环且不重复的 IPv4 地址，并将其渲染进两份 TOML，AFS 内部 NFS export 也仅向这些节点开放。Meta 只在 `master_nodes[0]` 启动并固定使用 `meta_store = "etcd"`；endpoint 依次取 `AFS_META_ETCD_ENDPOINTS`、`ETCD_ENDPOINT`、`config.yaml` 的 `etcd_nodes`，无协议地址按认证模式补全 `https://` 或 `http://`，显式协议不匹配时在启动前失败。`up` 幂等重渲染 unit 后启动 `agentos-afs-meta` / `agentos-afs-node`（systemd 托管，ExecStartPre 只准备本地 outlet 与 egress tmpfs）；Meta 就绪由 Node 的 AFS 注册重试判断。unit 内容有变化且服务已在跑时会 restart 使之生效。独立 `restart` 和 `agentos.sh restart` 都会在停服前按当前配置生成候选 TOML，并调用已安装 AFS 二进制校验；首个 master 校验 Meta 和 Node，其他节点只校验 Node。校验通过后才停服并替换配置，启动时直接复用已校验文件。AFS mTLS 使用实际 TCP 对端 IP 校验证书 SAN，多网卡主机必须通过 `--ip` 指定实际集群网卡，节点间不支持 SNAT/NAT 地址转换。
 
-**切回 autofs-nfs 后端必须走完整拆除链路 `down → deinit → uninstall`，不能只 `down` 后改环境变量再 `up`。**
+**显式切回 autofs-nfs 后端必须走完整拆除链路 `down → deinit → uninstall`，不能只 `down` 后改环境变量再 `up`。**
 
 `afs_do_down` 只 `systemctl stop`，不 `disable`，`agentos-afs-node` 与 `agentos-afs-meta` 仍是开机自启（`WantedBy=multi-user.target`，`up` 时 `enable --now`）。只 `down` 就改回 `autofs-nfs` 执行 `up`，两套 unit 会并存，重启后互相争抢两处互斥资源：
 

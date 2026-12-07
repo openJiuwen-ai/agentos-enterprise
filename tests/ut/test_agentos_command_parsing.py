@@ -100,6 +100,7 @@ def test_empty_certificate_path_clears_stale_afs_cert_material():
         "set -euo pipefail\n"
         "_security_config_path() { echo config.yaml; }\n"
         "_security_certificate_path() { :; }\n"
+        "_agentos_export_registry_tls_switch() { :; }\n"
         "info() { :; }\n"
         "export AGENTOS_CERT_CA=/stale/ca.crt\n"
         "export AGENTOS_CERT_INTERNAL_CERT=/stale/server.crt\n"

@@ -44,6 +44,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `AGENTOS_STORAGE_BACKEND` | Workspace storage backend: `afs` / `autofs-nfs` | `afs` |
 | `YR_PYTHON_VERSION` | Python version | `3.11` |
 | `YR_PKG_BASE` | yuanrong whl source (URL base or local directory) | agentos root |
 | `AGENTOS_SSH_KEY` | agent SSH private key path | `/root/.ssh/agent_key` |

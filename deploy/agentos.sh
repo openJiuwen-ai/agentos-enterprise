@@ -36,9 +36,9 @@ REDIS_SH="${SCRIPT_DIR}/redis.sh"
 EROFS_SH="${SCRIPT_DIR}/erofs.sh"
 
 # ===== 模块注册（按部署/安装顺序声明，down/uninstall 自动逆序） =====
-# 存储后端二选一（AGENTOS_STORAGE_BACKEND，默认 autofs-nfs）:
-#   autofs-nfs — workspace-storage（NFS + autofs，交付基线；配置 workspace_storage.conf）
-#   afs        — AFS(OwnerFs)（deploy/afs/，配置 deploy/afs/afs.conf；显式指定才启用）
+# 存储后端二选一（AGENTOS_STORAGE_BACKEND，默认 afs）:
+#   afs        — AFS(OwnerFs)（deploy/afs/，配置 deploy/afs/afs.conf）
+#   autofs-nfs — workspace-storage（NFS + autofs，兼容/回退方案；配置 workspace_storage.conf；显式指定才启用）
 # 注意: deploy/moosefs/ 与 deploy/workspace-storage/ 目录均保留，仅供拆旧时动态加载:
 #       moosefs           → _teardown_legacy_moosefs（历史遗留）
 #       workspace-storage → _teardown_workspace_storage_residue（切到 afs 后的残留）
@@ -49,11 +49,11 @@ EROFS_SH="${SCRIPT_DIR}/erofs.sh"
 # Conch 是可选工具沙箱后端（两后端同样适用）：代码/配置保留，但运行时产物不随 AgentOS-Server 包交付；
 # 默认 MODULES 不调度它，因此 install/up/down/restart/status 不会安装/启动/停止 conchd。
 # 需要部署 Conch 时，用 AGENTOS_MODULES 显式加入 conch（运行时产物需由旧包或独立 Conch 子包提供）：
-#   AGENTOS_MODULES="etcd workspace-storage conch jiuwenbox agent-runtime redis agent-gateway jiuwenswarm" ./agentos.sh install
+#   AGENTOS_MODULES="etcd conch jiuwenbox agent-runtime afs redis agent-gateway jiuwenswarm" ./agentos.sh install
 # 下面根据最终 MODULES 自动派生 AGENTOS_CONCH_MODULE（内部变量，不是用户开关）：
 #   - 不含 conch：ADX 生成配置时裁掉 conch class/socket，启动不连接 conchd；
 #   - 含 conch：恢复原有 Conch 接线与部署。
-case "${AGENTOS_STORAGE_BACKEND:-autofs-nfs}" in
+case "${AGENTOS_STORAGE_BACKEND:-afs}" in
     afs)        MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
     autofs-nfs) MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
     *)
@@ -69,7 +69,7 @@ esac
 # 顺序反了会在渲染阶段直接失败（模板缺失）。
 # redis 同样依赖 agent-runtime 解包（redis-server 由 ADX 发布包交付），位置不变。
 INSTALL_MODULES=("${MODULES[@]}")
-if [ "${AGENTOS_STORAGE_BACKEND:-autofs-nfs}" = "afs" ]; then
+if [ "${AGENTOS_STORAGE_BACKEND:-afs}" = "afs" ]; then
     INSTALL_MODULES=("etcd" "jiuwenbox" "agent-runtime" "afs" "redis" "agent-gateway" "jiuwenswarm")
 fi
 
@@ -667,7 +667,7 @@ deploy_create_user() {
 
     local home_dir="${AGENTOS_HOME_BASE}/${username}"
 
-    if [ "${AGENTOS_STORAGE_BACKEND:-autofs-nfs}" = "afs" ]; then
+    if [ "${AGENTOS_STORAGE_BACKEND:-afs}" = "afs" ]; then
         local afs_deploy="${SCRIPT_DIR}/afs/afs_deploy.sh"
         [ -f "${afs_deploy}" ] \
             || error "AFS backend selected but ${afs_deploy} missing; cannot provision workspace for ${username}"
@@ -1036,10 +1036,10 @@ _teardown_legacy_moosefs() {
 # 残留的 agentos-workspace 占着 127.0.0.1:18889（与 afs 的 workspace API 同端口），
 # autofs 会持续把 egress 根重新挂回 NFS，两者都使 afs up 的就绪门禁失败。
 _has_workspace_storage_residue() {
-    # 只有 afs 后端才视其为残留。autofs-nfs 后端下 MODULES 不含它还有另一种成因：
-    # AGENTOS_MODULES 裁剪（如只 down agent-runtime），此时它仍在正常服务，拆掉会中断
-    # 本机 workspace 与跨节点 NFS 挂载。
-    [ "${AGENTOS_STORAGE_BACKEND:-autofs-nfs}" = "afs" ] || return 1
+    # 只有部署人员显式切到 afs 才视其为残留。旧 autofs-nfs 节点上 AGENTOS_MODULES
+    # 裁剪（如只 down agent-runtime）也不含 workspace-storage，若按默认 afs 判断会
+    # 误停仍在使用的 agentos-workspace、autofs 和 NFS。
+    [ "${AGENTOS_STORAGE_BACKEND:-}" = "afs" ] || return 1
     [ -f "${SCRIPT_DIR}/workspace-storage/module.sh" ] || return 1
     # 显式列入 AGENTOS_MODULES 时由 run_hooks 调度，不重复拆
     if modules_include MODULES workspace-storage; then
@@ -1343,8 +1343,8 @@ Config:
               结束时清理明文副本。AFS 使用空值无证书 Plain，或非空值加密 mTLS。
               严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
               （从 sandboxd.toml 或运行中的 sandbox0 推导）。
-  storage      存储后端二选一: AGENTOS_STORAGE_BACKEND=autofs-nfs / afs
-              （默认 autofs-nfs=交付基线；切到 AFS 需显式 AGENTOS_STORAGE_BACKEND=afs）
+  storage      存储后端二选一: AGENTOS_STORAGE_BACKEND=afs / autofs-nfs
+              （默认 afs；切回 autofs-nfs 需显式 AGENTOS_STORAGE_BACKEND=autofs-nfs）
               autofs-nfs — workspace-storage（NFS + autofs；deploy/workspace-storage/workspace_storage.conf:
                            存储根 /home/agentos/.users、访问根 /home/agentos/users、
                            etcd 归属前缀 /agent-runtime/workspace）

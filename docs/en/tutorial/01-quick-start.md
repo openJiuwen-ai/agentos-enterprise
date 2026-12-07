@@ -39,7 +39,7 @@ bash deploy/install_deps.sh
 
 ## Step 3: Configure the cluster topology (single node)
 
-Edit `deploy/config.yaml` and fill all three fields with this machine's IP. **Do not use `127.0.0.1`** — that restricts the web/gateway to local access only:
+Edit `deploy/config.yaml` and fill the following fields with this machine's IP. **Do not use `127.0.0.1`** — that restricts the web/gateway to local access and makes the default AFS backend fail node-address validation:
 
 ```yaml
 cluster:
@@ -47,6 +47,8 @@ cluster:
     - "192.168.100.1"                  # replace with this machine's IP
   master_nodes:
     - "192.168.100.1"                  # replace with this machine's IP
+  cluster_nodes:
+    - "192.168.100.1"                  # required by the default AFS backend
   ingress_virtual_ip: "192.168.100.1"  # replace with this machine's IP
 ```
 

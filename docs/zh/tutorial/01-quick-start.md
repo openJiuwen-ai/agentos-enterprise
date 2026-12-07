@@ -39,7 +39,7 @@ bash deploy/install_deps.sh
 
 ## 第 3 步：配置集群拓扑（单机）
 
-编辑 `deploy/config.yaml`，三个字段全部填本机 IP。**不要用 `127.0.0.1`**——那会导致 Web/Gateway 只能本机访问：
+编辑 `deploy/config.yaml`，以下字段全部填本机 IP。**不要用 `127.0.0.1`**——那会导致 Web/Gateway 只能本机访问，默认 AFS 后端也会在节点地址校验处失败：
 
 ```yaml
 cluster:
@@ -47,6 +47,8 @@ cluster:
     - "192.168.100.1"                  # 请替换为本机 IP
   master_nodes:
     - "192.168.100.1"                  # 请替换为本机 IP
+  cluster_nodes:
+    - "192.168.100.1"                  # 默认 AFS 必填，请替换为本机 IP
   ingress_virtual_ip: "192.168.100.1"  # 请替换为本机 IP
 ```
 

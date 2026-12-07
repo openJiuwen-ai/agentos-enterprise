@@ -71,7 +71,7 @@ tar -xzf AgentOS-Server-x86_64.tgz && cd AgentOS-Server
 bash deploy/install_deps.sh
 
 # 2. 配置集群拓扑：编辑 deploy/config.yaml，
-#    将 etcd_nodes / master_nodes / ingress_virtual_ip 替换为本机 IP（请勿使用 127.0.0.1）
+#    将 etcd_nodes / master_nodes / cluster_nodes / ingress_virtual_ip 替换为本机 IP（请勿使用 127.0.0.1）
 vi deploy/config.yaml
 
 # 3. 生成 agent SSH 直连密钥（已存在则跳过）

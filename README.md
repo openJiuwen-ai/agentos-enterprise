@@ -71,7 +71,7 @@ tar -xzf AgentOS-Server-x86_64.tgz && cd AgentOS-Server
 bash deploy/install_deps.sh
 
 # 2. Configure the cluster topology: edit deploy/config.yaml and replace
-#    etcd_nodes / master_nodes / ingress_virtual_ip with this machine's IP (do not use 127.0.0.1)
+#    etcd_nodes / master_nodes / cluster_nodes / ingress_virtual_ip with this machine's IP (do not use 127.0.0.1)
 vi deploy/config.yaml
 
 # 3. Generate the agent SSH key pair (skip if it already exists)

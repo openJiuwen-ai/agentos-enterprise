@@ -95,6 +95,31 @@ fi
     assert 'BLOCKED' not in result.stdout
 
 
+def test_trimmed_deployment_keeps_workspace_storage_without_explicit_storage_switch(tmp_path):
+    marker = tmp_path / 'agentos-workspace.service'
+    marker.write_text('', encoding='utf-8')
+    (tmp_path / 'workspace-storage').mkdir()
+    (tmp_path / 'workspace-storage' / 'module.sh').write_text('', encoding='utf-8')
+    body = function('_has_workspace_storage_residue').replace(
+        '/etc/systemd/system/agentos-workspace.service', str(marker)
+    )
+    script = f'''set -euo pipefail
+SCRIPT_DIR={tmp_path}
+MODULES=(agent-runtime)
+modules_include() {{ return 1; }}
+{body}
+unset AGENTOS_STORAGE_BACKEND
+if _has_workspace_storage_residue; then echo RESIDUE; else echo KEEP; fi
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'KEEP'
+    switched = script.replace('unset AGENTOS_STORAGE_BACKEND', 'AGENTOS_STORAGE_BACKEND=afs')
+    result = subprocess.run(['bash', '-c', switched], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'RESIDUE'
+
+
 def _registry_switch_script(tmp_path, env_value='', strict=''):
     env_file = tmp_path / '.env.custom'
     env_file.write_text(f'A2X_REGISTRY_TLS_ENABLED="{env_value}"\n', encoding='utf-8')
