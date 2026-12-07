@@ -347,20 +347,26 @@ security:
 
 - **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。
 - **证书来源**：manager 统一签发的 `/opt/agentos/deploy/external/`，目录结构 `ca.crt` + `public/`、`internal/`、`common/`（每个档位含 `server.crt`、`server.key`、`cert.json`）。本工具不生成/续签证书，只消费路径。
-- **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。Execd / Runtime Control 无证书，不参与校验；jiuwenswarm/jiuwenbox/agent-gateway 不在本期证书路径校验范围。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
+- **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。`public` 用于 jiuwenswarm（Gateway 19000 服务端）；19001 的 TUI/ACP 入口不在 TLS 管理范围内。`jiuwenswarm` 还需要 `common` 作为 etcd/Registry/auth 客户端身份，因此 Gateway 同时消费 `public`+`common`。Execd / Runtime Control 无证书，不参与校验；`jiuwenbox` 无证书；`agent-gateway` 模块是 A2X Registry，服务端与 etcd 客户端都使用 `common`。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
+- **升级须知**：本版本起严格模式下 `jiuwenswarm` 默认要求 `public`+`common` 两档；旧部署若只准备了 `common`，`init`/`up` 会在证书预检阶段 fail-closed。升级前必须由 manager 重新签发/分发包含 `public/` 的证书目录，或在 `security.certificate_path` 为空时保持关闭。
 - **部署侧解密**：三档私钥均为口令加密 PEM；`public`/`internal` 的 `cert.json` 存 CBB 密文口令（需 `agentos_certs`/CBB UDS），`common` 的 `cert.json` 存明文口令（manager 约定，供无工具链消费方，不依赖 CBB）。`prepare` 通过 `agentos_certs`（`AGENTOS_CERTS_PY` 或 `${AGENTOS_DEPLOY_DIR:-/root/.agentos/.agent-manager}/cbb/agentos_certs.py`）取口令，把 **0600 明文私钥** 原子写入受保护运行目录（默认 `/run/agentos/certs`，tmpfs），同时复制 `ca.crt`（0444）与 `server.crt`（0644）。明文不经过系统 `/tmp`，不记录口令。**明文私钥（无 `cert.json`）在严格模式下判失败**，不会静默放行。
 - **运行权限**：运行目录默认 `/run/agentos/certs`（tmpfs，`root:root 0700`）、私钥 `0600`。`prepare` 拒绝 symlink、非当前用户所有、group/world-writable 或非空但无本工具 manifest 的目录；`AGENTOS_CERT_RUNTIME_DIR` 指到 `/run`、`/dev/shm` 之外或实际文件系统不是 tmpfs 时会 **fail-closed** 拒绝写入（不回退 0600 磁盘目录）。当前 ADX/AFS/etcd/redis 原生进程均以 root 运行；若后续组件以非 root 运行，需部署侧调整 owner/专用组，不得放宽为 world-readable。
 - **组件路径契约**：`prepare` 生成 `${AGENTOS_CERT_RUNTIME_DIR}/material.env` 并由 `agentos.sh` 导出：
   - `AGENTOS_CERT_CA`
+  - `AGENTOS_CERT_PUBLIC_{DIR,CERT,KEY}`
   - `AGENTOS_CERT_INTERNAL_{DIR,CERT,KEY}`
   - `AGENTOS_CERT_COMMON_{DIR,CERT,KEY}`
   - `AGENTOS_CERT_PROFILES`、`AGENTOS_CERT_NODE_IP`、`AGENTOS_CERT_SANDBOX_BRIDGE_IP`
 
+- **Gateway systemd 映射**：`deploy/jiuwenswarm/agentos_handler.sh` 把 `AGENTOS_CERT_PUBLIC_*` 映射为 `AGENT_GATEWAY_WEB_TLS_CERT_FILE`/`AGENT_GATEWAY_WEB_TLS_KEY_FILE`；`AGENTOS_CERT_CA` + `AGENTOS_CERT_COMMON_*` 映射为 etcd 三项，且仅在 `ETCD_ENDPOINTS` 含 `https://` 时注入。Registry 启用 mTLS 时，同一套 common/CA 还会注入 `AGENT_GATEWAY_REGISTRY_TLS_*`；ADX/auth 的 CA/客户端证书在对应 endpoint 切 HTTPS 时再加，不能提前注入，否则 Gateway 会 fail-closed。19000 默认使用**可选 mTLS**：客户端不带证书仍可连接，带了证书则由 `AGENTOS_CERT_CA` 校验；设置 `AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=required` 可强制客户端证书，设置 `off` 可退回单向 TLS。19001 的 TUI/ACP 入口保持明文，不参与本部署的 TLS 管理。
+- **证书准备时机**：证书只在 `agentos.sh init`/`up` 前由 `security_certs.py prepare` 统一准备，Gateway/Registry unit 不再各自执行 prepare；主机重启后 `/run` 证书清空，按生命周期先 `init` 再 `up`，unit 若先启动会 fail-closed，`up` 会重新准备并启动。可选的 5173 前端不在本部署的 TLS 管理范围内。
+- **A2X Registry mTLS**：显式设置 `A2X_REGISTRY_TLS_ENABLED=1` 时，`agent-gateway` 模块使用 `common` 证书/私钥和 `ca.crt` 开启 mTLS；未设置或 `0` 保持明文，其他取值会在部署时报错（不提供 `auto`）。该开关可写在 `deploy/jiuwenswarm/.env.custom`，`agentos.sh` 会导出给子脚本。Registry 的 etcd 后端同时映射 `A2X_REGISTRY_ETCD_TLS_*` 并使用 `https://` endpoint。Gateway 侧同步注入 `AGENT_GATEWAY_REGISTRY_TLS_*`，托管 endpoint 的 scheme 由配置渲染按开关双向对齐；外部 endpoint 不改写，但在开关关闭时使用 `https://` 会被拒绝。Registry 是 mTLS-only，Platform/Manager 等 4003 调用方也必须同步配置客户端证书。
+
   `agent-runtime`/`afs`/`etcd.sh`/`redis.sh` 等部署脚本应直接读取这些路径，不再自行解密或解析 `cert.json`。
-- **SAN 契约**：`internal` 与 `common` 证书 SAN 都必须包含节点 IP 与 `127.0.0.1`。沙箱入口 `10.88.0.1:8080` 保持 HTTP。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
-- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
+- **SAN 契约**：`public`/`internal`/`common` 证书 SAN 都必须包含节点 IP 与回环地址；多机对外使用 `ingress_virtual_ip` 时，Manager 签发的 `public`/`common` 证书还必须覆盖该 VIP，否则 Gateway 19000 与 Registry mTLS 的客户端校验会失败。沙箱入口 `10.88.0.1:8080` 保持 HTTP。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
+- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm，含 Gateway）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
 - **重启语义**：etcd/redis unit 不设置开机自启。主机重启后 `/run` 证书被清空，必须先执行 `init` 再执行 `up`；`up` 只做 etcd/redis 可达性检查，不会启动它们，直接 `up` 会在检查处 fail-closed 并提示先 `init`。
-- **check 当前范围**：只做证书相关检查（开关、布局、权限、有效期、SAN、EKU、密钥强度、私钥匹配、证书链、解密可用性）。证书链校验兼容 OpenSSL 1.1.1/3.x（`-no-CAstore` 仅在 `openssl verify` 支持时传入）。`peers`/`trusted_node_certs`、ACL、workspace token、监听矩阵等检查项待对应组件开发完成后再接入。
+- **check 当前范围**：只做证书相关检查（开关、布局、权限、有效期、SAN、EKU、密钥强度、私钥匹配、证书链、解密可用性）。`public`/`internal`/`common` 的 SAN 至少覆盖节点 IP 与回环地址；Gateway 动态端口的 advertise host 与多机 VIP 仍需部署侧按实际地址校验。证书链校验兼容 OpenSSL 1.1.1/3.x（`-no-CAstore` 仅在 `openssl verify` 支持时传入）。`peers`/`trusted_node_certs`、ACL、workspace token、监听矩阵等检查项待对应组件开发完成后再接入。
 - **只读约束**：`check` 不创建/修改任何文件（含不写 `__pycache__`）；`prepare` 只写 `AGENTOS_CERT_RUNTIME_DIR`，且只复用空目录或带 `security_certs` manifest、runtime 指针一致的目录（允许 `certificate_path` 切换后复用；写材料前先写占位 manifest，半途失败后仍可重新 prepare/clean）；`clean` 只删除带 `security_certs` manifest 的目录，未知目录（含空目录）默认拒绝，`--force` 仅用于确认过的目录。
 
 #### workspace-storage

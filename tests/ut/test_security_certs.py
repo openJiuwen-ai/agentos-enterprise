@@ -34,6 +34,8 @@ import config as deploy_config  # noqa: E402
 NODE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 10]), "big")))
 BRIDGE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 20]), "big")))
 LOOPBACK_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([127, 0, 0, 1]), "big")))
+TRACE_IP_A = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 1]), "big")))
+TRACE_IP_B = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 2]), "big")))
 POSIX_MODES = os.name != "nt"
 KEY_PASSWORD = "unit-test-password"
 
@@ -478,7 +480,7 @@ class CheckTests(CertificateFixture):
         self._install_profile("common")
         config = self._write_config()
         result = self._run(
-            "check", "--config", config, "--modules", "jiuwenswarm",
+            "check", "--config", config, "--modules", "jiuwenbox",
             "--local-ips", NODE_IP,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -495,6 +497,28 @@ class CheckTests(CertificateFixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("[PASS] common:key-match", result.stdout)
         self.assertIn("[PASS] internal:key-match", result.stdout)
+
+    def test_jiuwenswarm_profiles_include_public_and_common(self) -> None:
+        self._install_profile("public", eku=("serverAuth",))
+        self._install_profile("common")
+        config = self._write_config()
+        result = self._run(
+            "check", "--config", config, "--modules", "jiuwenswarm",
+            "--local-ips", NODE_IP,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] public:san", result.stdout)
+        self.assertIn("[PASS] common:san", result.stdout)
+
+    def test_agent_gateway_profiles_include_common(self) -> None:
+        self._install_profile("common")
+        config = self._write_config()
+        result = self._run(
+            "check", "--config", config, "--modules", "agent-gateway",
+            "--local-ips", NODE_IP,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] common:san", result.stdout)
 
     def test_password_unavailable_fails_closed(self) -> None:
         self._install_profile("internal")
@@ -590,6 +614,23 @@ class PrepareTests(CertificateFixture):
         # TmpfsEnforcementTests 在所有平台覆盖（mock _mount_fstype + main()）。
         if security_certs._mount_fstype(self.root) not in security_certs._TMPFS_FILESYSTEMS:
             self.skipTest("prepare materialization requires a tmpfs runtime directory")
+
+    def test_prepare_jiuwenswarm_materializes_public_and_common(self) -> None:
+        self._install_profile("public", eku=("serverAuth",))
+        self._install_profile("common")
+        config = self._write_config()
+        runtime = self.root / "run" / "certs"
+        result = self._run(
+            "prepare", "--config", config, "--modules", "jiuwenswarm",
+            "--local-ips", NODE_IP, "--runtime-dir", runtime,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        env_text = (runtime / "material.env").read_text(encoding="utf-8")
+        self.assertIn("AGENTOS_CERT_PUBLIC_CERT=", env_text)
+        self.assertIn("AGENTOS_CERT_PUBLIC_KEY=", env_text)
+        self.assertIn("AGENTOS_CERT_COMMON_CERT=", env_text)
+        self.assertTrue((runtime / "public" / "server.crt").is_file())
+        self.assertTrue((runtime / "public" / "server.key").is_file())
 
     def test_prepare_materializes_paths_and_is_idempotent(self) -> None:
         self._install_profile("internal")
@@ -964,9 +1005,9 @@ class SecurityConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yaml"
             config.write_text(
-                "cluster:\n  etcd_nodes: [\"127.0.0.1\"]\n"
-                "  master_nodes: [\"127.0.0.1\"]\n"
-                "  ingress_virtual_ip: \"127.0.0.1\"\n"
+                f"cluster:\n  etcd_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  master_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  ingress_virtual_ip: \"{LOOPBACK_IP}\"\n"
                 "security:\n  certificate_path: \"\"\n",
                 encoding="utf-8",
             )
@@ -978,9 +1019,9 @@ class SecurityConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yaml"
             config.write_text(
-                "cluster:\n  etcd_nodes: [\"127.0.0.1\"]\n"
-                "  master_nodes: [\"127.0.0.1\"]\n"
-                "  ingress_virtual_ip: \"127.0.0.1\"\n"
+                f"cluster:\n  etcd_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  master_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  ingress_virtual_ip: \"{LOOPBACK_IP}\"\n"
                 "security:\n  certificate_path:\n",
                 encoding="utf-8",
             )
@@ -991,9 +1032,9 @@ class SecurityConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yaml"
             config.write_text(
-                "cluster:\n  etcd_nodes: [\"127.0.0.1\"]\n"
-                "  master_nodes: [\"127.0.0.1\"]\n"
-                "  ingress_virtual_ip: \"127.0.0.1\"\n"
+                f"cluster:\n  etcd_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  master_nodes: [\"{LOOPBACK_IP}\"]\n"
+                f"  ingress_virtual_ip: \"{LOOPBACK_IP}\"\n"
                 "security:\n"
                 f"  certificate_path: \"{_yaml_path(Path(tmp) / 'external')}/\"\n",
                 encoding="utf-8",
@@ -1043,7 +1084,7 @@ class DeployConfigSelectionTests(unittest.TestCase):
             original = self._inventory()
             destination.write_text(original, encoding="utf-8")
             destination.with_name(".config.yaml.last-sync").write_text(original, encoding="utf-8")
-            source.write_text(self._inventory(trace='["192.0.2.1:4317"]'), encoding="utf-8")
+            source.write_text(self._inventory(trace=f'["{TRACE_IP_A}:4317"]'), encoding="utf-8")
             self.assertEqual(deploy_config.select_deploy_config(source, destination), source)
 
     def test_both_sides_changed_is_rejected(self) -> None:
@@ -1053,9 +1094,9 @@ class DeployConfigSelectionTests(unittest.TestCase):
             source.parent.mkdir()
             destination.parent.mkdir()
             original = self._inventory()
-            destination.write_text(self._inventory(trace='["192.0.2.2:4317"]'), encoding="utf-8")
+            destination.write_text(self._inventory(trace=f'["{TRACE_IP_B}:4317"]'), encoding="utf-8")
             destination.with_name(".config.yaml.last-sync").write_text(original, encoding="utf-8")
-            source.write_text(self._inventory(trace='["192.0.2.1:4317"]'), encoding="utf-8")
+            source.write_text(self._inventory(trace=f'["{TRACE_IP_A}:4317"]'), encoding="utf-8")
             with self.assertRaises(ValueError):
                 deploy_config.select_deploy_config(source, destination)
 

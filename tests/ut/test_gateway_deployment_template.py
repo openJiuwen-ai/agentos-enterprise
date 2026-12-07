@@ -48,6 +48,9 @@ sandbox:
         "cluster:\n  etcd_nodes: [gateway.example.test, worker.example.test]\n"
         "  master_nodes: [gateway.example.test]\n")
     monkeypatch.setattr(deploy, "__file__", str(package / "agent-runtime/configure.py"))
+    # Keep the Server-template tests independent from the developer's installed
+    # agent-gateway package; package-template selection has dedicated tests.
+    monkeypatch.setattr(deploy, "_installed_gateway_template", lambda python: None)
     monkeypatch.setenv("HOME", str(tmp_path / "operator"))
     monkeypatch.setenv("ETCD_CLIENT_PORT", "32379")
     settings = deploy.deployment_context({}, {
@@ -104,7 +107,37 @@ def test_template_honors_deployment_inputs(deployment):
     assert actual["sandbox"]["enabled"] is False
 
 
-def test_missing_deployment_template_is_not_replaced_by_wheel_defaults(deployment):
+def test_installed_agent_gateway_template_is_preferred(deployment, tmp_path, monkeypatch):
+    settings, template = deployment
+    installed = tmp_path / "agent_gateway/resources/config.agentos.yaml"
+    installed.parent.mkdir(parents=True)
+    contents = template.read_text().replace(
+        "    auth_service_url: <<AGENTOS_AUTH_SERVICE_URL>>",
+        "    auth_service_url: <<AGENTOS_AUTH_SERVICE_URL>>\n    max_instances_per_node: 0",
+    ).replace("models:\n  api_key: ${API_KEY}\n", "")
+    installed.write_text(contents)
+    monkeypatch.setattr(deploy, "_installed_gateway_template", lambda python: installed)
+
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["agentos"]["max_instances_per_node"] == 0
+    assert "models" not in actual
+
+
+def test_installed_template_probe_requires_the_package_file(tmp_path, monkeypatch):
+    package = tmp_path / "agent_gateway"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    # Importing the package alone must not count as a template hit.
+    assert deploy._installed_gateway_template(sys.executable) is None
+    template = package / "resources/config.agentos.yaml"
+    template.parent.mkdir()
+    template.write_text("gateway: {}\n")
+    assert deploy._installed_gateway_template(sys.executable) == template
+
+
+def test_missing_installed_and_deployment_templates_raise(deployment):
     settings, template = deployment
     template.unlink()
     with pytest.raises(ValueError, match="Gateway deployment template is missing"):

@@ -193,6 +193,51 @@ def network_defaults():
     }
 
 
+def _registry_tls_enabled(variables):
+    """Whether the registry endpoint should use https:// (explicit 0/1 only)."""
+    mode = str(variables.get("A2X_REGISTRY_TLS_ENABLED", "")).strip().lower()
+    if mode in {"1", "true", "yes", "on"}:
+        return True
+    if mode in {"", "0", "false", "no", "off"}:
+        return False
+    raise ValueError("A2X_REGISTRY_TLS_ENABLED must be 0 or 1")
+
+
+def _ensure_registry_tls_endpoint(config, variables):
+    """Align the managed registry endpoint and reject external TLS without a switch."""
+    registry = (((config.get("gateway") or {}).get("agentos") or {}).get("registry"))
+    if not isinstance(registry, dict):
+        return config
+    endpoint = str(registry.get("endpoint") or "").strip()
+    if not endpoint:
+        return config
+    parsed = urllib.parse.urlsplit(endpoint)
+    if parsed.scheme not in {"http", "https"}:
+        return config
+    enabled = _registry_tls_enabled(variables)
+    vip = str(variables.get("ADX_INGRESS_VIP", "127.0.0.1")).strip().lower()
+    port = _positive_env_int(
+        {"A2X_REGISTRY_PORT": variables.get("A2X_REGISTRY_PORT") or "4003"},
+        "A2X_REGISTRY_PORT", maximum=65535,
+    )
+    # The managed endpoint is rendered from VIP/port; its scheme follows the
+    # switch. An explicit external endpoint is not rewritten, but HTTPS without
+    # TLS material is rejected before the Gateway readiness probe sees it.
+    managed = (parsed.hostname or "").lower() == vip and parsed.port == port
+    if managed:
+        scheme = "https" if enabled else "http"
+        if parsed.scheme != scheme:
+            registry["endpoint"] = urllib.parse.urlunsplit(parsed._replace(scheme=scheme))
+        return config
+    if not enabled and parsed.scheme == "https":
+        raise ValueError(
+            f"gateway.agentos.registry.endpoint {endpoint!r} is an external https:// endpoint "
+            "but A2X_REGISTRY_TLS_ENABLED is disabled; enable it with common certificate "
+            "material or use an http:// endpoint"
+        )
+    return config
+
+
 def deployment_context(document, variables):
     """Combine installation facts with the existing deployment defaults."""
     from dotenv import dotenv_values
@@ -236,7 +281,10 @@ def deployment_context(document, variables):
             {"A2X_REGISTRY_PORT": variables.get("A2X_REGISTRY_PORT") or "4003"},
             "A2X_REGISTRY_PORT", maximum=65535,
         )
-        application.setdefault("registry", {}).setdefault("endpoint", f"http://{vip}:{port}")
+        registry_scheme = "https" if _registry_tls_enabled(variables) else "http"
+        application.setdefault("registry", {}).setdefault(
+            "endpoint", f"{registry_scheme}://{vip}:{port}",
+        )
         application["registry"].setdefault("node", variables.get("ADX_NODE_IP", vip))
     runtime = settings.setdefault("runtime", {})
     for key, value in {
@@ -292,25 +340,50 @@ def business_environment(settings):
     return retained
 
 
-def gateway_template(settings):
-    """Render the Swarm deployment template shipped in the Server package.
+def _installed_gateway_template(python):
+    """Locate the AgentOS template in the installed agent-gateway package."""
+    script = (
+        'import agent_gateway, pathlib, sys; '
+        'p = pathlib.Path(agent_gateway.__file__).resolve().parent / "resources" / "config.agentos.yaml"; '
+        'print(p) if p.is_file() else sys.exit(1)'
+    )
+    try:
+        result = subprocess.run([python, "-c", script], capture_output=True, text=True, check=False)
+    except OSError as error:
+        logging.warning("Cannot inspect the agent-gateway package template: %s; using the Server template", error)
+        return None
+    lines = result.stdout.strip().splitlines()
+    path = Path(lines[-1]) if lines else None
+    if result.returncode == 0 and path is not None and path.is_file():
+        return path
+    logging.warning("agent-gateway package or resources/config.agentos.yaml is unavailable; "
+                    "using the Server deployment template")
+    return None
 
-    The wheel's personal-workspace defaults are not AgentOS deployment defaults.
-    Regenerate the managed Gateway YAML from this template on every up; existing
-    user workspaces are migrated separately and keep their business settings.
+
+def gateway_template(settings):
+    """Render the managed Gateway YAML from the AgentOS deployment template.
+
+    Prefer the template shipped with agent-gateway so Gateway-owned keys have
+    one source of truth; the Server package template remains a fallback. The
+    wheel's personal-workspace config.yaml is never used. Existing user
+    workspaces are migrated separately and keep their business settings.
     """
     options = settings.get("gateway", {})
     deploy = Path(__file__).resolve().parents[1]
     if options.get("base_config"):
         # Explicit base_config is already YAML, including any literal <<text>>.
         return validate_gateway_cron(read_yaml(options["base_config"]))
-    template = deploy / "jiuwenswarm/conf/gateway-config.template.yaml"
+    template = _installed_gateway_template(settings["python"])
+    if template is None:
+        template = deploy / "jiuwenswarm/conf/gateway-config.template.yaml"
     if not template.is_file():
         # Source checkout layout; packaged installs use deploy/jiuwenswarm/conf.
         template = deploy.parent / "jiuwenswarm/deploy/adx/conf/gateway-config.template.yaml"
     if not template.is_file():
         raise ValueError(f"Gateway deployment template is missing: {template}; "
-                         "use the Server deployment package or initialize the Swarm submodule")
+                         "install agent-gateway with its AgentOS template, use the Server deployment package, "
+                         "or initialize the Swarm submodule")
     values = business_environment(settings)
     runtime = settings["runtime"]
     application = options.get("agentos", {})
@@ -663,11 +736,16 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
     gateway["adx"].setdefault("connect_timeout_seconds", 180)
     gateway["adx"]["restart_policy"] = normalize_restart_policy(runtime.get(
         "agent_restart_policy", gateway["adx"].get("restart_policy", DEFAULT_RESTART_POLICY)))
+    ingress_url = str(settings["ingress_url"])
+    parsed_ingress = urllib.parse.urlsplit(ingress_url)
+    allow_loopback_http = parsed_ingress.scheme == "http" and parsed_ingress.hostname in {
+        "127.0.0.1", "::1", "localhost",
+    }
     gateway["adx"].update({
-        "ingress_url": settings["ingress_url"], "tenant": settings["tenant"],
+        "ingress_url": ingress_url, "tenant": settings["tenant"],
         "token_env": "ADX_TOKEN",
         "runtime_class": runtime.get("agent_runtime", "supervisor"), "builtin_process_from_image": True,
-        "workspace_target": "/home/agentos",
+        "workspace_target": "/home/agentos", "allow_loopback_http": allow_loopback_http,
     })
     if runtime.get("agent_image"):
         gateway["adx"]["builtin_image"] = runtime["agent_image"]
@@ -1063,6 +1141,9 @@ def configure(settings):
         agentos.update(auth_enabled=False, auth_service_url="", registry={"endpoint": ""})
     for key, setting in options.get("agentos", {}).items():
         agentos[key] = setting
+    registry_variables = dict(os.environ)
+    registry_variables.update(business_environment(settings))
+    _ensure_registry_tls_endpoint(value, registry_variables)
     if options.get("session_map_scope"):
         value["gateway"]["session_map_scope"] = options["session_map_scope"]
     elif fresh:
@@ -1177,6 +1258,22 @@ def update_environment(path, settings, owner=None, *, service=False, migrated_co
                 unset_key(str(path), key)
     os.chown(path, owner.st_uid, owner.st_gid)
     path.chmod(0o600)
+
+
+def effective_registry_endpoint(settings):
+    """Return the endpoint the Gateway actually loads from its rendered config."""
+    config = data_directory(settings) / "config/config.yaml"
+    if config.is_file():
+        try:
+            endpoint = ((((read_yaml(config).get("gateway") or {}).get("agentos") or {})
+                         .get("registry") or {}).get("endpoint"))
+        except (OSError, ValueError):
+            endpoint = ""
+        if isinstance(endpoint, str) and endpoint.strip():
+            return endpoint.strip()
+    options = settings.get("gateway") or {}
+    endpoint = ((options.get("agentos") or {}).get("registry") or {}).get("endpoint")
+    return str(endpoint or "").strip()
 
 
 def shell_gateway_variables(settings):

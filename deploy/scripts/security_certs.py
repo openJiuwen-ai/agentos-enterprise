@@ -64,8 +64,9 @@ REQUIRED_EKU = {
     "internal": {"server", "client"},
     "common": {"server", "client"},
 }
-# 模块 -> 所需证书档位。Execd/Runtime Control 无证书；jiuwenswarm/jiuwenbox/
-# agent-gateway 不在本期证书路径校验范围。
+# 模块 -> 所需证书档位（可多档）。Execd/Runtime Control 无证书；
+# jiuwenswarm(Gateway) 需要 public 服务端证书 + common 客户端证书；
+# jiuwenbox 无证书；agent-gateway 模块是 A2X Registry，服务端与 etcd 客户端都用 common。
 PROFILE_BY_MODULE = {
     "agent-runtime": ("internal",),
     "afs": ("internal",),
@@ -73,6 +74,8 @@ PROFILE_BY_MODULE = {
     # Redis 服务端用 common，客户端（ADX/redis-cli）用 internal 档位证书。
     "redis": ("common", "internal"),
     "workspace-storage": ("common",),
+    "agent-gateway": ("common",),
+    "jiuwenswarm": ("public", "common"),
 }
 _ALLOWED_EC_CURVES = {
     "prime256v1", "secp256r1", "p256",

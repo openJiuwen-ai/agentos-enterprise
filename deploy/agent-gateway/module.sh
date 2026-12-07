@@ -29,6 +29,53 @@ A2X_REGISTRY_ETCD_TLS_CA="${A2X_REGISTRY_ETCD_TLS_CA:-}"
 A2X_REGISTRY_ETCD_TLS_CERT="${A2X_REGISTRY_ETCD_TLS_CERT:-}"
 A2X_REGISTRY_ETCD_TLS_KEY="${A2X_REGISTRY_ETCD_TLS_KEY:-}"
 
+# ===== Manager 证书物化（准备 common 服务端/客户端证书与 CA） =====
+_agentregistry_material_env() {
+    local runtime="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+    local env_file="${runtime}/material.env"
+    [ -f "${env_file}" ] || return 0
+    set -a
+    # shellcheck source=/dev/null
+    . "${env_file}"
+    set +a
+    export AGENTOS_CERT_RUNTIME_DIR
+}
+
+# ===== Registry TLS 开关与证书映射 =====
+# 显式 A2X_REGISTRY_TLS_ENABLED=1 开启；未设置或 0 保持明文。
+_agentregistry_apply_material() {
+    local enabled="${A2X_REGISTRY_TLS_ENABLED:-0}"
+    case "${enabled}" in
+        1|true|yes|on) enabled=1 ;;
+        0|false|no|off) enabled=0 ;;
+        *)
+            error "A2X_REGISTRY_TLS_ENABLED must be 0 or 1"
+            return 1
+            ;;
+    esac
+    [ "${enabled}" = "1" ] || return 0
+    if [ -z "${A2X_REGISTRY_TLS_CERTFILE}" ] \
+        || [ -z "${A2X_REGISTRY_TLS_KEYFILE}" ] \
+        || [ -z "${A2X_REGISTRY_TLS_CA_CERTS}" ]; then
+        if [ -z "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+            || [ -z "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+            || [ -z "${AGENTOS_CERT_CA:-}" ]; then
+            error "Registry TLS requires explicit A2X_REGISTRY_TLS_CERTFILE/KEYFILE/CA_CERTS or AGENTOS_CERT_COMMON_CERT/KEY and AGENTOS_CERT_CA"
+            return 1
+        fi
+        A2X_REGISTRY_TLS_CERTFILE="${A2X_REGISTRY_TLS_CERTFILE:-${AGENTOS_CERT_COMMON_CERT}}"
+        A2X_REGISTRY_TLS_KEYFILE="${A2X_REGISTRY_TLS_KEYFILE:-${AGENTOS_CERT_COMMON_KEY}}"
+        A2X_REGISTRY_TLS_CA_CERTS="${A2X_REGISTRY_TLS_CA_CERTS:-${AGENTOS_CERT_CA}}"
+    fi
+    if [ -n "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+        && [ -n "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+        && [ -n "${AGENTOS_CERT_CA:-}" ]; then
+        A2X_REGISTRY_ETCD_TLS_CA="${A2X_REGISTRY_ETCD_TLS_CA:-${AGENTOS_CERT_CA}}"
+        A2X_REGISTRY_ETCD_TLS_CERT="${A2X_REGISTRY_ETCD_TLS_CERT:-${AGENTOS_CERT_COMMON_CERT}}"
+        A2X_REGISTRY_ETCD_TLS_KEY="${A2X_REGISTRY_ETCD_TLS_KEY:-${AGENTOS_CERT_COMMON_KEY}}"
+    fi
+}
+
 # ===== 公共常量 =====
 PYTHON_VERSION="${PYTHON_VERSION:-3.11}"
 HEALTH_CHECK_RETRIES="${HEALTH_CHECK_RETRIES:-15}"
@@ -292,6 +339,8 @@ EOF
 # ===== up: 现算 BIND 设环境变量，起注册中心，健康检查 =====
 agent-gateway_up() {
     local bind port i scheme curl_tls
+    _agentregistry_material_env
+    _agentregistry_apply_material || return 1
     bind=$(_agentregistry_bind)
     port="${A2X_REGISTRY_PORT}"
     # endpoint 未显式配置时自动探测 etcd（探测不到直接失败）
@@ -455,6 +504,8 @@ agent-gateway_status() {
     fi
 
     # mTLS 感知: 复用 _agentregistry_tls_enabled 构造 scheme 与 curl_tls 数组
+    _agentregistry_material_env
+    _agentregistry_apply_material || true
     local scheme curl_tls
     scheme="http"; curl_tls=()
     if _agentregistry_tls_enabled; then

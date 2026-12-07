@@ -109,6 +109,36 @@ _agentos_python_version() {
 }
 export PYTHON_VERSION="$(_agentos_python_version)"
 
+# 读取业务 .env 中的单值，优先级与 configure.py 保持一致：
+# ADX_BUSINESS_ENV_FILE -> deploy/jiuwenswarm/.env.custom -> 已安装 .env。
+_agentos_business_env_value() {
+    local key="$1" file value
+    local installed="${HOME:-/root}/.jiuwenswarm/config/.env"
+    local -a files=()
+    if [ -n "${ADX_BUSINESS_ENV_FILE:-}" ]; then
+        files=("${ADX_BUSINESS_ENV_FILE}" "${installed}")
+    else
+        files=("${SCRIPT_DIR}/jiuwenswarm/.env.custom" "${installed}")
+    fi
+    for file in "${files[@]}"; do
+        [ -f "${file}" ] || continue
+        value=$(sed -nE "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[\"']?([A-Za-z0-9_.:/+-]+)[\"']?[[:space:]]*(#.*)?$/\1/p" "${file}" | tail -n 1)
+        [ -z "${value}" ] || { printf '%s\n' "${value}"; return 0; }
+    done
+    return 1
+}
+
+# 子脚本（agent-gateway/module.sh、jiuwenswarm/agentos_handler.sh）在独立子 shell
+# 中执行，必须把业务 .env 的 Registry TLS 开关 export 出去，避免 configure.py
+# 与部署脚本看到不同的值。
+_agentos_export_registry_tls_switch() {
+    local from_env="${A2X_REGISTRY_TLS_ENABLED:-}" from_file
+    from_file="$(_agentos_business_env_value A2X_REGISTRY_TLS_ENABLED || true)"
+    A2X_REGISTRY_TLS_ENABLED="${from_file:-${from_env:-0}}"
+    export A2X_REGISTRY_TLS_ENABLED
+}
+_agentos_export_registry_tls_switch
+
 # ===== 指定本机 IP（多网卡环境）=====
 # agentos.sh --ip 1.2.3.4 up  →  export BIND_IP 后所有子脚本都能读到
 # 子脚本各自实现 get_local_ip / is_local_host 的 BIND_IP 优先逻辑
@@ -172,8 +202,8 @@ _validate_bind_ip() {
 # 证书路径解析、校验、解密与分发全部收敛在 scripts/security_certs.py：
 #   - 本脚本只读取开关、在 init/up 前准备 0600 明文副本、在 deinit/uninstall 后清理；
 #   - 证书档位按最终 MODULES 推导：agent-runtime/afs -> internal，etcd/redis/
-#     workspace-storage -> common；Execd/Runtime Control 无证书，jiuwenswarm/
-#     jiuwenbox/agent-gateway 不在本期证书路径校验范围。
+#     workspace-storage/agent-gateway -> common，jiuwenswarm -> public+common；
+#     Execd/Runtime Control/jiuwenbox 无证书。
 #   - 组件的消费契约是 ${AGENTOS_CERT_RUNTIME_DIR}/material.env（prepare 生成并导出）。
 _security_config_path() {
     local source="${SCRIPT_DIR}/config.yaml"

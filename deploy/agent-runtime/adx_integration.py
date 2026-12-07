@@ -827,15 +827,13 @@ def system_ca_file(exclude=None):
     raise ValueError("System CA bundle is missing; install ca-certificates before deployment")
 
 
-def _redis_tls_ca(config):
-    """Return the Redis CA path when strict mode is enabled, else an empty string.
+def _prepared_common_material():
+    """Return (CA, certificate, key) prepared for this node, or empty strings.
 
-    The switch is ``security.certificate_path``. Certificate material is read
-    from AGENTOS_CERT_* first, then from the runtime material.env, so an
-    independently executed agent_runtime_deploy.sh still sees prepared certs.
+    Certificate material is read from AGENTOS_CERT_* first, then from the
+    runtime material.env, so an independently executed agent_runtime_deploy.sh
+    still sees certs prepared by agentos.sh.
     """
-    security = config.get("security") or {}
-    enabled = bool(str(security.get("certificate_path") or "").strip())
     ca = os.environ.get("AGENTOS_CERT_CA", "").strip()
     cert = os.environ.get("AGENTOS_CERT_COMMON_CERT", "").strip()
     key = os.environ.get("AGENTOS_CERT_COMMON_KEY", "").strip()
@@ -858,6 +856,17 @@ def _redis_tls_ca(config):
                         key = value
             except OSError as exc:
                 raise ValueError(f"cannot read certificate material {env_file}: {exc}") from exc
+    return ca, cert, key
+
+
+def _redis_tls_ca(config):
+    """Return the Redis CA path when strict mode is enabled, else an empty string.
+
+    The switch is ``security.certificate_path``.
+    """
+    security = config.get("security") or {}
+    enabled = bool(str(security.get("certificate_path") or "").strip())
+    ca, cert, key = _prepared_common_material()
     if not enabled:
         return ""
     if not (ca and cert and key):
@@ -1285,8 +1294,21 @@ def ingress_ready(settings, *, timeout=30):
 
 def gateway_ready(settings):
     # Platform service readiness belongs to the AgentOS composition layer.
-    registry = settings["gateway"]["agentos"]["registry"]["endpoint"].rstrip("/")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Read the rendered Gateway config so this probe uses the same scheme as
+    # the Gateway process.
+    registry = application_module().effective_registry_endpoint(settings).rstrip("/")
+    handlers = [urllib.request.ProxyHandler({})]
+    if registry.startswith("https://"):
+        ca, cert, key = _prepared_common_material()
+        if not (ca and cert and key):
+            raise ValueError(
+                "AgentRegistry is mTLS-only but common certificate material is not prepared; "
+                "run agentos.sh init/up first"
+            )
+        context = ssl.create_default_context(cafile=ca)
+        context.load_cert_chain(cert, key)
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     deadline = time.monotonic() + 60
     while True:
         try:

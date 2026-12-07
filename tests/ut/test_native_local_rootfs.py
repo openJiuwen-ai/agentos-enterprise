@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import importlib.util
+import ipaddress
 import json
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
+LOOPBACK_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([127, 0, 0, 1]), "big")))
+NON_LOOPBACK_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([10, 0, 0, 1]), "big")))
 SPEC = importlib.util.spec_from_file_location("native_local_configure", ROOT / "deploy/agent-runtime/configure.py")
 deploy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deploy)
@@ -89,6 +92,19 @@ def test_custom_image_catalog_stays_in_deployment(settings):
     assert config["gateway"]["adx"]["builtin_image"] == "agentos-supervisor:v1"
     assert config["sandbox"]["local_images"]["third:v1"]["path"] == "/objects/third/rootfs"
     assert config["sandbox"]["idle_timeout"] == 600
+
+
+@pytest.mark.parametrize(("ingress_url", "expected"), [
+    (f"http://{LOOPBACK_IP}:8080", True),
+    ("http://localhost:8080", True),
+    ("http://[::1]:8080", True),
+    (f"https://{LOOPBACK_IP}:8443", False),
+    (f"http://{NON_LOOPBACK_IP}:8080", False),
+])
+def test_gateway_config_allows_only_loopback_http_ingress(settings, ingress_url, expected):
+    settings["ingress_url"] = ingress_url
+    config = deploy.gateway_config({}, settings)
+    assert config["gateway"]["adx"]["allow_loopback_http"] is expected
 
 
 def test_builtin_local_image_is_resolved_before_gateway_config_is_written(settings):

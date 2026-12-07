@@ -18,17 +18,111 @@ check_web_up_dependency() { check_cmds; }
 gateway_check_jiuwenswarm_home() { return 0; }
 web_resolve_host() { get_local_ip; }
 
-gateway_get_config_dir() {
-    # configure.py has already resolved the instance-specific application home.
-    printf '%s/.jiuwenswarm/config\n' "${DEPLOY_VARS[HOME]:-/root}"
+gateway_workspace_dir() {
+    local instance_name="${DEPLOY_VARS["JIUWENSWARM_INSTANCE_NAME"]:-}"
+    if [ -n "${instance_name}" ]; then
+        echo "/root/.jiuwenswarm-instances/${instance_name}"
+    else
+        echo "/root/.jiuwenswarm"
+    fi
+}
+
+swarm_registry_tls_enabled() {
+    # Registry client TLS is opt-in; set A2X_REGISTRY_TLS_ENABLED=1 when the
+    # registry endpoint is https://.
+    local mode="${A2X_REGISTRY_TLS_ENABLED:-0}"
+    case "${mode}" in
+        1|true|yes|on) return 0 ;;
+        0|false|no|off) return 1 ;;
+        *)
+            error "A2X_REGISTRY_TLS_ENABLED must be 0 or 1"
+            return 1
+            ;;
+    esac
+}
+
+swarm_export_listener_client_auth() {
+    local link="$1"
+    local name="AGENT_GATEWAY_${link}_TLS_CLIENT_AUTH"
+    local mode="${!name:-${DEPLOY_VARS[$name]:-optional}}"
+    case "${mode}" in
+        optional|required)
+            if [ -z "${AGENTOS_CERT_CA:-}" ]; then
+                error "${name}=${mode} requires AGENTOS_CERT_CA"
+                return 1
+            fi
+            export "${name}=${mode}"
+            export "AGENT_GATEWAY_${link}_TLS_CA_FILE=${AGENTOS_CERT_CA}"
+            ;;
+        off|none)
+            export "${name}="
+            export "AGENT_GATEWAY_${link}_TLS_CA_FILE="
+            ;;
+        *)
+            error "${name} must be optional, required or off"
+            return 1
+            ;;
+    esac
+}
+
+swarm_export_gateway_tls_environment() {
+    # Gateway 19000 uses the public serverAuth certificate. GATEWAY_PORT 19001
+    # is not part of the appliance TLS surface. Export the variables even when
+    # empty so the systemd drop-in can read them under set -u.
+    export AGENT_GATEWAY_WEB_TLS_CERT_FILE="${AGENTOS_CERT_PUBLIC_CERT:-}"
+    export AGENT_GATEWAY_WEB_TLS_KEY_FILE="${AGENTOS_CERT_PUBLIC_KEY:-}"
+    if [ -n "${AGENTOS_CERT_PUBLIC_CERT:-}" ]; then
+        # Optional mTLS is the appliance default: clients without a certificate
+        # keep working, while clients that present one are verified by Gateway.
+        swarm_export_listener_client_auth WEB || return 1
+    else
+        export AGENT_GATEWAY_WEB_TLS_CA_FILE=""
+        export AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=""
+    fi
+
+    if swarm_registry_tls_enabled; then
+        if [ -z "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+            || [ -z "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+            || [ -z "${AGENTOS_CERT_CA:-}" ]; then
+            error "Registry TLS requires AGENTOS_CERT_COMMON_CERT/KEY and AGENTOS_CERT_CA"
+            return 1
+        fi
+        export AGENT_GATEWAY_REGISTRY_TLS_CA_FILE="${AGENTOS_CERT_CA}"
+        export AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE="${AGENTOS_CERT_COMMON_CERT}"
+        export AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE="${AGENTOS_CERT_COMMON_KEY}"
+    else
+        export AGENT_GATEWAY_REGISTRY_TLS_CA_FILE=""
+        export AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE=""
+        export AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE=""
+    fi
+
+    # etcd is mapped only when the configured endpoints actually use HTTPS;
+    # an http:// endpoint with TLS material would make the Gateway fail closed.
+    case ",${ETCD_ENDPOINTS:-${DEPLOY_VARS[ETCD_ENDPOINTS]:-}}," in
+        *",https://"*)
+            export AGENT_GATEWAY_ETCD_TLS_CA_FILE="${AGENTOS_CERT_CA:-}"
+            export AGENT_GATEWAY_ETCD_TLS_CERT_FILE="${AGENTOS_CERT_COMMON_CERT:-}"
+            export AGENT_GATEWAY_ETCD_TLS_KEY_FILE="${AGENTOS_CERT_COMMON_KEY:-}"
+            ;;
+        *)
+            export AGENT_GATEWAY_ETCD_TLS_CA_FILE=""
+            export AGENT_GATEWAY_ETCD_TLS_CERT_FILE=""
+            export AGENT_GATEWAY_ETCD_TLS_KEY_FILE=""
+            ;;
+    esac
+    # ADX and the auth service remain on their existing transport.  Registry
+    # is mapped above because the appliance registry is mTLS-only once the
+    # common certificate profile is prepared.
 }
 
 swarm_export_environment() {
     export HOME="${DEPLOY_VARS[HOME]}" JIUWENSWARM_HOME="${DEPLOY_VARS[HOME]}"
-    export JIUWENSWARM_DATA_DIR="$(gateway_data_directory)"
+    export JIUWENSWARM_DATA_DIR="$(gateway_workspace_dir)"
+    export JIUWENSWARM_GATEWAY_CONFIG_DIR="${JIUWENSWARM_DATA_DIR}/config"
     export JIUWENSWARM_RUNTIME_PROFILE="${DEPLOY_VARS[RUNTIME_PROFILE]:-agentos}"
     export GATEWAY_HOST="${DEPLOY_VARS[GATEWAY_HOST]}" GATEWAY_PORT="${DEPLOY_VARS[GATEWAY_PORT]}"
     export WEB_HOST="${DEPLOY_VARS[WEB_HOST]}" WEB_PORT="${DEPLOY_VARS[WEB_PORT]}"
+    swarm_export_gateway_tls_environment
     local executable
     executable=$(command -v "${BUSINESS_PYTHON}") || return
     export PATH="$(dirname "${executable}"):${PATH}"
@@ -58,8 +152,16 @@ swarm_prepare_service_environment() {
         temporary=$(mktemp)
         {
             printf '[Service]\n'
-            for key in HOME JIUWENSWARM_HOME JIUWENSWARM_DATA_DIR JIUWENSWARM_RUNTIME_PROFILE GATEWAY_HOST GATEWAY_PORT WEB_HOST WEB_PORT; do
-                value="${!key}"
+            for key in HOME JIUWENSWARM_HOME JIUWENSWARM_DATA_DIR \
+                JIUWENSWARM_GATEWAY_CONFIG_DIR \
+                JIUWENSWARM_RUNTIME_PROFILE GATEWAY_HOST GATEWAY_PORT WEB_HOST WEB_PORT \
+                AGENT_GATEWAY_WEB_TLS_CERT_FILE AGENT_GATEWAY_WEB_TLS_KEY_FILE \
+                AGENT_GATEWAY_WEB_TLS_CA_FILE AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH \
+                AGENT_GATEWAY_ETCD_TLS_CA_FILE AGENT_GATEWAY_ETCD_TLS_CERT_FILE \
+                AGENT_GATEWAY_ETCD_TLS_KEY_FILE \
+                AGENT_GATEWAY_REGISTRY_TLS_CA_FILE AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE \
+                AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE; do
+                value="${!key:-}"
                 value="${value//\\/\\\\}"
                 value="${value//\"/\\\"}"
                 printf 'Environment="%s=%s"\n' "${key}" "${value}"
