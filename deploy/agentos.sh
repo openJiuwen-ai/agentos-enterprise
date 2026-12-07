@@ -129,15 +129,38 @@ _agentos_business_env_value() {
 }
 
 # 子脚本（agent-gateway/module.sh、jiuwenswarm/agentos_handler.sh）在独立子 shell
-# 中执行，必须把业务 .env 的 Registry TLS 开关 export 出去，避免 configure.py
-# 与部署脚本看到不同的值。
+# 中执行，必须把 Registry TLS 开关 export 出去，避免 configure.py 与部署脚本看到
+# 不同的值。输入兼容大小写布尔别名，但统一规范化为 0/1；未显式配置时跟随严格
+# 模式，严格模式禁止规范化为 0。
 _agentos_export_registry_tls_switch() {
-    local from_env="${A2X_REGISTRY_TLS_ENABLED:-}" from_file
+    local strict="${1:-}" from_env="${A2X_REGISTRY_TLS_ENABLED:-}" from_file explicit normalized
     from_file="$(_agentos_business_env_value A2X_REGISTRY_TLS_ENABLED || true)"
-    A2X_REGISTRY_TLS_ENABLED="${from_file:-${from_env:-0}}"
+    explicit="${from_file:-${from_env:-}}"
+    if [ -z "${explicit}" ]; then
+        if [ -n "${strict}" ]; then
+            A2X_REGISTRY_TLS_ENABLED=1
+        else
+            A2X_REGISTRY_TLS_ENABLED=0
+        fi
+    else
+        normalized="$(printf '%s' "${explicit}" | tr '[:upper:]' '[:lower:]' \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "${normalized}" in
+            1|true|yes|on)
+                A2X_REGISTRY_TLS_ENABLED=1
+                ;;
+            0|false|no|off)
+                [ -z "${strict}" ] \
+                    || error "security.certificate_path is enabled; A2X_REGISTRY_TLS_ENABLED cannot disable Registry TLS"
+                A2X_REGISTRY_TLS_ENABLED=0
+                ;;
+            *)
+                error "A2X_REGISTRY_TLS_ENABLED must be 0 or 1"
+                ;;
+        esac
+    fi
     export A2X_REGISTRY_TLS_ENABLED
 }
-_agentos_export_registry_tls_switch
 
 # ===== 指定本机 IP（多网卡环境）=====
 # agentos.sh --ip 1.2.3.4 up  →  export BIND_IP 后所有子脚本都能读到
@@ -245,6 +268,7 @@ _prepare_security_certs() {
         || error "Cannot resolve the effective deployment config for certificate preparation"
     cert_path=$(_security_certificate_path "${config}") \
         || error "Cannot read security.certificate_path from ${config}"
+    _agentos_export_registry_tls_switch "${cert_path}"
     if [ -z "${cert_path}" ]; then
         info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
         return 0
@@ -1028,6 +1052,14 @@ _teardown_workspace_storage_residue() {
 deploy_status() {
     echo ""
     info "Querying component status"
+
+    # Registry status probes the same scheme as up; derive the switch read-only.
+    local config cert_path
+    config=$(_security_config_path) \
+        || error "Cannot resolve the effective deployment config for status"
+    cert_path=$(_security_certificate_path "${config}") \
+        || error "Cannot read security.certificate_path from ${config}"
+    _agentos_export_registry_tls_switch "${cert_path}"
 
     local status_lines=()
     local overall_rc=0

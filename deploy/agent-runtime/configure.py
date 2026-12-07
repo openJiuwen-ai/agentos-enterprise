@@ -22,6 +22,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+def _default_business_env_file():
+    """Return the package-relative default for deployment business overrides."""
+    return Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom"
+
+
+def _business_env_file(settings):
+    """Resolve the single default location for deployment business overrides."""
+    return Path(settings.get("business_env_file") or _default_business_env_file())
+
+
 def conch_module_enabled():
     """Internal deployment signal derived from MODULES; not a user switch."""
     if "AGENTOS_CONCH_MODULE" not in os.environ:
@@ -194,7 +204,7 @@ def network_defaults():
 
 
 def _registry_tls_enabled(variables):
-    """Whether the registry endpoint should use https:// (explicit 0/1 only)."""
+    """Whether the registry endpoint should use https:// (agentos.sh derives the switch)."""
     mode = str(variables.get("A2X_REGISTRY_TLS_ENABLED", "")).strip().lower()
     if mode in {"1", "true", "yes", "on"}:
         return True
@@ -204,7 +214,7 @@ def _registry_tls_enabled(variables):
 
 
 def _ensure_registry_tls_endpoint(config, variables):
-    """Align the managed registry endpoint and reject external TLS without a switch."""
+    """Align the managed endpoint and reject an external endpoint/switch mismatch."""
     registry = (((config.get("gateway") or {}).get("agentos") or {}).get("registry"))
     if not isinstance(registry, dict):
         return config
@@ -221,14 +231,19 @@ def _ensure_registry_tls_endpoint(config, variables):
         "A2X_REGISTRY_PORT", maximum=65535,
     )
     # The managed endpoint is rendered from VIP/port; its scheme follows the
-    # switch. An explicit external endpoint is not rewritten, but HTTPS without
-    # TLS material is rejected before the Gateway readiness probe sees it.
+    # switch. An explicit external endpoint is not rewritten, but a scheme that
+    # contradicts the switch is rejected before Gateway startup.
     managed = (parsed.hostname or "").lower() == vip and parsed.port == port
     if managed:
         scheme = "https" if enabled else "http"
         if parsed.scheme != scheme:
             registry["endpoint"] = urllib.parse.urlunsplit(parsed._replace(scheme=scheme))
         return config
+    if enabled and parsed.scheme == "http":
+        raise ValueError(
+            f"gateway.agentos.registry.endpoint {endpoint!r} is an external http:// endpoint "
+            "but A2X_REGISTRY_TLS_ENABLED is enabled; use an https:// endpoint"
+        )
     if not enabled and parsed.scheme == "https":
         raise ValueError(
             f"gateway.agentos.registry.endpoint {endpoint!r} is an external https:// endpoint "
@@ -250,7 +265,7 @@ def deployment_context(document, variables):
     agentos = settings.get("profile", "agentos" if "ADX_CONFIG_DIR" in variables else "standalone") == "agentos"
     for key, value in {
         "profile": "agentos" if agentos else "standalone",
-        "business_env_file": variables.get("ADX_BUSINESS_ENV_FILE", str(deploy / "jiuwenswarm/.env.custom")),
+        "business_env_file": variables.get("ADX_BUSINESS_ENV_FILE", str(_default_business_env_file())),
         "python": variables.get("ADX_BUSINESS_PYTHON", "python" + variables.get("PYTHON_VERSION", "3.11")),
         "tenant": "agentos", "namespace": variables.get("ADX_NAMESPACE", "adx"),
         "token_file": str(config_dir / "secrets/agentos-tenant-key"),
@@ -329,7 +344,7 @@ def _business_values(path):
 
 def business_environment(settings):
     """Retain the original nonempty .env.custom overrides over installed .env."""
-    custom = settings.get("business_env_file") or Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom"
+    custom = _business_env_file(settings)
     values = _business_values(custom)
     options = settings.setdefault("gateway", {})
     if values.get("JIUWENSWARM_INSTANCE_NAME") and "SWARM_INSTANCE_NAME" not in os.environ:
@@ -361,6 +376,19 @@ def _installed_gateway_template(python):
     return None
 
 
+def _uses_etcd_backend(cron):
+    """Match the case-insensitive backend normalization used by Gateway."""
+    return str(cron.get("store_backend") or "").strip().lower() == "etcd"
+
+
+def _endpoint_scheme(endpoint):
+    """Return the normalized URL scheme, or empty for an invalid endpoint."""
+    try:
+        return urllib.parse.urlsplit(str(endpoint).strip()).scheme.lower()
+    except ValueError:
+        return ""
+
+
 def gateway_template(settings):
     """Render the managed Gateway YAML from the AgentOS deployment template.
 
@@ -390,12 +418,39 @@ def gateway_template(settings):
     registry = application.get("registry", {})
     vip = options.get("advertise_host", "127.0.0.1")
     cluster_path = Path(settings.get("cluster_config") or deploy / "config.yaml")
-    cluster = (read_yaml(cluster_path).get("cluster") or {}) if cluster_path.is_file() else {}
+    cluster_config = read_yaml(cluster_path) if cluster_path.is_file() else {}
+    cluster = cluster_config.get("cluster") or {}
     etcd_port = os.environ.get("ETCD_CLIENT_PORT", "32379")
+    # Strict mode serves etcd over TLS with client-cert-auth, and agentos_handler.sh
+    # maps AGENT_GATEWAY_ETCD_TLS_* only for https:// endpoints.
+    security = cluster_config.get("security")
+    if security is None:
+        security = {}
+    if not isinstance(security, dict):
+        raise ValueError("cluster config 'security' must be a mapping")
+    strict = bool(str(security.get("certificate_path") or "").strip())
+    etcd_scheme = "https" if strict else "http"
+    default_etcd_endpoints = ",".join(
+        f"{etcd_scheme}://{node}:{etcd_port}" for node in (cluster.get("etcd_nodes") or []))
+    legacy_etcd_endpoints = ",".join(
+        f"http://{node}:{etcd_port}" for node in (cluster.get("etcd_nodes") or []))
+    # installed .env may contain a snapshot of the old rendered default. It is not an
+    # explicit operator override, so let the current security policy correct it.
+    custom_env = _business_env_file(settings)
+    installed_env = data_directory(settings) / "config/.env"
+    custom_etcd = _business_values(custom_env).get("ETCD_ENDPOINTS")
+    installed_etcd = _business_values(installed_env).get("ETCD_ENDPOINTS")
+    etcd_endpoint_source = ""
+    if str(custom_etcd or "").strip():
+        etcd_endpoint_source = str(custom_env)
+    elif str(installed_etcd or "").strip():
+        etcd_endpoint_source = str(installed_env)
+    if not str(custom_etcd or "").strip() and values.get("ETCD_ENDPOINTS") == legacy_etcd_endpoints:
+        values["ETCD_ENDPOINTS"] = default_etcd_endpoints
     defaults = {
         "GATEWAY_SESSION_MAP_SCOPE": options.get("session_map_scope", "per_chat_bot_user"),
         "CRON_STORE_BACKEND": "etcd",
-        "ETCD_ENDPOINTS": ",".join(f"http://{node}:{etcd_port}" for node in (cluster.get("etcd_nodes") or [])),
+        "ETCD_ENDPOINTS": default_etcd_endpoints,
         "AGENTOS_CODE_GRAPH_PROFILE": "off", "SSH_PORT": 2223,
         "TOOL_SANDBOX_TYPE": "adx-environment", "TOOL_SANDBOX_ENABLE": True,
         "TOOL_SANDBOX_EXECUTOR": runtime.get("tool_runtime", "runsc"),
@@ -450,12 +505,28 @@ def gateway_template(settings):
 
     # Replace parsed scalar values, so quotes, newlines and YAML-like strings
     # from dotenv cannot change the document structure or its field types.
-    return validate_gateway_cron(replace(read_yaml(template)))
+    rendered = validate_gateway_cron(replace(read_yaml(template)))
+    cron = (rendered.get("gateway") or {}).get("cron") or {}
+    if strict and _uses_etcd_backend(cron):
+        # An explicit plaintext endpoint conflicts with strict mode. Reject it rather
+        # than silently rewriting an operator-provided address.
+        endpoints = cron.get("etcd_endpoints") or []
+        if isinstance(endpoints, str):
+            endpoints = endpoints.split(",")
+        if any(_endpoint_scheme(endpoint) != "https" for endpoint in endpoints):
+            source = etcd_endpoint_source or "the rendered Gateway template"
+            raise ValueError(
+                "security.certificate_path requires https:// ETCD_ENDPOINTS; "
+                f"{source} provides {cron.get('etcd_endpoints')!r}, while the current "
+                f"deployment renders {default_etcd_endpoints!r}; update or remove that "
+                "value, or set an explicit https:// override"
+            )
+    return rendered
 
 
 def validate_gateway_cron(config):
     cron = (config.get("gateway") or {}).get("cron") or {}
-    if str(cron.get("store_backend") or "").strip().lower() == "etcd":
+    if _uses_etcd_backend(cron):
         endpoints = cron.get("etcd_endpoints") or []
         if isinstance(endpoints, str):
             endpoints = endpoints.split(",")
@@ -1126,7 +1197,7 @@ def configure(settings):
         if options.get("base_config"):
             write_yaml(config, read_yaml(options["base_config"]))
     env_file = data / "config/.env"
-    custom = Path(settings.get("business_env_file") or Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom")
+    custom = _business_env_file(settings)
     initialize_env = fresh or not env_file.exists()
     agentos_profile = settings.get("profile", "standalone") == "agentos"
     if agentos_profile and initialize_env:
@@ -1279,9 +1350,16 @@ def effective_registry_endpoint(settings):
 def shell_gateway_variables(settings):
     retain_gateway_environment(settings)
     options = settings["gateway"]
+    # Keep the handler's ETCD_ENDPOINTS on the same rendered value as the YAML;
+    # agentos_handler.sh reads this variable to decide whether to inject etcd TLS.
+    cron = (gateway_template(settings).get("gateway") or {}).get("cron") or {}
+    etcd_endpoints = cron.get("etcd_endpoints") or ""
+    if isinstance(etcd_endpoints, list):
+        etcd_endpoints = ",".join(str(item).strip() for item in etcd_endpoints if str(item).strip())
     values = {"HOME": str(effective_home(settings)), "RUNTIME_PROFILE": settings.get("profile", "standalone"), "JIUWENSWARM_INSTANCE_NAME": options.get("instance_name", ""), "GATEWAY_HOST": options["host"], "GATEWAY_PORT": options["port"],
               "WEB_HOST": options["web_host"], "WEB_PORT": options["web_port"],
               "WEB_STATIC_HOST": options.get("static_host", options["host"]), "WEB_STATIC_PORT": options["static_port"],
+              "ETCD_ENDPOINTS": str(etcd_endpoints),
               "APP_ENV_FILE": str(data_directory(settings) / "config/.env")}
     for key, value in values.items():
         print("DEPLOY_VARS[" + shlex.quote(key) + "]=" + shlex.quote(str(value)))

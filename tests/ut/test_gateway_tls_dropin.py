@@ -18,6 +18,7 @@ WILDCARD_HOST = str(ipaddress.IPv4Address(0))
 
 def _run_export(
     tmp_path: Path, *, web_auth: str = "", registry_tls: str = "",
+    etcd_endpoints: str = "",
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update(
@@ -31,11 +32,12 @@ def _run_export(
             "AGENTOS_CERT_CA": "/run/agentos/certs/ca.crt",
             "AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH": web_auth,
             "A2X_REGISTRY_TLS_ENABLED": registry_tls,
+            "ETCD_ENDPOINTS": etcd_endpoints or f"http://{TEST_IP}:32379",
         }
     )
     script = r'''
 set -euo pipefail
-declare -A DEPLOY_VARS=([ETCD_ENDPOINTS]="http://__TEST_IP__:32379")
+declare -A DEPLOY_VARS=([ETCD_ENDPOINTS]="${ETCD_ENDPOINTS}")
 SCRIPT_DIR="${TEST_SCRIPT_DIR}"
 AGENTOS_CERT_PUBLIC_CERT="${AGENTOS_CERT_PUBLIC_CERT:-}"
 AGENTOS_CERT_PUBLIC_KEY="${AGENTOS_CERT_PUBLIC_KEY:-}"
@@ -53,6 +55,9 @@ printf 'WEB_AUTH=%s\n' "${AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH:-}"
 printf 'REGISTRY_CA=%s\n' "${AGENT_GATEWAY_REGISTRY_TLS_CA_FILE:-}"
 printf 'REGISTRY_CERT=%s\n' "${AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE:-}"
 printf 'REGISTRY_KEY=%s\n' "${AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE:-}"
+printf 'ETCD_CA=%s\n' "${AGENT_GATEWAY_ETCD_TLS_CA_FILE:-}"
+printf 'ETCD_CERT=%s\n' "${AGENT_GATEWAY_ETCD_TLS_CERT_FILE:-}"
+printf 'ETCD_KEY=%s\n' "${AGENT_GATEWAY_ETCD_TLS_KEY_FILE:-}"
 '''
     script = script.replace("__TEST_IP__", TEST_IP).replace("__WILDCARD_HOST__", WILDCARD_HOST)
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
@@ -89,6 +94,20 @@ def test_registry_mtls_maps_common_identity(tmp_path: Path) -> None:
     assert "REGISTRY_CA=/run/agentos/certs/ca.crt" in result.stdout
     assert "REGISTRY_CERT=/run/agentos/certs/common/server.crt" in result.stdout
     assert "REGISTRY_KEY=/run/agentos/certs/common/server.key" in result.stdout
+
+
+def test_gateway_etcd_tls_scheme_is_case_insensitive(tmp_path: Path) -> None:
+    secure = _run_export(tmp_path, etcd_endpoints=f"HTTPS://{TEST_IP}:32379")
+    assert secure.returncode == 0, secure.stderr
+    assert "ETCD_CA=/run/agentos/certs/ca.crt" in secure.stdout
+    assert "ETCD_CERT=/run/agentos/certs/common/server.crt" in secure.stdout
+    assert "ETCD_KEY=/run/agentos/certs/common/server.key" in secure.stdout
+
+    plaintext = _run_export(tmp_path, etcd_endpoints=f"HTTP://{TEST_IP}:32379")
+    assert plaintext.returncode == 0, plaintext.stderr
+    assert "ETCD_CA=\n" in plaintext.stdout
+    assert "ETCD_CERT=\n" in plaintext.stdout
+    assert "ETCD_KEY=\n" in plaintext.stdout
 
 
 def test_prepare_service_environment_writes_tls_dropins(

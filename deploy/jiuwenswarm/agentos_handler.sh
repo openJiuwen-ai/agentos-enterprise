@@ -28,8 +28,7 @@ gateway_workspace_dir() {
 }
 
 swarm_registry_tls_enabled() {
-    # Registry client TLS is opt-in; set A2X_REGISTRY_TLS_ENABLED=1 when the
-    # registry endpoint is https://.
+    # agentos.sh derives this switch from strict mode when it is not explicit.
     local mode="${A2X_REGISTRY_TLS_ENABLED:-0}"
     case "${mode}" in
         1|true|yes|on) return 0 ;;
@@ -98,8 +97,10 @@ swarm_export_gateway_tls_environment() {
 
     # etcd is mapped only when the configured endpoints actually use HTTPS;
     # an http:// endpoint with TLS material would make the Gateway fail closed.
+    # URL schemes are case-insensitive; match HTTPS without relying on the
+    # spelling used by an operator-provided endpoint.
     case ",${ETCD_ENDPOINTS:-${DEPLOY_VARS[ETCD_ENDPOINTS]:-}}," in
-        *",https://"*)
+        *,[Hh][Tt][Tt][Pp][Ss]://*)
             export AGENT_GATEWAY_ETCD_TLS_CA_FILE="${AGENTOS_CERT_CA:-}"
             export AGENT_GATEWAY_ETCD_TLS_CERT_FILE="${AGENTOS_CERT_COMMON_CERT:-}"
             export AGENT_GATEWAY_ETCD_TLS_KEY_FILE="${AGENTOS_CERT_COMMON_KEY:-}"

@@ -195,6 +195,187 @@ def test_empty_etcd_addresses_fail_before_gateway_start(deployment, contents):
     assert deploy.gateway_template(settings)["gateway"]["cron"]["store_backend"] == "file"
 
 
+@pytest.mark.parametrize(("security", "scheme"), [
+    ('security:\n  certificate_path: "/opt/agentos/deploy/external"\n', "https"),
+    (None, "http"),
+    ("security: {}\n", "http"),
+    ('security:\n  certificate_path: ""\n', "http"),
+    ('security:\n  certificate_path: "   "\n', "http"),
+])
+def test_etcd_endpoint_scheme_follows_strict_mode(deployment, security, scheme, capsys):
+    """Strict mode serves etcd over TLS, and agentos_handler.sh maps
+    AGENT_GATEWAY_ETCD_TLS_* only for https:// endpoints."""
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n" + (security or ""))
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == f"{scheme}://gateway.example.test:32379"
+    # The handler reads DEPLOY_VARS[ETCD_ENDPOINTS], not the YAML; keep both on one value.
+    deploy.shell_gateway_variables(settings)
+    assert f"DEPLOY_VARS[ETCD_ENDPOINTS]={scheme}://gateway.example.test:32379" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("security", ["true", "false", "0", '""', "[]"])
+def test_non_mapping_security_is_rejected(deployment, security):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n" + f"security: {security}\n")
+    with pytest.raises(ValueError, match="security.*mapping"):
+        deploy.gateway_template(settings)
+
+
+def test_null_security_is_treated_as_absent(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\nsecurity: null\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == "http://gateway.example.test:32379"
+
+
+def test_stale_installed_default_does_not_override_strict_mode(deployment):
+    """The installed .env snapshot is a rendered default, not an operator override."""
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    installed = deploy.data_directory(settings) / "config/.env"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("ETCD_ENDPOINTS='http://gateway.example.test:32379'\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == "https://gateway.example.test:32379"
+
+
+def test_explicit_plaintext_endpoint_is_rejected_in_strict_mode(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    custom = Path(settings["business_env_file"])
+    custom.write_text("ETCD_ENDPOINTS=http://external-etcd:32379\n")
+    with pytest.raises(ValueError, match="requires https:// ETCD_ENDPOINTS") as exc:
+        deploy.gateway_template(settings)
+    message = str(exc.value)
+    assert str(custom) in message
+    assert "http://external-etcd:32379" in message
+    assert "https://gateway.example.test:32379" in message
+
+
+def test_explicit_https_endpoint_still_wins_in_strict_mode(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    Path(settings["business_env_file"]).write_text("ETCD_ENDPOINTS=https://external-etcd:32379\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == "https://external-etcd:32379"
+
+
+def test_installed_external_https_endpoint_is_preserved_in_strict_mode(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    installed = deploy.data_directory(settings) / "config/.env"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("ETCD_ENDPOINTS=https://external-etcd:32379\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == "https://external-etcd:32379"
+
+
+def test_installed_external_plaintext_endpoint_is_rejected_in_strict_mode(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    installed = deploy.data_directory(settings) / "config/.env"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("ETCD_ENDPOINTS=http://external-etcd:32379\n")
+    with pytest.raises(ValueError, match="requires https:// ETCD_ENDPOINTS") as exc:
+        deploy.gateway_template(settings)
+    message = str(exc.value)
+    assert str(installed) in message
+    assert "http://external-etcd:32379" in message
+    assert "https://gateway.example.test:32379" in message
+
+
+def test_topology_drift_reports_the_stale_installed_source(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    installed = deploy.data_directory(settings) / "config/.env"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("ETCD_ENDPOINTS=http://old-node:32379\n")
+    with pytest.raises(ValueError, match="requires https:// ETCD_ENDPOINTS") as exc:
+        deploy.gateway_template(settings)
+    message = str(exc.value)
+    assert str(installed) in message
+    assert "http://old-node:32379" in message
+    assert "https://gateway.example.test:32379" in message
+    assert "update or remove that value" in message
+
+
+def test_uppercase_etcd_backend_is_validated_in_strict_mode(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    Path(settings["business_env_file"]).write_text(
+        "CRON_STORE_BACKEND=ETCD\nETCD_ENDPOINTS=http://external-etcd:32379\n")
+    with pytest.raises(ValueError, match="requires https:// ETCD_ENDPOINTS"):
+        deploy.gateway_template(settings)
+
+
+@pytest.mark.parametrize("endpoint", [
+    "HTTP://external-etcd:32379",
+    "HtTp://external-etcd:32379",
+    "external-etcd:32379",
+])
+def test_strict_mode_rejects_non_https_endpoint_schemes(deployment, endpoint):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    Path(settings["business_env_file"]).write_text(f"ETCD_ENDPOINTS={endpoint}\n")
+    with pytest.raises(ValueError, match="requires https:// ETCD_ENDPOINTS"):
+        deploy.gateway_template(settings)
+
+
+def test_strict_mode_preserves_uppercase_https_endpoint(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    Path(settings["business_env_file"]).write_text("ETCD_ENDPOINTS=HTTPS://external-etcd:32379\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"]["etcd_endpoints"] == "HTTPS://external-etcd:32379"
+
+
+def test_strict_mode_does_not_validate_etcd_scheme_for_file_backend(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster:\n  etcd_nodes: [gateway.example.test]\n"
+        "  master_nodes: [gateway.example.test]\n"
+        'security:\n  certificate_path: "/opt/agentos/deploy/external"\n')
+    Path(settings["business_env_file"]).write_text(
+        "CRON_STORE_BACKEND=file\nETCD_ENDPOINTS=http://external-etcd:32379\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["cron"] == {
+        "store_backend": "file", "etcd_endpoints": "http://external-etcd:32379"}
+
+
 def test_selected_inventory_wins_over_package_inventory(deployment, tmp_path):
     settings, _ = deployment
     selected = tmp_path / "selected.yaml"

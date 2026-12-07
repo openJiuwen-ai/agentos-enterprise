@@ -1,4 +1,5 @@
 """Exercise the real hook dispatcher with failures inside sourced functions."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -94,22 +95,85 @@ fi
     assert 'BLOCKED' not in result.stdout
 
 
-def test_registry_tls_switch_is_exported_from_business_env(tmp_path):
+def _registry_switch_script(tmp_path, env_value='', strict=''):
     env_file = tmp_path / '.env.custom'
-    env_file.write_text('A2X_REGISTRY_TLS_ENABLED="1"\n', encoding='utf-8')
-    script = f'''set -euo pipefail
+    env_file.write_text(f'A2X_REGISTRY_TLS_ENABLED="{env_value}"\n', encoding='utf-8')
+    return f'''set -euo pipefail
 SCRIPT_DIR={tmp_path.as_posix()}
 HOME={tmp_path.as_posix()}
 ADX_BUSINESS_ENV_FILE={env_file.as_posix()}
-''' + function('_agentos_business_env_value') + '\n' + function('_agentos_export_registry_tls_switch') + '''
-_agentos_export_registry_tls_switch
+error() {{ echo "ERROR:$*"; exit 1; }}
+''' + function('_agentos_business_env_value') + '\n' + function('_agentos_export_registry_tls_switch') + f'''
+_agentos_export_registry_tls_switch "{strict}"
 printf 'PARENT=%s\\n' "$A2X_REGISTRY_TLS_ENABLED"
 bash -c 'printf "CHILD=%s\\n" "$A2X_REGISTRY_TLS_ENABLED"'
 '''
-    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+
+
+def _run_registry_switch(tmp_path, env_value='', strict='', process_env=None):
+    environment = dict(os.environ)
+    environment.pop('A2X_REGISTRY_TLS_ENABLED', None)
+    if process_env is not None:
+        environment['A2X_REGISTRY_TLS_ENABLED'] = process_env
+    return subprocess.run(
+        ['bash', '-c', _registry_switch_script(tmp_path, env_value, strict)],
+        capture_output=True, text=True, env=environment,
+    )
+
+
+@pytest.mark.parametrize(('env_value', 'strict', 'expected'), [
+    ('', '', '0'),
+    ('', '/opt/agentos/deploy/external', '1'),
+])
+def test_registry_tls_switch_follows_strict_mode_when_unset(tmp_path, env_value, strict, expected):
+    result = _run_registry_switch(tmp_path, env_value, strict)
+    assert result.returncode == 0, result.stderr
+    assert f'PARENT={expected}' in result.stdout
+    assert f'CHILD={expected}' in result.stdout
+
+
+@pytest.mark.parametrize('env_value', ['1', 'true', 'TRUE', 'yes', 'Yes', 'on', 'ON'])
+def test_registry_tls_enable_aliases_are_canonicalized(tmp_path, env_value):
+    result = _run_registry_switch(tmp_path, env_value)
     assert result.returncode == 0, result.stderr
     assert 'PARENT=1' in result.stdout
     assert 'CHILD=1' in result.stdout
+
+
+@pytest.mark.parametrize('env_value', ['0', 'false', 'FALSE', 'no', 'No', 'off', 'OFF'])
+def test_registry_tls_disable_aliases_are_canonicalized(tmp_path, env_value):
+    result = _run_registry_switch(tmp_path, env_value)
+    assert result.returncode == 0, result.stderr
+    assert 'PARENT=0' in result.stdout
+    assert 'CHILD=0' in result.stdout
+
+
+@pytest.mark.parametrize('env_value', ['0', 'false', 'FALSE', 'no', 'No', 'off', 'OFF'])
+def test_strict_mode_rejects_explicit_registry_tls_disable(tmp_path, env_value):
+    result = _run_registry_switch(tmp_path, env_value, '/opt/agentos/deploy/external')
+    assert result.returncode != 0
+    assert 'cannot disable Registry TLS' in result.stdout
+
+
+@pytest.mark.parametrize('env_value', ['auto', '2', 'maybe'])
+def test_registry_tls_switch_rejects_invalid_values(tmp_path, env_value):
+    result = _run_registry_switch(tmp_path, env_value)
+    assert result.returncode != 0
+    assert 'must be 0 or 1' in result.stdout
+
+
+@pytest.mark.parametrize(('process_env', 'expected'), [(' ON ', '1'), (' off ', '0')])
+def test_registry_tls_environment_value_is_trimmed(tmp_path, process_env, expected):
+    result = _run_registry_switch(tmp_path, process_env=process_env)
+    assert result.returncode == 0, result.stderr
+    assert f'PARENT={expected}' in result.stdout
+
+
+def test_registry_tls_switch_ignores_inherited_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv('A2X_REGISTRY_TLS_ENABLED', '1')
+    result = _run_registry_switch(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert 'PARENT=0' in result.stdout
 
 
 @pytest.mark.parametrize('hook', ['up', 'install', 'down', 'uninstall'])

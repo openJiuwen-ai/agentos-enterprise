@@ -42,7 +42,8 @@ _agentregistry_material_env() {
 }
 
 # ===== Registry TLS 开关与证书映射 =====
-# 显式 A2X_REGISTRY_TLS_ENABLED=1 开启；未设置或 0 保持明文。
+# agentos.sh 在严格模式下派生 A2X_REGISTRY_TLS_ENABLED=1，并拒绝显式关闭；
+# 非严格模式未配置时保持明文。
 _agentregistry_apply_material() {
     local enabled="${A2X_REGISTRY_TLS_ENABLED:-0}"
     case "${enabled}" in

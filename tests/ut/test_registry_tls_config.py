@@ -74,16 +74,23 @@ def test_registry_tls_switch_rejects_values_other_than_zero_or_one():
 
 
 @pytest.mark.parametrize(("enabled", "endpoint"), [
-    ("1", "http://external.example:4003"),
     ("1", "https://external.example:4003"),
     ("0", "http://external.example:4003"),
 ])
-def test_render_leaves_external_registry_endpoint_unchanged(enabled, endpoint):
+def test_render_leaves_matching_external_registry_endpoint_unchanged(enabled, endpoint):
     config = _registry_config(endpoint)
     deploy._ensure_registry_tls_endpoint(
         config, _registry_variables(A2X_REGISTRY_TLS_ENABLED=enabled),
     )
     assert config["gateway"]["agentos"]["registry"]["endpoint"] == endpoint
+
+
+def test_render_rejects_external_plaintext_registry_when_tls_is_enabled():
+    config = _registry_config("http://external.example:4003")
+    with pytest.raises(ValueError, match="external http:// endpoint"):
+        deploy._ensure_registry_tls_endpoint(
+            config, _registry_variables(A2X_REGISTRY_TLS_ENABLED="1"),
+        )
 
 
 def test_render_rejects_external_https_registry_when_tls_is_disabled():
