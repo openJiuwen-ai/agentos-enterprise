@@ -16,3 +16,7 @@
 	path = agent-core
 	url = https://gitcode.com/openJiuwen/agent-core.git
 	branch = release/v0.1.20.agent_os
+[submodule "agent-gateway"]
+	path = agent-gateway
+	url = https://gitcode.com/openJiuwen/agent-gateway.git
+	branch = release/0.1.1
