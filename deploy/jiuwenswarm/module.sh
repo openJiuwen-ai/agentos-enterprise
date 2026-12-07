@@ -21,10 +21,12 @@ jiuwenswarm_install() {
     shopt -s nullglob
     core=("${AGENTOS_ROOT}"/openjiuwen-*.whl)
     swarm=("${AGENTOS_ROOT}"/jiuwenswarm-*-py3-none-any.whl)
-    # 拆仓适配：gateway 代码独立为 agent-gateway 包，swarm whl 的 jiuwenswarm-gateway
+    # 拆仓适配：gateway 代码独立为 openjiuwen-agent-gateway 包（0.1.1 起发行名，wheel 实名
+    # openjiuwen_agent_gateway-*.whl，与 PyPI 制品一致），swarm whl 的 jiuwenswarm-gateway
     # 入口转发 agent_gateway.app_gateway:main。企业 --no-deps 离线安装不解析该依赖，
-    # 发布包必须显式携带 agent_gateway wheel；旧版（gateway 内嵌）发布包无此 wheel，留空兼容。
-    gateway=("${AGENTOS_ROOT}"/agent_gateway-*-py3-none-any.whl)
+    # 发布包必须显式携带该 wheel；占位期旧名 agent_gateway-*.whl 留兼容；
+    # 旧版（gateway 内嵌）发布包无此 wheel，留空兼容。
+    gateway=("${AGENTOS_ROOT}"/openjiuwen_agent_gateway-*-py3-none-any.whl "${AGENTOS_ROOT}"/agent_gateway-*-py3-none-any.whl)
     shopt -u nullglob
     [ "${#core[@]}" -le 1 ] || { error "release must contain at most one matching Core wheel"; return 1; }
     if [ "${#core[@]}" -eq 0 ]; then
@@ -73,9 +75,9 @@ for ep in distribution("jiuwenswarm").entry_points:
         *agent_gateway*)
             "${py}" -c "import agent_gateway.app_gateway" >/dev/null 2>&1 || {
                 if [ "${gateway_count}" -eq 0 ]; then
-                    error "Swarm wheel's gateway entry targets the split agent-gateway package, but the release contains no agent_gateway wheel; rebuild the release with the agent-gateway wheel"
+                    error "Swarm wheel's gateway entry targets the split agent-gateway package, but the release contains no openjiuwen-agent-gateway wheel; rebuild the release with the gateway wheel"
                 else
-                    error "agent-gateway wheel installed but import failed; its runtime dependencies are missing from the business Python environment"
+                    error "openjiuwen-agent-gateway wheel installed but import failed; its runtime dependencies are missing from the business Python environment"
                 fi
                 return 1
             }
@@ -223,8 +225,9 @@ jiuwenswarm_uninstall() {
     # 先停用 systemd 服务，再卸载 pip 包，避免卸载后残留 unit 文件
     jiuwenswarm_disable_systemd
 
-    # agent-gateway：拆仓后的独立 Gateway 包一并卸载；旧版未安装时 pip 跳过该包（不影响退出码）
-    if "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip uninstall -y jiuwenswarm agent-gateway openjiuwen; then
+    # agent-gateway：拆仓后的独立 Gateway 包一并卸载（0.1.1 起发行名 openjiuwen-agent-gateway，
+    # 兼容占位期旧名 agent-gateway）；未安装的包 pip 跳过（不影响退出码）
+    if "${ADX_BUSINESS_PYTHON:-python3.11}" -m pip uninstall -y jiuwenswarm openjiuwen-agent-gateway agent-gateway openjiuwen; then
         success "jiuwenswarm, agent-gateway and openjiuwen uninstalled on ${local_host}"
     else
         warning "jiuwenswarm/agent-gateway/openjiuwen not installed or failed to uninstall on ${local_host}"

@@ -16,7 +16,7 @@ Python Gateway + Supervisor AgentServer + gVisor（runsc）工具沙箱接线、
 | `afs` | workspace 存储（AFS 后端，`AGENTOS_STORAGE_BACKEND=afs` 时顶替 workspace-storage） | Agent DX AFS 集群（afs-meta + afs-node，systemd 托管；二进制随 `--with-afs` ADX release 分发） |
 | `agent-runtime` | Agent 分布式运行时（具体选型: Agent DX 集群） | adxctl 安装/启停（systemd 托管；install 支持 adx-release 本地目录兜底） |
 | `agent-gateway` | A2X 注册中心 | a2x-registry 后端（sqlite 存储），优先 systemd 托管，抢占 ingress VIP 的节点启动 |
-| `jiuwenswarm` | jiuwenswarm gateway + web | gateway 进程 + web 前端（拆仓后 gateway 代码来自独立 agent-gateway wheel，随本模块 `--no-deps` 一并安装；旧版 whl 内嵌 gateway，无独立 wheel 时兼容跳过） |
+| `jiuwenswarm` | jiuwenswarm gateway + web | gateway 进程 + web 前端（拆仓后 gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 一并安装；旧版 whl 内嵌 gateway，无独立 wheel 时兼容跳过） |
 
 ## 目录结构
 

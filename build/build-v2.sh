@@ -25,7 +25,7 @@ JIUWENSWARM_ARCHIVE_ROOT=""     # jiuwenswarm archive.tar.gz 解压根目录（p
 JIUWENSWARM_DEPLOY_DIR=""       # selected application deployment scripts from the Swarm archive
 
 SELECTED_CORE_WHEEL=""
-SELECTED_AGENT_GATEWAY_WHEEL=""  # 拆仓 agent-gateway（独立 Gateway 包）wheel，参考 Core 依赖区版本化交付
+SELECTED_AGENT_GATEWAY_WHEEL=""  # 拆仓 openjiuwen-agent-gateway（独立 Gateway 包）wheel，参考 Core 依赖区版本化交付
 A4P_WHEELHOUSE=""
 
 AGENT_DX_BASE=""                # agent-dx archive 下载基址（configure_* 设置）
@@ -59,8 +59,8 @@ Environment:
   A4P_BUILD_PYTHON       Python 3.11+ executable for A4P packaging (default: python3.11)
   OPENJIUWEN_VERSION     Core wheel version directory to download (required, e.g. 26.3.0.50)
   AGENT_CORE_BASE_URL    Core wheel download base (default: AgentOS OBS dependencies/agent-core)
-  GATEWAY_VERSION        拆仓 agent-gateway wheel 的版本（required，如 9.9.9）
-  GATEWAY_BASE_URL       agent-gateway wheel 下载基址（default: AgentOS OBS dependencies/agent-gateway）
+  GATEWAY_VERSION        拆仓 openjiuwen-agent-gateway wheel 的版本（required，如 0.1.1）
+  GATEWAY_BASE_URL       openjiuwen-agent-gateway wheel 下载基址（default: AgentOS OBS dependencies/agent-gateway）
 
 Examples:
   $(basename "$0") --build-type=daily --build-target=agentos_b050
@@ -419,16 +419,18 @@ prepare_core_wheel() {
 prepare_agent_gateway_wheel() {
   SELECTED_AGENT_GATEWAY_WHEEL=""
   if [[ -z "${GATEWAY_VERSION}" ]]; then
-    echo "error: GATEWAY_VERSION is required to download the agent-gateway wheel (e.g. 9.9.9)" >&2
+    echo "error: GATEWAY_VERSION is required to download the openjiuwen-agent-gateway wheel (e.g. 0.1.1)" >&2
     return 1
   fi
   # 参考 Core 的依赖区版本化交付，但无 dist 层级：<base>/<GATEWAY_VERSION>/<wheel>。
   # gateway 拆仓后 wheel 不随组件 archive（last_successful_build）获取，而是像 Core
   # 一样按版本目录从 OBS dependencies 区取，由构建参数与 Swarm/Openjiuwen Core 显式配对。
+  # 0.1.1 起发行名为 openjiuwen-agent-gateway，wheel 文件名与 PyPI 制品一致
+  # （openjiuwen_agent_gateway-<version>-py3-none-any.whl）；OBS 组件目录仍为 agent-gateway。
   local gateway_base
   gateway_base="${GATEWAY_BASE_URL:-https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/agent-gateway}"
   mkdir -p "${DOWNLOAD_DIR}/agent-gateway"
-  SELECTED_AGENT_GATEWAY_WHEEL="${DOWNLOAD_DIR}/agent-gateway/agent_gateway-${GATEWAY_VERSION}-py3-none-any.whl"
+  SELECTED_AGENT_GATEWAY_WHEEL="${DOWNLOAD_DIR}/agent-gateway/openjiuwen_agent_gateway-${GATEWAY_VERSION}-py3-none-any.whl"
   download_file "${gateway_base%/}/${GATEWAY_VERSION}/$(basename "${SELECTED_AGENT_GATEWAY_WHEEL}")" "${SELECTED_AGENT_GATEWAY_WHEEL}"
 }
 
@@ -516,9 +518,9 @@ pack() {
   if [[ -n "${SELECTED_CORE_WHEEL}" ]]; then
     cp -p "${SELECTED_CORE_WHEEL}" "${server_staging}/"
   fi
-  # 拆仓 agent-gateway（独立 Gateway 包）wheel：与 swarm/Core wheel 同级打入 server 包根目录，
+  # 拆仓 openjiuwen-agent-gateway（独立 Gateway 包）wheel：与 swarm/Core wheel 同级打入 server 包根目录，
   # install 时随 jiuwenswarm 模块一并 --no-deps 安装（企业离线安装不解析 swarm whl 对
-  # agent-gateway 的 git 钉死依赖，发布包必须显式携带该 wheel）。
+  # openjiuwen-agent-gateway 的钉死依赖，发布包必须显式携带该 wheel）。
   if [[ -n "${SELECTED_AGENT_GATEWAY_WHEEL}" ]]; then
     cp -p "${SELECTED_AGENT_GATEWAY_WHEEL}" "${server_staging}/"
   fi

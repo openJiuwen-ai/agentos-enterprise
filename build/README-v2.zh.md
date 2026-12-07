@@ -9,7 +9,7 @@
 | 产物 | 说明 |
 |------|------|
 | `AgentOS-Client.tgz` | 客户端 TUI（含全平台 jiuwenswarm_tui，不区分架构；daily/release 同逻辑） |
-| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + agent-gateway（拆仓后独立 Gateway 包，随 Core 同方式交付）+ agent-dx + a2x_registry wheels + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
+| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + openjiuwen-agent-gateway（拆仓后独立 Gateway 包，随 Core 同方式交付）+ agent-dx + a2x_registry wheels + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
 | `AgentOS-Buildinfo.tgz` | 各部件构建信息汇总（收集 jiuwenswarm/agent-dx/agent-protocol/credential_router 各 archive 内名字含 buildinfo 关键字的文件，归入 `AgentOS-Buildinfo/` 目录后压缩；保留源文件时间戳，与 AgentOS-Server/Client 同级目录） |
 
 脚本只在 linux 上运行（无交叉编译）。client 包内含 OBS 预编译的全平台 wheel（macosx/win/linux_aarch64/linux_x86_64），server 包仅 linux 平台。
@@ -357,21 +357,22 @@ https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/age
 
 可用 `AGENT_CORE_BASE_URL` 覆盖 `agent-core` 目录。构建不再拉取或编译 Core 源码。
 
-### agent-gateway wheel 交付（拆仓后的独立 Gateway 包）
+### openjiuwen-agent-gateway wheel 交付（拆仓后的独立 Gateway 包）
 
 gateway 拆仓后 swarm whl 的 `jiuwenswarm-gateway` 入口转发 `agent_gateway.app_gateway:main`，
-企业 `--no-deps` 离线安装不解析该 git 钉死依赖，发布包必须显式携带该 wheel。wheel 参考 Core
-的依赖区版本化方式交付，不随组件 archive（last_successful_build）获取：版本由环境变量
-`GATEWAY_VERSION` 指定（如 `9.9.9`，未设置时构建直接失败），打包时从以下路径下载
-`agent_gateway-<GATEWAY_VERSION>-py3-none-any.whl` 并放入 Server 包根目录（与 swarm/Core wheel 同级，
+企业 `--no-deps` 离线安装不解析该钉死依赖，发布包必须显式携带该 wheel。0.1.1 起发行名为
+`openjiuwen-agent-gateway`，wheel 实名 `openjiuwen_agent_gateway-*.whl`（与 PyPI 制品一致）。
+wheel 参考 Core 的依赖区版本化方式交付，不随组件 archive（last_successful_build）获取：版本由环境变量
+`GATEWAY_VERSION` 指定（如 `0.1.1`，未设置时构建直接失败），打包时从以下路径下载
+`openjiuwen_agent_gateway-<GATEWAY_VERSION>-py3-none-any.whl` 并放入 Server 包根目录（与 swarm/Core wheel 同级，
 路径无 dist 层级）：
 
 ```text
-https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/agent-gateway/<GATEWAY_VERSION>/agent_gateway-<GATEWAY_VERSION>-py3-none-any.whl
+https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/agent-gateway/<GATEWAY_VERSION>/openjiuwen_agent_gateway-<GATEWAY_VERSION>-py3-none-any.whl
 ```
 
-可用 `GATEWAY_BASE_URL` 覆盖 `agent-gateway` 目录。版本由构建参数与 Swarm/Openjiuwen Core
-显式配对；install 时随 jiuwenswarm 模块一并 `--no-deps` 安装。
+可用 `GATEWAY_BASE_URL` 覆盖 `agent-gateway` 目录（OBS 组件目录仍为 `agent-gateway`，仅 wheel 文件名
+使用发行实名）。版本由构建参数与 Swarm/Openjiuwen Core 显式配对；install 时随 jiuwenswarm 模块一并 `--no-deps` 安装。
 
 Server 打包复用 Swarm 原有的启停、健康检查与手动模板刷新脚本；本仓库仅叠加 `agentos_handler.sh` 的目录、配置和 VIP 接线，历史配置迁移位于 `agent-runtime`。
 同时继续接受此前的 ADX 组件归档布局。
