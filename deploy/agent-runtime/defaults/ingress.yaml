@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 schema_version: 1
 profile: ingress-api
-internal_security: network
+internal_security: ${ADX_INTERNAL_SECURITY}
 package_dir: ${ADX_PACKAGE_DIR}
 state_dir: ${ADX_INGRESS_STATE_DIR}
 redis_url: ${ADX_DEPLOY_REDIS_URL}
@@ -13,6 +13,11 @@ service_overrides:
     config:
       listen: 127.0.0.1:8888
       loopback_http: true
+      internal_security: ${ADX_INTERNAL_SECURITY}
+      ca: "${ADX_TLS_CA}"
+      certificate: "${ADX_TLS_CERT}"
+      private_key: "${ADX_TLS_KEY}"
+      server_name: "${ADX_TLS_SERVER_NAME}"
       # Workspace 亲和：按 /home/agentos/users/<owner> 查本机 Workspace API 取归属节点。
       # 每节点 API 共享 etcd 归属，查询本机即可回答全部 owner；解析失败按 fail_open 降级。
       workspace_affinity:
@@ -21,11 +26,31 @@ service_overrides:
         - http://127.0.0.1:18889
         on_error: fail_open
   ingress:
+    config:
+      tls:
+        mode: ${ADX_TLS_MODE}
+        ca: "${ADX_TLS_CA}"
+        certificate: "${ADX_TLS_CERT}"
+        private_key: "${ADX_TLS_KEY}"
+        server_name: "${ADX_TLS_SERVER_NAME}"
+        peers: {}
     env:
       ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES: exact:/,exact:/healthz,prefix:/api/instances,prefix:/api/environment,prefix:/api/admin/v1/keys,prefix:/global-scheduler
       ADX_DATA_PLANE_INGRESS_LISTENERS: ${ADX_INGRESS_LISTENERS}
+      # 设计不做网络策略/ACL；对外 8443 需允许跨机 SDK/adxadmin 访问。
       ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS: 0.0.0.0/0
       ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS: 127.0.0.1:8888
+      # The release profile ships component-level mTLS defaults; override them
+      # with this deployment's node-level identity or the embedded Ingress
+      # tries to open placeholder certificate paths.
+      ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE: ${ADX_TLS_MODE}
+      ADX_DATA_PLANE_INGRESS_NODE_TLS_CA: "${ADX_TLS_CA}"
+      ADX_DATA_PLANE_INGRESS_NODE_TLS_SERVER_NAME: "${ADX_TLS_SERVER_NAME}"
+      ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_CERT: "${ADX_TLS_CERT}"
+      ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_KEY: "${ADX_TLS_KEY}"
+      ADX_DATA_PLANE_RELAY_TLS_CERT: "${ADX_TLS_CERT}"
+      ADX_DATA_PLANE_RELAY_TLS_KEY: "${ADX_TLS_KEY}"
+      ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA: "${ADX_TLS_CA}"
 runtime_profile:
   rootfs:
     path: ${ADX_RUNTIME_ROOTFS}

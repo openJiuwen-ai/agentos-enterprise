@@ -266,7 +266,8 @@ agent-gateway_install() {
 [Unit]
 After=network.target
 After=agentos-etcd.service
-Wants=agentos-etcd.service
+# 不声明 Wants=agentos-etcd.service：etcd 证书只在 tmpfs 且 unit 不设开机自启，
+# 若由本 unit 依赖拉起，重启后会因 /run 无证书而失败。etcd 就绪由 agentos.sh up 保证。
 StartLimitIntervalSec=60
 StartLimitBurst=5
 [Service]

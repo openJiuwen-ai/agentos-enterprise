@@ -239,7 +239,7 @@ bash agentos.sh uninstall
 
 单机与多机部署的流程完全一致，区别仅在于 `config.yaml` 的拓扑配置不同。多机部署时，**需在各个节点上分别执行** `agentos.sh`，建议先在 master 节点执行，再在 agent 节点执行。多网卡环境需通过 `--ip` 指定本机 IP。
 
-> **注意**：多机部署时 etcd 需全集群先就绪——所有 etcd 节点完成 `init` 后，各节点才能执行 `up`（`up` 会自动检测 etcd / redis 可达性）。redis 随 `init` 仅在 master 节点启动。
+> **注意**：多机部署时 etcd 需全集群先就绪——所有 etcd 节点完成 `init` 后，各节点才能执行 `up`（`up` 会自动检测 etcd / redis 可达性）。redis 随 `init` 仅在 master 节点启动。主机重启后 `/run` 证书清空且 etcd/redis 不会自动启动，同样需要先 `init` 再 `up`。
 
 ```bash
 # ---- 在每个节点上分别执行（先 master，后 agent）----
@@ -347,9 +347,9 @@ security:
 
 - **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。
 - **证书来源**：manager 统一签发的 `/opt/agentos/deploy/external/`，目录结构 `ca.crt` + `public/`、`internal/`、`common/`（每个档位含 `server.crt`、`server.key`、`cert.json`）。本工具不生成/续签证书，只消费路径。
-- **档位与消费方**：`internal` 用于 ADX（agent-runtime）与 AFS；`common` 用于 etcd、Redis、workspace-storage 的 etcd 客户端。Execd / Runtime Control 无证书，不参与校验；jiuwenswarm/jiuwenbox/agent-gateway 不在本期证书路径校验范围。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
+- **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。Execd / Runtime Control 无证书，不参与校验；jiuwenswarm/jiuwenbox/agent-gateway 不在本期证书路径校验范围。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
 - **部署侧解密**：三档私钥均为口令加密 PEM；`public`/`internal` 的 `cert.json` 存 CBB 密文口令（需 `agentos_certs`/CBB UDS），`common` 的 `cert.json` 存明文口令（manager 约定，供无工具链消费方，不依赖 CBB）。`prepare` 通过 `agentos_certs`（`AGENTOS_CERTS_PY` 或 `${AGENTOS_DEPLOY_DIR:-/root/.agentos/.agent-manager}/cbb/agentos_certs.py`）取口令，把 **0600 明文私钥** 原子写入受保护运行目录（默认 `/run/agentos/certs`，tmpfs），同时复制 `ca.crt`（0444）与 `server.crt`（0644）。明文不经过系统 `/tmp`，不记录口令。**明文私钥（无 `cert.json`）在严格模式下判失败**，不会静默放行。
-- **运行权限**：运行目录默认 `/run/agentos/certs`（tmpfs，`root:root 0700`）、私钥 `0600`。`prepare` 拒绝 symlink、非当前用户所有、group/world-writable 或非空但无本工具 manifest 的目录；`AGENTOS_CERT_RUNTIME_DIR` 指到 `/run`、`/dev/shm` 之外时会告警（明文可能跨重启保留）。当前 ADX/AFS/etcd/redis 原生进程均以 root 运行；若后续组件以非 root 运行，需部署侧调整 owner/专用组，不得放宽为 world-readable。
+- **运行权限**：运行目录默认 `/run/agentos/certs`（tmpfs，`root:root 0700`）、私钥 `0600`。`prepare` 拒绝 symlink、非当前用户所有、group/world-writable 或非空但无本工具 manifest 的目录；`AGENTOS_CERT_RUNTIME_DIR` 指到 `/run`、`/dev/shm` 之外或实际文件系统不是 tmpfs 时会 **fail-closed** 拒绝写入（不回退 0600 磁盘目录）。当前 ADX/AFS/etcd/redis 原生进程均以 root 运行；若后续组件以非 root 运行，需部署侧调整 owner/专用组，不得放宽为 world-readable。
 - **组件路径契约**：`prepare` 生成 `${AGENTOS_CERT_RUNTIME_DIR}/material.env` 并由 `agentos.sh` 导出：
   - `AGENTOS_CERT_CA`
   - `AGENTOS_CERT_INTERNAL_{DIR,CERT,KEY}`
@@ -357,9 +357,9 @@ security:
   - `AGENTOS_CERT_PROFILES`、`AGENTOS_CERT_NODE_IP`、`AGENTOS_CERT_SANDBOX_BRIDGE_IP`
 
   `agent-runtime`/`afs`/`etcd.sh`/`redis.sh` 等部署脚本应直接读取这些路径，不再自行解密或解析 `cert.json`。
-- **SAN 契约**：`internal` 证书 SAN 必须包含节点 IP、`127.0.0.1` 与 sandboxd 配置的沙箱网桥 IP；`common` 至少包含节点 IP 与 `127.0.0.1`。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
-- **沙箱网桥 IP 来源**：代码不硬编码网桥地址，按优先级从现有部署信息推导：`AGENTOS_SANDBOX_BRIDGE_IP`（可选显式覆盖）→ `/etc/agentos/sandboxd/sandboxd.toml` 的 `[plugin.network] ip_range` → ADX 发布包 `etc/examples/sandboxd/sandboxd.toml` → 运行中的 `sandbox0` 网卡。internal 档位必需但无法确定时 `check`/`prepare` 失败并提示显式覆盖；`common`-only 部署不需要该地址。
-- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
+- **SAN 契约**：`internal` 与 `common` 证书 SAN 都必须包含节点 IP 与 `127.0.0.1`。沙箱入口 `10.88.0.1:8080` 保持 HTTP。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
+- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
+- **重启语义**：etcd/redis unit 不设置开机自启。主机重启后 `/run` 证书被清空，必须先执行 `init` 再执行 `up`；`up` 只做 etcd/redis 可达性检查，不会启动它们，直接 `up` 会在检查处 fail-closed 并提示先 `init`。
 - **check 当前范围**：只做证书相关检查（开关、布局、权限、有效期、SAN、EKU、密钥强度、私钥匹配、证书链、解密可用性）。证书链校验兼容 OpenSSL 1.1.1/3.x（`-no-CAstore` 仅在 `openssl verify` 支持时传入）。`peers`/`trusted_node_certs`、ACL、workspace token、监听矩阵等检查项待对应组件开发完成后再接入。
 - **只读约束**：`check` 不创建/修改任何文件（含不写 `__pycache__`）；`prepare` 只写 `AGENTOS_CERT_RUNTIME_DIR`，且只复用空目录或带 `security_certs` manifest、runtime 指针一致的目录（允许 `certificate_path` 切换后复用；写材料前先写占位 manifest，半途失败后仍可重新 prepare/clean）；`clean` 只删除带 `security_certs` manifest 的目录，未知目录（含空目录）默认拒绝，`--force` 仅用于确认过的目录。
 
@@ -477,8 +477,9 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
   **多节点 existing 数据**的 member peer URL 已固化为 `http://`，切到 `https://`（或把通配 advertise IP 解析为具体 IP）
   后不能直接复用，必须全停后 `./etcd.sh clean -y` 或使用 `--force-new-cluster` 重新 bootstrap；`etcd.sh up`
   会检测这类不一致并显式报错。
-  **限制**：`jiuwenbox`/`jiuwenswarm` 当前 etcd 客户端只支持明文 endpoint；严格模式下它们会收到显式 warning，
-  其 etcd-backed policy/cron 同步需在组件支持客户端证书后才能使用。
+  **限制**：`jiuwenbox`/`jiuwenswarm` 当前 etcd 客户端只支持明文 endpoint；`agent-gateway` 的
+  agent-registry 虽支持 `A2X_REGISTRY_ETCD_TLS_CA/CERT/KEY`，但部署脚本尚未自动接线。严格模式下这些
+  组件会收到显式 warning，其 etcd-backed policy/cron/registry 同步需在组件支持客户端证书并完成接线后才能使用。
 
 #### redis（外置）
 
@@ -515,13 +516,15 @@ Redis 从 ADX coordinator 部署（supervisor 托管服务）中拆出，单独�
 | `ADX_REDIS_PASSWORD` | 显式指定口令（优先于已有/迁移/生成） | 空 |
 | `REDIS_BIN_PATH` | redis-server 显式路径 | ADX release 内 |
 
-**TLS**：`security.certificate_path` 非空时，`redis.sh up` 使用 manager 的 common 证书
-启动 `tls-port`（`port 0`），启用 TLS1.2/1.3 与显式安全套件，`bind` 收敛为
-`127.0.0.1` + 本机节点 IP（多 master 拓扑取本机匹配到的 master IP，不固定 `master_nodes[0]`）；
-健康检查使用 `redis-cli --tls --cacert`。redis-server 必须由 `BUILD_TLS=yes` 构建；
-ADX 侧 `redis_url` 使用 `rediss://`，CA 路径通过 `ADX_REDIS_TLS_CA` 注入各 ADX 进程。
-外置 Redis 设置 `ADX_REDIS_URL` 时直接使用该 URL（`rediss://` 需显式 `ADX_REDIS_TLS_CA`），
-不依赖本机 common 档位/口令文件。明文数据切 TLS 需先 `./redis.sh down` 再 `up`（或走 `deinit → init`）。
+**mTLS**：`security.certificate_path` 非空时，`redis.sh up` 使用 manager 的 common 证书
+启动 `tls-port`（`port 0`）并设置 `tls-auth-clients yes`，启用 TLS1.2/1.3 与显式安全套件，
+`bind` 收敛为 `127.0.0.1` + 本机节点 IP（多 master 拓扑取本机匹配到的 master IP，不固定 `master_nodes[0]`）；
+健康检查使用 `redis-cli --tls --cacert <common CA> --cert <internal 证书> --key <internal 私钥>`。
+redis-server 必须由 `BUILD_TLS=yes` 构建；ADX 侧 `redis_url` 使用 `rediss://`，
+CA 与客户端证书/私钥通过 `ADX_REDIS_TLS_CA/CERT/KEY` 注入各 ADX 进程（客户端使用 internal 档位，
+与服务端 common 私钥分离）。外置 Redis 设置 `ADX_REDIS_URL` 时直接使用该 URL（`rediss://` 必须同时
+提供 `ADX_REDIS_TLS_CA/CERT/KEY`），不依赖本机 common 档位/口令文件。
+明文数据切 mTLS 需先 `./redis.sh down` 再 `up`（或走 `deinit → init`）。
 
 #### agent-gateway
 

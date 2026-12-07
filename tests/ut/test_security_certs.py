@@ -88,7 +88,9 @@ def _openssl_available() -> bool:
 @unittest.skipUnless(_openssl_available(), "openssl is required for certificate fixtures")
 class CertificateFixture(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agentos-certs-")
+        # tmpfs enforcement: keep test material on /dev/shm when available.
+        temp_root = "/dev/shm" if Path("/dev/shm").is_dir() else None
+        self._tmp = tempfile.TemporaryDirectory(prefix="agentos-certs-", dir=temp_root)
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.source = self.root / "external"
@@ -322,7 +324,6 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] internal:chain", result.stdout)
         self.assertIn("[PASS] common:chain", result.stdout)
         self.assertIn("[PASS] internal:decrypt", result.stdout)
-        self.assertIn(BRIDGE_IP, result.stdout)
 
     def test_critical_extensions_pass(self) -> None:
         self._install_profile("internal", critical=True)
@@ -364,16 +365,15 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] internal:chain", result.stdout)
         self.assertIn("[PASS] common:chain", result.stdout)
 
-    def test_internal_requires_sandbox_bridge_san(self) -> None:
+    def test_internal_does_not_require_sandbox_bridge_san(self) -> None:
+        # 沙箱入口 10.88.0.1:8080 保持 HTTP，internal SAN 不再要求网桥 IP。
         self._install_profile("internal", sans=[
             "DNS:external", f"IP:{LOOPBACK_IP}", f"IP:{NODE_IP}",
         ])
         self._install_profile("common")
         config = self._write_config()
         result = self._check(config)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("internal:san", result.stdout)
-        self.assertIn(BRIDGE_IP, result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_common_does_not_require_bridge_san(self) -> None:
         self._install_profile("internal")
@@ -484,6 +484,18 @@ class CheckTests(CertificateFixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("no certificate-consuming module", result.stdout)
 
+    def test_redis_module_needs_common_server_and_internal_client_profiles(self) -> None:
+        self._install_profile("internal")
+        self._install_profile("common")
+        config = self._write_config()
+        result = self._run(
+            "check", "--config", config, "--modules", "redis",
+            "--local-ips", NODE_IP,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] common:key-match", result.stdout)
+        self.assertIn("[PASS] internal:key-match", result.stdout)
+
     def test_password_unavailable_fails_closed(self) -> None:
         self._install_profile("internal")
         self._install_profile("common")
@@ -499,7 +511,86 @@ class CheckTests(CertificateFixture):
         self.assertIn("internal:decrypt", result.stdout)
 
 
+class RuntimeDirectoryTests(CertificateFixture):
+    def test_runtime_directory_must_be_tmpfs(self) -> None:
+        runtime = self.root / "run" / "certs"
+        runtime.mkdir(parents=True)
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="ext4"):
+            with self.assertRaises(security_certs.CertificateError):
+                security_certs._require_tmpfs_runtime(runtime)
+
+    @unittest.skipIf(os.name == "nt", "POSIX path protection only")
+    def test_tmpfs_fstype_outside_run_is_still_rejected(self) -> None:
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="tmpfs"):
+            with self.assertRaises(security_certs.CertificateError):
+                security_certs._require_tmpfs_runtime(Path("/var/lib/agentos/certs"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX path protection only")
+    def test_run_tmpfs_is_accepted(self) -> None:
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="tmpfs"):
+            security_certs._require_tmpfs_runtime(Path("/run/agentos/certs"))
+
+    def test_unknown_fstype_fails_closed(self) -> None:
+        with mock.patch.object(security_certs, "_mount_fstype", return_value=""):
+            with self.assertRaises(security_certs.CertificateError):
+                security_certs._require_tmpfs_runtime(Path("/run/agentos/certs"))
+
+
+class MountInfoTests(unittest.TestCase):
+    def test_root_mount_matches_absolute_path(self) -> None:
+        text = "20 1 8:1 / / rw,relatime - overlay overlay rw\n"
+        self.assertEqual(security_certs._mountinfo_fstype(text, "/etc/foo"), "overlay")
+
+    def test_escaped_space_is_decoded_and_deepest_mount_wins(self) -> None:
+        text = (
+            "20 1 0:20 / /run rw - tmpfs tmpfs rw\n"
+            "21 20 8:1 / /run/cert\\040data rw - ext4 /dev/sda1 rw\n"
+        )
+        self.assertEqual(
+            security_certs._mountinfo_fstype(text, "/run/cert data/certs"), "ext4"
+        )
+
+    def test_stacked_mount_uses_topmost_filesystem(self) -> None:
+        text = (
+            "20 1 0:20 / /run rw - tmpfs tmpfs rw\n"
+            "21 1 8:1 / /run rw - ext4 /dev/sda1 rw\n"
+        )
+        self.assertEqual(
+            security_certs._mountinfo_fstype(text, "/run/agentos/certs"), "ext4"
+        )
+
+
+class TmpfsEnforcementTests(CertificateFixture):
+    def test_prepare_rejects_disk_runtime_before_creating_it(self) -> None:
+        self._install_profile("internal")
+        config = self._write_config()
+        runtime = self.root / "disk-runtime"
+        env = {
+            "AGENTOS_CERTS_PY": str(self.stub),
+            "AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP,
+        }
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="ext4"), \
+                mock.patch.dict(os.environ, env, clear=False):
+            code = security_certs.main(
+                [
+                    "prepare", "--config", str(config), "--profiles", "internal",
+                    "--local-ips", NODE_IP, "--runtime-dir", str(runtime),
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertFalse(runtime.exists(), "disk runtime must not be created")
+        self.assertFalse((runtime / "internal" / "server.key").exists())
+
+
 class PrepareTests(CertificateFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        # 这些用例通过子进程运行 prepare，无法在进程内 mock fstype；仅在确有
+        # tmpfs（Linux 的 /dev/shm）时执行。tmpfs 强校验本身由
+        # TmpfsEnforcementTests 在所有平台覆盖（mock _mount_fstype + main()）。
+        if security_certs._mount_fstype(self.root) not in security_certs._TMPFS_FILESYSTEMS:
+            self.skipTest("prepare materialization requires a tmpfs runtime directory")
+
     def test_prepare_materializes_paths_and_is_idempotent(self) -> None:
         self._install_profile("internal")
         self._install_profile("common")
@@ -772,67 +863,13 @@ class ValidityTests(unittest.TestCase):
         )
         self.assertEqual(report.results[0].status, security_certs.FAIL)
 
-    def test_required_ips_include_bridge_only_for_internal(self) -> None:
+    def test_required_ips_exclude_bridge_for_all_profiles(self) -> None:
         internal = security_certs._required_ips("internal", NODE_IP, BRIDGE_IP)
         common = security_certs._required_ips("common", NODE_IP, BRIDGE_IP)
-        self.assertIn(BRIDGE_IP, internal)
+        self.assertNotIn(BRIDGE_IP, internal)
         self.assertNotIn(BRIDGE_IP, common)
         self.assertIn(NODE_IP, internal)
         self.assertIn(LOOPBACK_IP, internal)
-
-
-class BridgeIpTests(unittest.TestCase):
-    def test_explicit_env_override(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP}, clear=False
-        ):
-            report = security_certs.Report()
-            self.assertEqual(
-                security_certs._resolve_bridge_ip(report, ["internal"]), BRIDGE_IP
-            )
-            self.assertFalse(report.has_failures)
-
-    def test_sandboxd_toml_is_the_default_source(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "sandboxd.toml"
-            config.write_text(
-                "[plugin.network]\n"
-                f'ip_range = "{BRIDGE_IP}/22"\n',
-                encoding="utf-8",
-            )
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "AGENTOS_SANDBOX_BRIDGE_IP": "",
-                    "AGENTOS_SANDBOXD_TOML": str(config),
-                },
-                clear=False,
-            ):
-                report = security_certs.Report()
-                self.assertEqual(
-                    security_certs._resolve_bridge_ip(report, ["internal"]), BRIDGE_IP
-                )
-                self.assertFalse(report.has_failures)
-
-    def test_missing_bridge_fails_closed_for_internal(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"AGENTOS_SANDBOX_BRIDGE_IP": ""}, clear=False
-        ), mock.patch.object(
-            security_certs, "_sandboxd_config_candidates", return_value=[]
-        ), mock.patch.object(
-            security_certs, "_bridge_ip_from_interface", return_value=""
-        ):
-            report = security_certs.Report()
-            self.assertEqual(security_certs._resolve_bridge_ip(report, ["internal"]), "")
-            self.assertTrue(report.has_failures)
-
-    def test_common_only_does_not_require_bridge(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"AGENTOS_SANDBOX_BRIDGE_IP": ""}, clear=False
-        ):
-            report = security_certs.Report()
-            self.assertEqual(security_certs._resolve_bridge_ip(report, ["common"]), "")
-            self.assertFalse(report.has_failures)
 
 
 class RuntimeDirTests(unittest.TestCase):

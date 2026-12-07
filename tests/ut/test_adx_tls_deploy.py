@@ -1,0 +1,292 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""W5/W7 deployment rendering: internal TLS material, peers and Execd token."""
+
+import importlib.util
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MODULE_PATH = Path(__file__).resolve().parents[2] / "deploy/agent-runtime/adx_integration.py"
+NODE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([10, 0, 0, 10]), "big")))
+BRIDGE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([10, 88, 0, 1]), "big")))
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("adx_integration_tls_test", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class AdxTlsDeployTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.openssl = shutil.which("openssl")
+        if cls.openssl is None:
+            raise unittest.SkipTest("openssl is required")
+        cls.module = load_module()
+        cls._env_sequence = []
+        cls.directory = tempfile.TemporaryDirectory()
+        base = Path(cls.directory.name)
+        cls.ca = base / "ca.crt"
+        cls.cert = base / "internal.crt"
+        cls.key = base / "internal.key"
+        subprocess.run(
+            [
+                cls.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-days", "2", "-subj", "/CN=test-ca", "-keyout", base / "ca.key",
+                "-out", cls.ca,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                cls.openssl, "req", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=node-1", "-keyout", cls.key,
+                "-out", base / "internal.csr",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        ext = base / "ext.cnf"
+        ext.write_text(
+            f"subjectAltName=IP:{NODE_IP},IP:127.0.0.1,IP:{BRIDGE_IP}\n"
+            "extendedKeyUsage=serverAuth,clientAuth\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                cls.openssl, "x509", "-req", "-in", base / "internal.csr",
+                "-CA", cls.ca, "-CAkey", base / "ca.key", "-CAcreateserial",
+                "-days", "2", "-extfile", ext, "-out", cls.cert,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def config(self, strict):
+        return {
+            "security": {"certificate_path": "/opt/agentos/deploy/external"} if strict else {}
+        }
+
+    def material_env(self):
+        return {
+            "AGENTOS_CERT_CA": str(self.ca),
+            "AGENTOS_CERT_INTERNAL_CERT": str(self.cert),
+            "AGENTOS_CERT_INTERNAL_KEY": str(self.key),
+        }
+
+    def test_non_strict_keeps_network_mode(self):
+        values = {"ADX_NODE_ID": "node-1"}
+        with tempfile.TemporaryDirectory() as directory:
+            manager_ca = self.module.configure_control_plane_tls(
+                self.config(False), values, directory, NODE_IP
+            )
+        self.assertIsNone(manager_ca)
+        self.assertEqual(values["ADX_INTERNAL_SECURITY"], "network")
+        self.assertEqual(values["ADX_TLS_MODE"], "network")
+        self.assertEqual(values["ADX_TLS_PEERS"], "{}")
+        self.assertEqual(values["ADX_COORDINATOR_SCHEME"], "http")
+
+    def test_strict_renders_node_level_peers_and_private_key(self):
+        values = {"ADX_NODE_ID": "node-1"}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, self.material_env(), clear=False
+        ):
+            manager_ca = self.module.configure_control_plane_tls(
+                self.config(True), values, directory, NODE_IP
+            )
+            self.assertEqual(manager_ca, values["ADX_TLS_CA"])
+            self.assertEqual(values["ADX_INTERNAL_SECURITY"], "mtls")
+            self.assertEqual(values["ADX_TLS_SERVER_NAME"], "auto")
+            peers = json.loads(values["ADX_TLS_PEERS"])
+            self.assertIn("node:node-1", peers)
+            der = Path(peers["node:node-1"])
+            self.assertTrue(der.is_file())
+            self.assertEqual(der.read_bytes()[0], 0x30)
+            key = Path(values["ADX_TLS_KEY"])
+            self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+            self.assertTrue(Path(values["ADX_TLS_CERT"]).is_file())
+            self.assertTrue(Path(values["ADX_TLS_CA"]).is_file())
+
+    def test_strict_fails_closed_without_material(self):
+        values = {"ADX_NODE_ID": "node-1"}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {}, clear=True
+        ), mock.patch.dict(
+            os.environ, {"AGENTOS_CERT_RUNTIME_DIR": directory}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                self.module.configure_control_plane_tls(
+                    self.config(True), values, directory, NODE_IP
+                )
+
+    def _env_file(self, mode, peers=None):
+        suffix = "mtls" if mode == "mtls" else "network"
+        path = Path(self.directory.name) / f"env-{suffix}-{len(self._env_sequence)}.env"
+        self._env_sequence.append(suffix)
+        lines = [f'ADX_TLS_MODE="{mode}"']
+        if peers is not None:
+            payload = json.dumps(peers, separators=(",", ":"))
+            lines.append("ADX_TLS_PEERS=" + json.dumps(payload))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def _assert_no_tls_env(self, env):
+        for key in env:
+            self.assertFalse(key.startswith("ADX_DATA_PLANE_INGRESS_NODE_TLS_"), key)
+            self.assertFalse(key.startswith("ADX_DATA_PLANE_RELAY_TLS_"), key)
+            self.assertNotEqual(key, "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA")
+
+    def test_node_default_config_strips_tls_env_in_network_mode(self):
+        environment = self._env_file("network")
+        output = Path(self.directory.name) / "node-network.yaml"
+        self.module.write_default_config(output, "node", environment=environment)
+        config = self.module.read_yaml(output)
+        adxlet = config["service_overrides"]["adxlet"]
+        self.assertEqual(adxlet["config"]["tls"], {"mode": "network", "peers": {}})
+        self._assert_no_tls_env(adxlet["env"])
+
+    def test_node_default_config_keeps_tls_peers_in_mtls_mode(self):
+        peers = {"node:node-1": "/tmp/node-1.der"}
+        environment = self._env_file("mtls", peers)
+        output = Path(self.directory.name) / "node-mtls.yaml"
+        self.module.write_default_config(output, "node", environment=environment)
+        config = self.module.read_yaml(output)
+        adxlet = config["service_overrides"]["adxlet"]
+        self.assertEqual(adxlet["config"]["tls"]["peers"], peers)
+        self.assertIn("certificate", adxlet["config"]["tls"])
+
+    def test_coordinator_default_config_strips_tls_in_network_mode(self):
+        environment = self._env_file("network")
+        output = Path(self.directory.name) / "coordinator-network.yaml"
+        self.module.write_default_config(output, "coordinator", environment=environment)
+        config = self.module.read_yaml(output)
+        coordinator = next(
+            item["config"] for item in config["services"] if item["role"] == "coordinator"
+        )
+        self.assertEqual(coordinator["tls"], {"mode": "network", "peers": {}})
+
+    def test_ingress_config_strips_tls_env_in_network_mode(self):
+        environment = self._env_file("network")
+        output = Path(self.directory.name) / "ingress-network.yaml"
+        with mock.patch.object(self.module, "load_settings", return_value={"runtime": {}}):
+            self.module.write_ingress_config(output, environment)
+        config = self.module.read_yaml(output)
+        apiserver = config["service_overrides"]["apiserver"]["config"]
+        self.assertNotIn("tls", apiserver)
+        self.assertNotIn("internal_security", apiserver)
+        self.assertEqual(
+            config["service_overrides"]["ingress"]["config"]["tls"],
+            {"mode": "network"},
+        )
+        env = config["service_overrides"]["ingress"]["env"]
+        # 设计不做 ACL；对外 8443 需允许跨机 SDK/adxadmin，不能收窄全局白名单。
+        self.assertEqual(env["ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS"], "0.0.0.0/0")
+        self.assertNotIn("ADX_DATA_PLANE_INGRESS_TLS_CERT", env)
+        self.assertNotIn("ADX_DATA_PLANE_INGRESS_TLS_KEY", env)
+        self._assert_no_tls_env(env)
+
+    def test_runsc_node_config_strips_tls_env_in_network_mode(self):
+        environment = Path(self.directory.name) / "env-runsc-network.env"
+        environment.write_text(
+            'ADX_TLS_MODE="network"\nADX_PACKAGE_DIR="/tmp/package"\nADX_NODE_ID="node-1"\n',
+            encoding="utf-8",
+        )
+        output = Path(self.directory.name) / "runsc-node-network.yaml"
+        context = {
+            "bridge_ip": BRIDGE_IP,
+            "runtime_control_port": 19503,
+            "runtime_control_url": f"http://{BRIDGE_IP}:19503",
+        }
+        with mock.patch.object(
+            self.module, "load_settings", return_value={"runtime": {}, "network": {}}
+        ), mock.patch.object(
+            self.module, "deployment_node_context", return_value=context
+        ):
+            self.module.write_runsc_node_config(
+                output, Path("/run/sandboxd/sandboxd.sock"), environment
+            )
+        config = self.module.read_yaml(output)
+        adxlet = config["service_overrides"]["adxlet"]
+        self.assertEqual(adxlet["config"]["tls"], {"mode": "network"})
+        self._assert_no_tls_env(adxlet["env"])
+
+    def _serve_once(self, certificate, key):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(certificate), str(key))
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def run():
+            try:
+                connection, _ = listener.accept()
+                with context.wrap_socket(connection, server_side=True) as secured:
+                    secured.recv(1)
+            except OSError:
+                pass
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return listener.getsockname()[1], thread
+
+    def test_ingress_certificate_loaded_accepts_served_certificate(self):
+        combined = Path(self.directory.name) / "ingress-public.pem"
+        combined.write_bytes(self.cert.read_bytes() + self.ca.read_bytes())
+        port, thread = self._serve_once(self.cert, self.key)
+        environment = {
+            "ADX_INGRESS_LISTENERS": json.dumps(
+                [{"listen": f"127.0.0.1:{port}", "tls": True}]
+            ),
+            "ADX_DATA_PLANE_INGRESS_TLS_CERT": str(combined),
+        }
+        with mock.patch.dict(os.environ, environment, clear=False):
+            self.assertTrue(
+                self.module.ingress_certificate_loaded(
+                    Path(self.directory.name), "127.0.0.1", port=port, timeout=2
+                )
+            )
+        thread.join(timeout=2)
+
+    def test_ingress_certificate_loaded_rejects_foreign_certificate(self):
+        combined = Path(self.directory.name) / "ingress-public.pem"
+        combined.write_bytes(self.cert.read_bytes() + self.ca.read_bytes())
+        port, thread = self._serve_once(self.ca, Path(self.directory.name) / "ca.key")
+        environment = {
+            "ADX_INGRESS_LISTENERS": json.dumps(
+                [{"listen": f"127.0.0.1:{port}", "tls": True}]
+            ),
+            "ADX_DATA_PLANE_INGRESS_TLS_CERT": str(combined),
+        }
+        with mock.patch.dict(os.environ, environment, clear=False):
+            self.assertFalse(
+                self.module.ingress_certificate_loaded(
+                    Path(self.directory.name), "127.0.0.1", port=port, timeout=2
+                )
+            )
+        thread.join(timeout=2)
+
+if __name__ == "__main__":
+    unittest.main()

@@ -221,11 +221,18 @@ _prepare_security_certs() {
     fi
     # jiuwenbox/jiuwenswarm 的 etcd 客户端目前只支持明文 endpoint，不具备
     # client-cert-auth 能力；严格模式下其 etcd 同步会失败，显式告警避免静默。
+    # agent-gateway 的 agent-registry 支持 A2X_REGISTRY_ETCD_TLS_*，已配齐时不误报。
     local module
     for module in "${MODULES[@]}"; do
         case "${module}" in
             jiuwenbox|jiuwenswarm)
-                warning "${module} still uses plaintext etcd endpoints; its etcd-backed sync will fail against mTLS etcd until ${module} supports client certificates"
+                warning "${module} still uses plaintext etcd endpoints by default; its etcd-backed sync will fail against mTLS etcd until ${module} is configured with client certificates"
+                ;;
+            agent-gateway)
+                if ! declare -F _agentregistry_etcd_tls_enabled >/dev/null 2>&1 \
+                    || ! _agentregistry_etcd_tls_enabled; then
+                    warning "${module} still uses plaintext etcd endpoints by default; its etcd-backed sync will fail against mTLS etcd until ${module} is configured with client certificates"
+                fi
                 ;;
         esac
     done
@@ -270,11 +277,15 @@ _cleanup_security_certs() {
 _security_cert_consumers_running() {
     command -v systemctl >/dev/null 2>&1 || return 1
     local service
-    for service in         agentos-etcd         agentos-redis         agentos-workspace         agentos-adx         agentos-adx-node         agentos-adx-ingress         agentos-sandboxd         agentos-afs-meta         agentos-afs-node; do
+    for service in         agentos-etcd         agentos-redis         agentos-workspace         agentos-adx         agentos-adx-node         agentos-adx-ingress         agentos-sandboxd         agentos-afs-meta         agentos-afs-node         agent-registry         jiuwenbox; do
         if systemctl is-active --quiet "${service}" 2>/dev/null; then
             return 0
         fi
     done
+    # jiuwenswarm 的 gateway/web unit 名由 jiuwenswarm 包决定，按前缀探测。
+    if systemctl list-units --type=service --state=active --no-legend 'jiuwenswarm-*' 2>/dev/null | grep -q .; then
+        return 0
+    fi
     return 1
 }
 
@@ -719,6 +730,29 @@ ensure_redis_ready() {
         || error "redis not reachable. Run './agentos.sh init' on the master node first, then retry 'up' (or set ADX_REDIS_URL for an external redis)."
 }
 
+# 证书只在 tmpfs：主机重启后 etcd/redis 不会自启，已 enable 的应用 unit 会先失败并
+# 可能触发 StartLimitBurst。init 后执行 up 时先清掉 failed/start-limit，保证按序恢复。
+_reset_failed_cert_consumers() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local service units
+    for service in \
+        agentos-adx \
+        agentos-adx-node \
+        agentos-adx-ingress \
+        agentos-sandboxd \
+        agent-registry \
+        jiuwenbox; do
+        systemctl reset-failed "${service}" 2>/dev/null || true
+    done
+    units=$(systemctl list-units --all --plain --no-legend --type=service \
+        'jiuwenswarm-*' 2>/dev/null | awk '{print $1}' || true)
+    for service in ${units}; do
+        # --plain 已去掉 "●" 标记；保留兜底，避免把状态符号当成 unit 名。
+        [ "${service}" = "●" ] && continue
+        systemctl reset-failed "${service}" 2>/dev/null || true
+    done
+}
+
 # ===== 命令入口 =====
 deploy_up() {
     echo ""
@@ -737,6 +771,7 @@ deploy_up() {
     else
         info "Skipping EROFS: agent-runtime is not in MODULES"
     fi
+    _reset_failed_cert_consumers
     info "Modules: $(modules_for_hook up)"
     run_hooks up
     _print_summary up

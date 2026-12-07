@@ -45,8 +45,8 @@ AGENT_RUNTIME_CONFIG_PY="${SCRIPT_DIR}/scripts/config.py"
 AGENT_RUNTIME_ETCD_SVC="agentos-etcd"
 AGENT_RUNTIME_ETCD_UNIT="/etc/systemd/system/${AGENT_RUNTIME_ETCD_SVC}.service"
 AGENT_RUNTIME_ETCD_DATA_DIR="/var/lib/agentos/etcd"
-# 持久化 TLS 材料目录：/run 是 tmpfs，主机重启后会被清空，而 unit 随开机自启，
-# 不能引用 /run 下的证书。up 时把本次使用的 common 证书复制到这里并引用副本。
+# 旧版本曾把 common 证书复制到这里供开机自启引用。现在 unit 不再开机自启，
+# 私钥只允许留在 tmpfs；保留该路径仅用于 down/clean 清理历史残留副本。
 AGENT_RUNTIME_ETCD_TLS_DIR="/etc/agentos/etcd-tls"
 # bootstrap 成功后记录实际使用的 peer URL scheme（http/https）。
 # member/ 内的 peer URL 启动后固化，scheme 切换会改变 --initial-advertise-peer-urls，
@@ -134,19 +134,7 @@ _etcd_tls_material() {
         ETCD_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
     fi
 
-    # 主机重启后 /run 被清空，但 unit 仍会开机自启；回退到 up 时落盘的持久副本，
-    # 使 status/check 与 etcd 进程使用同一套材料。
-    if [ -z "${ETCD_TLS_CA}" ] || [ ! -r "${ETCD_TLS_CA}" ] \
-        || [ -z "${ETCD_TLS_CERT}" ] || [ ! -r "${ETCD_TLS_CERT}" ] \
-        || [ -z "${ETCD_TLS_KEY}" ] || [ ! -r "${ETCD_TLS_KEY}" ]; then
-        if [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" ] \
-            && [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" ] \
-            && [ -r "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key" ]; then
-            ETCD_TLS_CA="${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt"
-            ETCD_TLS_CERT="${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt"
-            ETCD_TLS_KEY="${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key"
-        fi
-    fi
+    # 不提供持久磁盘 fallback：unit 不再开机自启，明文私钥只允许来自 tmpfs。
 
     local file
     for file in "${ETCD_TLS_CA}" "${ETCD_TLS_CERT}" "${ETCD_TLS_KEY}"; do
@@ -168,26 +156,13 @@ _etcd_tls_material() {
     _ETCD_CTL_ARGS=(--cacert "${ETCD_TLS_CA}" --cert "${ETCD_TLS_CERT}" --key "${ETCD_TLS_KEY}")
 }
 
-# 把本次使用的 common 证书复制到持久目录（0700/0600），供开机自启的 unit 引用；
-# 同时把 ETCD_TLS_* 指向持久副本，避免 unit 写死 tmpfs 路径。
+# 明文私钥只允许停留在部署侧 tmpfs（AGENTOS_CERT_RUNTIME_DIR），不落磁盘。
 _etcd_stage_tls_material() {
-    local dir="${AGENT_RUNTIME_ETCD_TLS_DIR}"
-    if [ "${ETCD_TLS_ENABLED}" != "1" ]; then
-        # 只清理本脚本落盘的三个文件，保留运维自备的客户端证书等其他内容。
-        rm -f "${dir}/ca.crt" "${dir}/server.crt" "${dir}/server.key"
-        return 0
-    fi
-    install -d -m 700 "${dir}"
-    [ "${ETCD_TLS_CA}" = "${dir}/ca.crt" ] \
-        || install -m 600 "${ETCD_TLS_CA}" "${dir}/ca.crt"
-    [ "${ETCD_TLS_CERT}" = "${dir}/server.crt" ] \
-        || install -m 600 "${ETCD_TLS_CERT}" "${dir}/server.crt"
-    [ "${ETCD_TLS_KEY}" = "${dir}/server.key" ] \
-        || install -m 600 "${ETCD_TLS_KEY}" "${dir}/server.key"
-    ETCD_TLS_CA="${dir}/ca.crt"
-    ETCD_TLS_CERT="${dir}/server.crt"
-    ETCD_TLS_KEY="${dir}/server.key"
-    _ETCD_CTL_ARGS=(--cacert "${ETCD_TLS_CA}" --cert "${ETCD_TLS_CERT}" --key "${ETCD_TLS_KEY}")
+    # 私钥只允许保存在 tmpfs；清理旧版本可能落盘的持久副本。
+    rm -f \
+        "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" \
+        "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" \
+        "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key" 2>/dev/null || true
 }
 
 # 将通配地址替换为具体本机/节点地址（兼容 etcd_nodes: ["0.0.0.0"] 的单机调试配置）。
@@ -467,7 +442,7 @@ WantedBy=multi-user.target
 EOF
 }
 
-# ===== up: 角色推导 → 生成 unit → enable --now → 健康检查 =====
+# ===== up: 角色推导 → 生成 unit → 启动（不设置开机自启）→ 健康检查 =====
 # 平滑升级：up 保留已有 etcd 数据，根据数据目录是否存在 member/ 自动选择
 # --initial-cluster-state（new/existing），实现不删数据的平滑重启。
 # 彻底清理数据需显式执行 ./etcd.sh clean。
@@ -486,9 +461,23 @@ etcd_up() {
     mkdir -p "${AGENT_RUNTIME_ETCD_DATA_DIR}"
 
     ETCD_PEER_SCHEME_RECORD=0
+    local unit_before
+    unit_before="$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)"
     _yr_generate_etcd_unit
     systemctl daemon-reload
-    systemctl enable --now "${AGENT_RUNTIME_ETCD_SVC}" || error "Failed to start ${AGENT_RUNTIME_ETCD_SVC}"
+    # 证书只存在于 tmpfs：不设置开机自启，重启后必须由 init 先准备证书再启动。
+    systemctl disable "${AGENT_RUNTIME_ETCD_SVC}" >/dev/null 2>&1 || true
+    # systemctl start 对已 active 的 unit 是空操作；证书/TLS 等 unit 参数变化
+    # 必须 restart 才会生效。
+    if systemctl is-active --quiet "${AGENT_RUNTIME_ETCD_SVC}" \
+        && [ "${unit_before}" != "$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)" ]; then
+        info "etcd unit changed; restarting ${AGENT_RUNTIME_ETCD_SVC}"
+        systemctl restart "${AGENT_RUNTIME_ETCD_SVC}" \
+            || error "Failed to restart ${AGENT_RUNTIME_ETCD_SVC}"
+    else
+        systemctl start "${AGENT_RUNTIME_ETCD_SVC}" \
+            || error "Failed to start ${AGENT_RUNTIME_ETCD_SVC}"
+    fi
 
     local i
     for i in $(seq 1 "${YR_HEALTH_CHECK_RETRIES}"); do
@@ -532,8 +521,8 @@ etcd_down() {
     rm -f "${AGENT_RUNTIME_ETCD_UNIT}"
     systemctl reset-failed "${AGENT_RUNTIME_ETCD_SVC}" 2>/dev/null || true
     systemctl daemon-reload
-    # unit 已删除，本脚本落盘的证书副本不再需要；只删管理的三个文件，
-    # 保留运维自备的客户端证书等其他内容。
+    # unit 已删除；清理旧版本可能落盘的证书副本（当前版本不再写入），
+    # 只删管理的三个文件，保留运维自备的客户端证书等其他内容。
     rm -f "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" \
         "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" \
         "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key"

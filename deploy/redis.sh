@@ -31,8 +31,8 @@ AGENT_RUNTIME_REDIS_DATA_DIR="/var/lib/agentos/redis"
 AGENT_RUNTIME_REDIS_ETC_DIR="/etc/agentos"
 AGENT_RUNTIME_REDIS_CONF="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis.conf"
 AGENT_RUNTIME_REDIS_PASSWORD_FILE="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-password"
-# 持久化 TLS 材料目录：/run 是 tmpfs，主机重启后会被清空，而 unit 随开机自启，
-# 不能引用 /run 下的证书。up 时把本次使用的 common 证书复制到这里并引用副本。
+# 旧版本曾把 common 证书复制到这里供开机自启引用。现在 unit 不再开机自启，
+# 私钥只允许留在 tmpfs；保留该路径仅用于 down/clean 清理历史残留副本。
 AGENT_RUNTIME_REDIS_TLS_DIR="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-tls"
 # 与 agent-runtime 部署同端口（ADX_REDIS_PORT），master/worker 及 coordinator 引用保持一致
 ADX_REDIS_PORT="${ADX_REDIS_PORT:-6379}"
@@ -70,12 +70,14 @@ _yr_cfg() {
 }
 
 # ===== Redis TLS =====
-# 严格模式下使用 common 档位：服务端证书 + 私钥 + CA；客户端只校验服务端，
-# 不要求客户端证书（tls-auth-clients no）。
+# 严格模式下 Redis 服务端使用 common 档位并启用 mTLS（tls-auth-clients yes）；
+# 客户端（ADX 与 redis-cli）使用 internal 档位证书，与服务端私钥分离。
 REDIS_TLS_ENABLED=0
 REDIS_TLS_CA=""
 REDIS_TLS_CERT=""
 REDIS_TLS_KEY=""
+REDIS_CLIENT_TLS_CERT=""
+REDIS_CLIENT_TLS_KEY=""
 REDIS_BIND_IP="127.0.0.1"
 REDIS_BIND_ADDRS="127.0.0.1"
 REDIS_TLS_CIPHERS="ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
@@ -88,6 +90,8 @@ _redis_tls_material() {
     REDIS_TLS_CA=""
     REDIS_TLS_CERT=""
     REDIS_TLS_KEY=""
+    REDIS_CLIENT_TLS_CERT=""
+    REDIS_CLIENT_TLS_KEY=""
 
     local cert_path runtime envfile
     cert_path=$(_yr_cfg security-certificate-path 2>/dev/null || true)
@@ -114,22 +118,16 @@ _redis_tls_material() {
         REDIS_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
     fi
 
-    # 主机重启后 /run 被清空，但 unit 仍会开机自启；回退到 up 时落盘的持久副本，
-    # 使 status/check 与 redis-server 使用同一套材料。
-    if [ -z "${REDIS_TLS_CA}" ] || [ ! -r "${REDIS_TLS_CA}" ] \
-        || [ -z "${REDIS_TLS_CERT}" ] || [ ! -r "${REDIS_TLS_CERT}" ] \
-        || [ -z "${REDIS_TLS_KEY}" ] || [ ! -r "${REDIS_TLS_KEY}" ]; then
-        if [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt" ] \
-            && [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt" ] \
-            && [ -r "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key" ]; then
-            REDIS_TLS_CA="${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt"
-            REDIS_TLS_CERT="${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt"
-            REDIS_TLS_KEY="${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key"
-        fi
-    fi
+    # 不提供持久磁盘 fallback：unit 不再开机自启，明文私钥只允许来自 tmpfs。
+    # 客户端证书使用 internal 档位，只接受 material.env 指向的 tmpfs 副本。
+
+    runtime="${runtime:-${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}}"
+    REDIS_CLIENT_TLS_CERT="${AGENTOS_CERT_INTERNAL_CERT:-${runtime}/internal/server.crt}"
+    REDIS_CLIENT_TLS_KEY="${AGENTOS_CERT_INTERNAL_KEY:-${runtime}/internal/server.key}"
+    # 不提供磁盘 fallback：Redis 客户端私钥只允许来自 tmpfs。
 
     local file
-    for file in "${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}"; do
+    for file in "${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}" "${REDIS_CLIENT_TLS_CERT}" "${REDIS_CLIENT_TLS_KEY}"; do
         if [ -z "${file}" ] || [ ! -r "${file}" ]; then
             if [ "${fatal}" = "0" ]; then
                 # 只读调用方（status）据返回值输出 failed，避免 error() 让整行状态消失。
@@ -137,6 +135,8 @@ _redis_tls_material() {
                 REDIS_TLS_CA=""
                 REDIS_TLS_CERT=""
                 REDIS_TLS_KEY=""
+                REDIS_CLIENT_TLS_CERT=""
+                REDIS_CLIENT_TLS_KEY=""
                 return 1
             fi
             error "strict mode enabled but common certificate material is missing (ca/cert/key); run './agentos.sh init' first"
@@ -144,39 +144,26 @@ _redis_tls_material() {
     done
 }
 
-# 把本次使用的 common 证书复制到持久目录（0700/0600），供开机自启的 unit 引用；
-# 同时把 REDIS_TLS_* 指向持久副本，避免 redis.conf 写死 tmpfs 路径。
+# 明文私钥只允许停留在部署侧 tmpfs（AGENTOS_CERT_RUNTIME_DIR），不落磁盘。
 _redis_stage_tls_material() {
-    local dir="${AGENT_RUNTIME_REDIS_TLS_DIR}"
-    if [ "${REDIS_TLS_ENABLED}" != "1" ]; then
-        # 只清理本脚本落盘的三个文件，保留运维自备的证书等其他内容。
-        rm -f "${dir}/ca.crt" "${dir}/server.crt" "${dir}/server.key"
-        return 0
-    fi
-    install -d -m 700 "${dir}"
-    [ "${REDIS_TLS_CA}" = "${dir}/ca.crt" ] \
-        || install -m 600 "${REDIS_TLS_CA}" "${dir}/ca.crt"
-    [ "${REDIS_TLS_CERT}" = "${dir}/server.crt" ] \
-        || install -m 600 "${REDIS_TLS_CERT}" "${dir}/server.crt"
-    [ "${REDIS_TLS_KEY}" = "${dir}/server.key" ] \
-        || install -m 600 "${REDIS_TLS_KEY}" "${dir}/server.key"
-    REDIS_TLS_CA="${dir}/ca.crt"
-    REDIS_TLS_CERT="${dir}/server.crt"
-    REDIS_TLS_KEY="${dir}/server.key"
+    # 私钥只允许保存在 tmpfs；清理旧版本可能落盘的持久副本。
+    rm -f \
+        "${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt" \
+        "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt" \
+        "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key" 2>/dev/null || true
 }
 
 # 本机 IPv4 地址列表（用于在多 master 拓扑中选出本机 master IP）。
 _redis_local_ips() {
     if command -v hostname >/dev/null 2>&1; then
-        hostname -I 2>/dev/null | tr ' ' '\n'
+        hostname -I 2>/dev/null | tr ' ' '
+'
     fi
     if command -v ip >/dev/null 2>&1; then
         ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
     fi
 }
 
-# 单机只绑回环；多机绑本机匹配到的 master IP（不能固定 master_nodes[0]）。
-# 宿主机侧禁止通配监听。
 _redis_bind_ip() {
     local single_node master node ip
     single_node=$(_yr_cfg single-node 2>/dev/null || echo "0")
@@ -334,7 +321,7 @@ tls-port ${ADX_REDIS_PORT}"
         tls_lines="tls-cert-file ${REDIS_TLS_CERT}
 tls-key-file ${REDIS_TLS_KEY}
 tls-ca-cert-file ${REDIS_TLS_CA}
-tls-auth-clients no
+tls-auth-clients yes
 tls-protocols \"TLSv1.2 TLSv1.3\"
 tls-ciphers \"${REDIS_TLS_CIPHERS}\"
 tls-ciphersuites \"${REDIS_TLS_CIPHERSUITES}\""
@@ -399,11 +386,12 @@ _redis_ping() {
     pw=$(cat "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}")
     if [ -n "${bin}" ] && [ -x "${bin%/*}/redis-cli" ]; then
         if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
-            "${bin%/*}/redis-cli" --tls --cacert "${REDIS_TLS_CA}" \
+            timeout 5 "${bin%/*}/redis-cli" --tls --cacert "${REDIS_TLS_CA}" \
+                --cert "${REDIS_CLIENT_TLS_CERT}" --key "${REDIS_CLIENT_TLS_KEY}" \
                 -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
                 | grep -q PONG
         else
-            "${bin%/*}/redis-cli" -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
+            timeout 5 "${bin%/*}/redis-cli" -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
                 | grep -q PONG
         fi
     elif [ "${REDIS_TLS_ENABLED}" = "1" ]; then
@@ -424,7 +412,7 @@ _redis_wait_healthy() {
     return 1
 }
 
-# ===== up: 角色推导 → 口令/数据/配置 → 生成 unit → enable --now → 健康检查 =====
+# ===== up: 角色推导 → 口令/数据/配置 → 生成 unit → 启动（不设置开机自启）→ 健康检查 =====
 # 平滑升级：up 保留已有数据与口令；旧托管 Redis（supervisor 内嵌）的数据/口令自动迁移。
 redis_up() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
@@ -447,11 +435,27 @@ redis_up() {
     fi
     _redis_ensure_password
     _redis_ensure_data_dir
+    local conf_before unit_before
+    conf_before="$(cat "${AGENT_RUNTIME_REDIS_CONF}" 2>/dev/null || true)"
+    unit_before="$(cat "${AGENT_RUNTIME_REDIS_UNIT}" 2>/dev/null || true)"
     _redis_generate_conf
     _redis_generate_unit
     _redis_ensure_bin_label
     systemctl daemon-reload
-    systemctl enable --now "${AGENT_RUNTIME_REDIS_SVC}" || error "Failed to start ${AGENT_RUNTIME_REDIS_SVC}"
+    # 证书只存在于 tmpfs：不设置开机自启，重启后必须由 init 先准备证书再启动。
+    systemctl disable "${AGENT_RUNTIME_REDIS_SVC}" >/dev/null 2>&1 || true
+    # systemctl start 对已 active 的 unit 是空操作；配置变化（例如
+    # tls-auth-clients no -> yes）必须 restart 才会生效。
+    if systemctl is-active --quiet "${AGENT_RUNTIME_REDIS_SVC}" \
+        && { [ "${conf_before}" != "$(cat "${AGENT_RUNTIME_REDIS_CONF}" 2>/dev/null || true)" ] \
+            || [ "${unit_before}" != "$(cat "${AGENT_RUNTIME_REDIS_UNIT}" 2>/dev/null || true)" ]; }; then
+        info "Redis configuration changed; restarting ${AGENT_RUNTIME_REDIS_SVC}"
+        systemctl restart "${AGENT_RUNTIME_REDIS_SVC}" \
+            || error "Failed to restart ${AGENT_RUNTIME_REDIS_SVC}"
+    else
+        systemctl start "${AGENT_RUNTIME_REDIS_SVC}" \
+            || error "Failed to start ${AGENT_RUNTIME_REDIS_SVC}"
+    fi
 
     _redis_wait_healthy \
         || error "${AGENT_RUNTIME_REDIS_SVC} not healthy, see: journalctl -u ${AGENT_RUNTIME_REDIS_SVC}"
@@ -468,8 +472,8 @@ redis_down() {
     rm -f "${AGENT_RUNTIME_REDIS_UNIT}"
     systemctl reset-failed "${AGENT_RUNTIME_REDIS_SVC}" 2>/dev/null || true
     systemctl daemon-reload
-    # unit 已删除，本脚本落盘的证书副本不再需要；只删管理的三个文件，
-    # 保留运维自备的证书等其他内容。
+    # unit 已删除；清理旧版本可能落盘的证书副本（当前版本不再写入），
+    # 只删管理的三个文件，保留运维自备的证书等其他内容。
     rm -f "${AGENT_RUNTIME_REDIS_TLS_DIR}/ca.crt" \
         "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.crt" \
         "${AGENT_RUNTIME_REDIS_TLS_DIR}/server.key"

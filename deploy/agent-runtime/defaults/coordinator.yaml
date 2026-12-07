@@ -15,7 +15,12 @@ services:
     placement: pack
     rpc_timeout_seconds: 30
     tls:
-      mode: network
+      mode: ${ADX_TLS_MODE}
+      ca: "${ADX_TLS_CA}"
+      certificate: "${ADX_TLS_CERT}"
+      private_key: "${ADX_TLS_KEY}"
+      server_name: "${ADX_TLS_SERVER_NAME}"
+      peers: {}
     bootstrap_credentials:
     - key_file: ${ADX_CONFIG_DIR}/secrets/admin-key
       tenant_id: admin
@@ -25,7 +30,7 @@ services:
       tenant_id: agentos
       administrator: false
       expires_at_unix_seconds: 0
-    advertised_address: http://${ADX_NODE_IP}:19500
+    advertised_address: ${ADX_COORDINATOR_SCHEME}://${ADX_NODE_IP}:19500
     heartbeat_timeout_seconds: 30
     discovery_ttl_seconds: 15
     metrics_listen: 127.0.0.1:19090

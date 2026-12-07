@@ -54,8 +54,6 @@ import config as deploy_config  # noqa: E402
 
 DEFAULT_RUNTIME_DIR = "/run/agentos/certs"
 DEFAULT_PROFILES = ("internal", "common")
-SANDBOXD_CONFIG = Path("/etc/agentos/sandboxd/sandboxd.toml")
-SANDBOX_INTERFACE = "sandbox0"
 PROFILE_CERT = "server.crt"
 PROFILE_KEY = "server.key"
 PROFILE_CERT_JSON = "cert.json"
@@ -69,11 +67,12 @@ REQUIRED_EKU = {
 # 模块 -> 所需证书档位。Execd/Runtime Control 无证书；jiuwenswarm/jiuwenbox/
 # agent-gateway 不在本期证书路径校验范围。
 PROFILE_BY_MODULE = {
-    "agent-runtime": "internal",
-    "afs": "internal",
-    "etcd": "common",
-    "redis": "common",
-    "workspace-storage": "common",
+    "agent-runtime": ("internal",),
+    "afs": ("internal",),
+    "etcd": ("common",),
+    # Redis 服务端用 common，客户端（ADX/redis-cli）用 internal 档位证书。
+    "redis": ("common", "internal"),
+    "workspace-storage": ("common",),
 }
 _ALLOWED_EC_CURVES = {
     "prime256v1", "secp256r1", "p256",
@@ -360,6 +359,94 @@ def _runtime_dir(value: str) -> Path:
     if resolved in _PROTECTED_RUNTIME_DIRS or len(resolved.parts) < 3:
         raise CertificateError(f"refusing unsafe certificate runtime directory: {resolved}")
     return resolved
+
+
+# 设计红线：明文私钥只能写 tmpfs；ramfs 虽在内存中但不是 tmpfs，同样拒绝。
+_TMPFS_FILESYSTEMS = frozenset({"tmpfs"})
+
+# /proc/self/mountinfo 用八进制转义表示空白与反斜杠。注意 Python 的
+# "\040" 是八进制转义（单个空格），必须写成 r"\040" 才能匹配字面量。
+_MOUNTINFO_ESCAPES = {
+    "040": " ",
+    "011": "\t",
+    "012": "\n",
+    "134": "\\",
+}
+
+
+def _unescape_mountinfo(value: str) -> str:
+    """Decode the octal escapes used by /proc/self/mountinfo."""
+    result: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\":
+            escape = value[index + 1 : index + 4]
+            if escape in _MOUNTINFO_ESCAPES:
+                result.append(_MOUNTINFO_ESCAPES[escape])
+                index += 4
+                continue
+        result.append(value[index])
+        index += 1
+    return "".join(result)
+
+
+def _mountinfo_fstype(text: str, target: str) -> str:
+    """Return the fstype of the deepest mount containing *target*.
+
+    Stacked mounts on the same mount point are listed bottom-first, so the
+    last matching entry is the visible (topmost) filesystem.
+    """
+    best_mount = ""
+    best_type = ""
+    for line in text.splitlines():
+        parts = line.split()
+        try:
+            separator = parts.index("-")
+        except ValueError:
+            continue
+        if len(parts) < 5 or len(parts) <= separator + 1:
+            continue
+        mount = _unescape_mountinfo(parts[4])
+        normalized = mount.rstrip("/") or "/"
+        if normalized == "/":
+            # 根挂载必须显式特判；否则 "/" + "/" 会变成 "//" 永远匹配不到。
+            inside = target.startswith("/")
+        else:
+            inside = target == normalized or target.startswith(normalized + "/")
+        if not inside:
+            continue
+        if len(normalized) >= len(best_mount):
+            best_mount = normalized
+            best_type = _unescape_mountinfo(parts[separator + 1])
+    return best_type
+
+
+def _mount_fstype(path: Path) -> str:
+    """Return the effective filesystem type backing *path* from mountinfo."""
+    try:
+        text = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ""
+    return _mountinfo_fstype(text, str(path.resolve()))
+
+
+def _require_tmpfs_runtime(runtime: Path) -> None:
+    """Enforce the plaintext-private-key red line: runtime dir must be tmpfs.
+
+    Both the location (under /run or /dev/shm) and the effective fstype are
+    checked; an unknown fstype fails closed instead of assuming tmpfs.
+    """
+    resolved = runtime.resolve()
+    under_tmpfs_paths = _is_within(resolved, Path("/run")) or _is_within(
+        resolved, Path("/dev/shm")
+    )
+    fstype = _mount_fstype(resolved)
+    if not under_tmpfs_paths or fstype not in _TMPFS_FILESYSTEMS:
+        raise CertificateError(
+            f"certificate runtime directory {resolved} must be tmpfs "
+            f"(/run or /dev/shm); detected fstype={fstype or 'unknown'}; "
+            "point AGENTOS_CERT_RUNTIME_DIR at a tmpfs (for example mount -t tmpfs)"
+        )
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -807,9 +894,6 @@ def _required_ips(profile: str, node_ip: str, bridge_ip: str) -> set[str]:
     required = {"127.0.0.1"}
     if node_ip:
         required.add(node_ip)
-    # 沙箱入口使用 internal 证书，SAN 必须覆盖实际沙箱网桥 IP（Manager 前置依赖）。
-    if profile == "internal" and bridge_ip:
-        required.add(bridge_ip)
     return required
 
 
@@ -1008,141 +1092,6 @@ def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
         return None
 
 
-def _usable_bridge_ip(value: str) -> str:
-    """返回可用的 IPv4 网桥地址；非法/回环/通配/组播返回空串。"""
-    parsed = _parse_ip(value)
-    if parsed is None or parsed.version != 4:
-        return ""
-    if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
-        return ""
-    return str(parsed)
-
-
-def _toml_network_ip_range(text: str) -> str:
-    """从 sandboxd.toml 的 [plugin.network] 段读取 ip_range。"""
-    block = re.search(
-        r"(?ms)^\[plugin\.network\][ \t]*\n(.*?)(?=^\[|\Z)",
-        text,
-    )
-    if block is None:
-        return ""
-    match = re.search(r'(?m)^\s*ip_range\s*=\s*"([^"]+)"', block.group(1))
-    return match.group(1) if match else ""
-
-
-def _sandboxd_config_candidates() -> list[Path]:
-    candidates: list[Path] = []
-    override = os.environ.get("AGENTOS_SANDBOXD_TOML", "").strip()
-    if override:
-        candidates.append(Path(override))
-    candidates.append(SANDBOXD_CONFIG)
-
-    package_dir = os.environ.get("ADX_PACKAGE_DIR", "").strip()
-    if not package_dir:
-        deployment_env = Path(os.environ.get("ADX_CONFIG_DIR", "/opt/adx/config")) / "deployment.env"
-        try:
-            match = re.search(
-                r'(?m)^ADX_PACKAGE_DIR="?([^"\n]+)"?$',
-                deployment_env.read_text(encoding="utf-8"),
-            )
-        except OSError:
-            match = None
-        if match:
-            package_dir = match.group(1).strip()
-    if package_dir:
-        candidates.append(Path(package_dir) / "etc/examples/sandboxd/sandboxd.toml")
-    candidates.append(Path("/opt/adx/current/etc/examples/sandboxd/sandboxd.toml"))
-    return candidates
-
-
-def _bridge_ip_from_sandboxd(path: Path) -> str:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    ip_range = _toml_network_ip_range(text)
-    if not ip_range:
-        return ""
-    try:
-        interface = ipaddress.IPv4Interface(ip_range)
-    except ValueError:
-        return ""
-    address = interface.ip
-    if (
-        address.is_loopback
-        or address.is_unspecified
-        or address.is_multicast
-        or address in (interface.network.network_address, interface.network.broadcast_address)
-    ):
-        return ""
-    return str(address)
-
-
-def _bridge_ip_from_interface() -> str:
-    """sandboxd 尚未生成配置时，从运行中的 sandbox0 网卡读取地址。"""
-    try:
-        proc = subprocess.run(
-            ["ip", "-j", "-4", "addr", "show", "dev", SANDBOX_INTERFACE],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    if proc.returncode != 0:
-        return ""
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        return ""
-    for interface in data if isinstance(data, list) else []:
-        for address in interface.get("addr_info", []):
-            if address.get("family") == "inet":
-                usable = _usable_bridge_ip(str(address.get("local", "")))
-                if usable:
-                    return usable
-    return ""
-
-
-def _resolve_bridge_ip(report: Report, profiles: list[str]) -> str:
-    """确定 internal SAN 需要的沙箱网桥 IP；不硬编码具体地址。
-
-    来源优先级：AGENTOS_SANDBOX_BRIDGE_IP（显式覆盖）→ sandboxd.toml
-    [plugin.network] ip_range → 运行中的 sandbox0 网卡。
-    """
-    if "internal" not in profiles:
-        return ""
-
-    explicit = os.environ.get("AGENTOS_SANDBOX_BRIDGE_IP", "").strip()
-    if explicit:
-        usable = _usable_bridge_ip(explicit)
-        if usable:
-            return usable
-        report.fail(
-            "sandbox-bridge-ip",
-            f"invalid AGENTOS_SANDBOX_BRIDGE_IP={explicit!r}; expected a concrete IPv4 address",
-        )
-        return ""
-
-    for path in _sandboxd_config_candidates():
-        usable = _bridge_ip_from_sandboxd(path)
-        if usable:
-            return usable
-
-    usable = _bridge_ip_from_interface()
-    if usable:
-        return usable
-
-    report.fail(
-        "sandbox-bridge-ip",
-        "cannot determine sandbox bridge IP from "
-        f"{SANDBOXD_CONFIG}, ADX release sandboxd.toml, or {SANDBOX_INTERFACE}; "
-        "set AGENTOS_SANDBOX_BRIDGE_IP if the bridge is not configured",
-    )
-    return ""
-
-
 def _resolve_node_ip(args: argparse.Namespace, report: Report) -> str:
     if args.node_ip:
         parsed = _parse_ip(args.node_ip)
@@ -1190,9 +1139,9 @@ def _select_profiles(args: argparse.Namespace, report: Report) -> list[str]:
     elif args.modules:
         profiles = []
         for module in re.split(r"[\s,]+", args.modules):
-            profile = PROFILE_BY_MODULE.get(module.strip())
-            if profile and profile not in profiles:
-                profiles.append(profile)
+            for profile in PROFILE_BY_MODULE.get(module.strip(), ()):
+                if profile not in profiles:
+                    profiles.append(profile)
         if not profiles:
             report.warn(
                 "profiles",
@@ -1233,7 +1182,8 @@ def _validation(args: argparse.Namespace) -> Validation | None:
     source = source.resolve()
     profiles = _select_profiles(args, report)
     node_ip = _resolve_node_ip(args, report)
-    bridge_ip = _resolve_bridge_ip(report, profiles)
+    # 沙箱入口 10.88.0.1:8080 保持 HTTP，internal SAN 不再要求沙箱网桥 IP。
+    bridge_ip = ""
 
     if not _check_directory(source, "source", report):
         return Validation(report, source, profiles, node_ip, bridge_ip)
@@ -1350,15 +1300,10 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                     f"runtime directory {runtime} is not empty and is not managed by "
                     "security_certs; choose a dedicated certificate directory"
                 )
+        # 先校验 fstype 再创建目录：AGENTOS_CERT_RUNTIME_DIR 指向磁盘时，
+        # 不能先在持久盘上 mkdir/chmod 再失败。
+        _require_tmpfs_runtime(runtime)
         _ensure_private_dir(runtime)
-        if not (
-            _is_within(runtime, Path("/run"))
-            or _is_within(runtime, Path("/dev/shm"))
-        ):
-            report.warn(
-                "runtime-dir",
-                f"{runtime} is not under /run or /dev/shm; decrypted keys may persist across reboot",
-            )
         # 先写占位 manifest，再写证书材料。若后续 ca/profile/material.env 写入
         # 中途失败，下一次 prepare 仍能识别并复用该目录，clean 也能清理。
         preparing_manifest = {
@@ -1390,6 +1335,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
         for state in result.states:
             profile_dir = runtime / state.name
+            # 根目录是 tmpfs 不代表子目录没有被 bind mount 到磁盘；写私钥前复检。
+            _require_tmpfs_runtime(profile_dir)
             _ensure_private_dir(profile_dir)
             cert_changed = _atomic_write_bytes(
                 profile_dir / PROFILE_CERT, _read_bytes(state.cert), 0o644

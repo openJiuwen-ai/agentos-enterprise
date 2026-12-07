@@ -296,6 +296,56 @@ def apply_supervisor_network(config, values):
     ])
 
 
+def _tls_mode(environment):
+    """Return the rendered ADX security mode (mtls/network)."""
+    if environment is None or not Path(environment).is_file():
+        return "network"
+    return read_environment(environment).get("ADX_TLS_MODE", "network").strip() or "network"
+
+
+def _strip_network_tls(config):
+    """Leave only `tls.mode: network`; no certificate placeholders remain."""
+    if isinstance(config, dict):
+        tls = config.get("tls")
+        if isinstance(tls, dict):
+            config["tls"] = {"mode": "network"}
+        for key in ("internal_security", "ca", "certificate", "private_key", "server_name"):
+            config.pop(key, None)
+
+
+def _strip_network_tls_env(env):
+    """Remove TLS environment placeholders that are only valid in mTLS mode."""
+    if not isinstance(env, dict):
+        return
+    for key in list(env):
+        if key.startswith("ADX_DATA_PLANE_INGRESS_NODE_TLS_"):
+            env.pop(key)
+        elif key.startswith("ADX_DATA_PLANE_RELAY_TLS_"):
+            env.pop(key)
+        elif key == "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA":
+            env.pop(key)
+
+
+def _tls_peers(environment):
+    """Return the node-level peers map rendered into ADX TlsFiles.
+
+    YAML string interpolation cannot carry a mapping, so the deployment env
+    stores JSON and the profile writers inject the parsed object.
+    """
+    if environment is None or not Path(environment).is_file():
+        return {}
+    raw = read_environment(environment).get("ADX_TLS_PEERS", "").strip()
+    if not raw:
+        return {}
+    peers = json.loads(raw)
+    if not isinstance(peers, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in peers.items()
+    ):
+        raise ValueError("ADX_TLS_PEERS must be a JSON object of identity -> DER path")
+    return peers
+
+
 def write_default_config(output, profile, environment=None):
     """Render a fixed profile, stripping Conch when the module is not deployed."""
     if profile not in ("node", "ingress", "coordinator"):
@@ -305,6 +355,32 @@ def write_default_config(output, profile, environment=None):
         strip_conch_backend(config)
     if profile == "node" and environment is not None and environment.is_file():
         apply_supervisor_network(config, read_environment(environment))
+    network_mode = _tls_mode(environment) != "mtls"
+    peers = _tls_peers(environment)
+    if network_mode:
+        if profile == "node":
+            adxlet_override = config["service_overrides"]["adxlet"]
+            _strip_network_tls(adxlet_override["config"])
+            _strip_network_tls_env(adxlet_override.get("env", {}))
+        elif profile == "ingress":
+            _strip_network_tls(config["service_overrides"]["apiserver"]["config"])
+            _strip_network_tls(config["service_overrides"]["ingress"]["config"])
+        else:
+            _strip_network_tls(
+                next(item["config"] for item in config["services"] if item["role"] == "coordinator")
+            )
+    if profile == "node":
+        config["service_overrides"]["adxlet"].setdefault("config", {}).setdefault(
+            "tls", {}
+        )["peers"] = peers
+    elif profile == "ingress":
+        config["service_overrides"]["ingress"].setdefault("config", {}).setdefault(
+            "tls", {}
+        )["peers"] = peers
+    else:
+        next(
+            item["config"] for item in config["services"] if item["role"] == "coordinator"
+        ).setdefault("tls", {})["peers"] = peers
     write_yaml(output, config)
 
 
@@ -355,6 +431,11 @@ def write_runsc_node_config(output, socket, environment=None):
             for reference, selector in bindings.get("conch_images", {}).items():
                 images[reference] = {**copy.deepcopy(selector), "process": process}
         apply_supervisor_network(node, values)
+    if _tls_mode(environment) != "mtls":
+        _strip_network_tls(adxlet)
+        _strip_network_tls_env(node["service_overrides"]["adxlet"].get("env", {}))
+    else:
+        adxlet.setdefault("tls", {})["peers"] = _tls_peers(environment)
     write_yaml(output, node)
 
 
@@ -374,6 +455,18 @@ def write_ingress_config(output, environment_file):
         config["service_overrides"]["apiserver"]["config"]["allowed_local_rootfs_dirs"] = (
             literal_deployment_value(allowed_dirs)
         )
+    if _tls_mode(environment_file) != "mtls":
+        _strip_network_tls(config["service_overrides"]["apiserver"]["config"])
+        ingress_config = config["service_overrides"]["ingress"]["config"]
+        _strip_network_tls(ingress_config)
+        env = config["service_overrides"]["ingress"].get("env", {})
+        env.pop("ADX_DATA_PLANE_INGRESS_TLS_CERT", None)
+        env.pop("ADX_DATA_PLANE_INGRESS_TLS_KEY", None)
+        _strip_network_tls_env(env)
+    else:
+        config["service_overrides"]["ingress"].setdefault("config", {}).setdefault(
+            "tls", {}
+        )["peers"] = _tls_peers(environment_file)
     write_yaml(output, config)
 
 
@@ -394,6 +487,13 @@ def write_coordinator_config(output, environment_file):
         if fields[kind]:
             config = next(item["config"] for item in node["services"] if item["role"] == "coordinator")
             config["checkpoint_reclaimers"] = [{key: copy.deepcopy(storage[key]) for key in fields[kind] if key in storage}]
+    coordinator = next(
+        item["config"] for item in node["services"] if item["role"] == "coordinator"
+    )
+    if _tls_mode(environment_file) != "mtls":
+        _strip_network_tls(coordinator)
+    else:
+        coordinator.setdefault("tls", {})["peers"] = _tls_peers(environment_file)
     write_yaml(output, node)
 
 
@@ -490,6 +590,18 @@ def deployment_variables(config, node_ip, python, config_dir):
         "ADX_TRACE_ENDPOINTS": json.dumps(trace_endpoints(config), separators=(",", ":")),
         "ADX_TOOL_TEMPLATE": os.environ.get("SANDBOX_IMAGE_REGISTRY", "swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev").rstrip("/") + "/tool-sandbox-conch:latest-" + architecture,
         "ADX_RELAY_PEERS": ",".join(dict.fromkeys(["127.0.0.1/32", *(str(node) + "/32" for node in nodes), node_ip + "/32"])),
+        # Request-authentication values; configure_control_plane_tls() rewrites
+        # these in strict mode after the material.env contract is resolved.
+        "ADX_INTERNAL_SECURITY": "network",
+        "ADX_TLS_MODE": "network",
+        "ADX_TLS_CA": "",
+        "ADX_TLS_CERT": "",
+        "ADX_TLS_KEY": "",
+        "ADX_TLS_SERVER_NAME": "",
+        "ADX_TLS_PEERS": "{}",
+        "ADX_COORDINATOR_SCHEME": "http",
+        "ADX_REDIS_TLS_CERT": os.environ.get("ADX_REDIS_TLS_CERT", ""),
+        "ADX_REDIS_TLS_KEY": os.environ.get("ADX_REDIS_TLS_KEY", ""),
     }
     return values
 
@@ -615,10 +727,11 @@ def ensure_ingress_certificate(config_dir, node_ip):
         pending_cert = Path(staging) / "certificate.pem"
         pending_key = Path(staging) / "key.pem"
         key_args = ["-key", str(key)] if keep_key else ["-newkey", "rsa:2048", "-keyout", str(pending_key)]
+        san = f"DNS:localhost,IP:127.0.0.1,IP:{node_ip}"
         subprocess.run([
             "openssl", "req", "-new", "-x509", *key_args, "-sha256", "-nodes",
             "-out", str(pending_cert), "-days", "3650", "-subj", "/CN=adx-ingress",
-            "-addext", f"subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{node_ip}",
+            "-addext", f"subjectAltName={san}",
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
         pending_cert.chmod(0o644)
         if not keep_key:
@@ -629,26 +742,62 @@ def ensure_ingress_certificate(config_dir, node_ip):
     return True
 
 
+def _ingress_tls_endpoints(default_port):
+    """Return the configured TLS listener endpoints, falling back to loopback."""
+    raw = os.environ.get("ADX_INGRESS_LISTENERS", "").strip()
+    endpoints = []
+    if raw:
+        try:
+            listeners = json.loads(raw)
+        except (TypeError, ValueError):
+            listeners = []
+        if isinstance(listeners, list):
+            for listener in listeners:
+                if not isinstance(listener, dict) or not listener.get("tls"):
+                    continue
+                listen = listener.get("listen")
+                if isinstance(listen, str) and listen:
+                    endpoints.append(listen)
+    return endpoints or [f"127.0.0.1:{default_port}"]
+
+
 def ingress_certificate_loaded(config_dir, node_ip, *, port=8443, timeout=30):
-    """Verify the live endpoint serves the certificate prepared on this node."""
-    certificate = Path(config_dir) / "tls/ingress-public.pem"
+    """Verify every configured TLS endpoint serves the prepared certificate."""
+    configured_certificate = (
+        os.environ.get("ADX_DATA_PLANE_INGRESS_TLS_CERT", "").strip()
+        or os.environ.get("ADX_TLS_CERT", "").strip()
+    )
+    certificate = (
+        Path(configured_certificate)
+        if configured_certificate
+        else Path(config_dir) / "tls/ingress-public.pem"
+    )
     leaf = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
                      certificate.read_text(), re.DOTALL).group(0)
     expected = ssl.PEM_cert_to_DER_cert(leaf)
     context = ssl.create_default_context(cafile=str(certificate))
     context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     deadline = time.monotonic() + timeout
-    while True:
+    for endpoint in _ingress_tls_endpoints(port):
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
-                with context.wrap_socket(connection, server_hostname=node_ip) as secured:
-                    return secured.getpeercert(binary_form=True) == expected
-        except ssl.SSLError:
+            host, port_text = endpoint.rsplit(":", 1)
+            endpoint_port = int(port_text)
+        except (AttributeError, ValueError):
             return False
-        except OSError:
-            if time.monotonic() >= deadline:
+        while True:
+            try:
+                with socket.create_connection((host, endpoint_port), timeout=2) as connection:
+                    with context.wrap_socket(connection, server_hostname=node_ip) as secured:
+                        if secured.getpeercert(binary_form=True) != expected:
+                            return False
+                break
+            except ssl.SSLError:
                 return False
-            time.sleep(0.2)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.2)
+    return True
 
 
 def write_ca_bundle(path, contents):
@@ -722,7 +871,7 @@ def _redis_tls_ca(config):
     return ca
 
 
-def _persist_redis_ca(config_dir, source):
+def _persist_redis_ca(config_dir, source, *, name="redis-ca.crt", mode=0o600):
     """Copy the Redis CA into ADX's persistent config tree and return its path.
 
     ``ADX_REDIS_TLS_CA`` is written into deployment.env, which survives reboots;
@@ -732,14 +881,14 @@ def _persist_redis_ca(config_dir, source):
     source_path = Path(source)
     if not source_path.is_file():
         raise ValueError(f"Redis TLS CA is not readable: {source_path}")
-    destination = Path(config_dir) / "tls" / "redis-ca.crt"
+    destination = Path(config_dir) / "tls" / name
     destination.parent.mkdir(parents=True, exist_ok=True)
     if source_path.resolve() != destination.resolve():
         fd, temporary = tempfile.mkstemp(prefix=".redis-ca-", dir=destination.parent)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(source_path.read_bytes())
-            os.chmod(temporary, 0o600)
+            os.chmod(temporary, mode)
             os.replace(temporary, destination)
         finally:
             if os.path.exists(temporary):
@@ -747,6 +896,144 @@ def _persist_redis_ca(config_dir, source):
     else:
         os.chmod(destination, 0o600)
     return str(destination)
+
+
+def _certificate_material(config, profile):
+    """Resolve one manager profile's CA/certificate/key from the deploy contract.
+
+    Values come from ``AGENTOS_CERT_*`` first and the runtime ``material.env``
+    second, matching ``deploy/scripts/security_certs.py``. Strict mode fails
+    closed when the requested profile is not prepared.
+    """
+    security = config.get("security") or {}
+    if not str(security.get("certificate_path") or "").strip():
+        return None
+    upper = profile.upper()
+    ca = os.environ.get("AGENTOS_CERT_CA", "").strip()
+    cert = os.environ.get(f"AGENTOS_CERT_{upper}_CERT", "").strip()
+    key = os.environ.get(f"AGENTOS_CERT_{upper}_KEY", "").strip()
+    if not (ca and cert and key):
+        env_file = (
+            Path(os.environ.get("AGENTOS_CERT_RUNTIME_DIR", "/run/agentos/certs"))
+            / "material.env"
+        )
+        if env_file.is_file():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    name, value = line.split("=", 1)
+                    parsed = shlex.split(value)
+                    value = parsed[0] if parsed else ""
+                    if name == "AGENTOS_CERT_CA":
+                        ca = value
+                    elif name == f"AGENTOS_CERT_{upper}_CERT":
+                        cert = value
+                    elif name == f"AGENTOS_CERT_{upper}_KEY":
+                        key = value
+            except OSError as exc:
+                raise ValueError(
+                    f"cannot read certificate material {env_file}: {exc}"
+                ) from exc
+    if not (ca and cert and key):
+        raise ValueError(
+            f"security.certificate_path is enabled but the {profile} TLS material "
+            "is not prepared; run agentos.sh init/up first"
+        )
+    return ca, cert, key
+
+
+def _certificate_der(config_dir, certificate):
+    """Persist the leaf certificate as DER for node-level peer fingerprints."""
+    text = Path(certificate).read_text(encoding="utf-8")
+    leaf = re.search(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.DOTALL
+    )
+    if not leaf:
+        raise ValueError(f"no PEM certificate in {certificate}")
+    try:
+        der = ssl.PEM_cert_to_DER_cert(leaf.group(0))
+    except ValueError as exc:
+        raise ValueError(f"invalid ADX internal certificate {certificate}: {exc}") from exc
+    # The node certificate is shared by every ADX component. Legacy profile
+    # defaults still name component DER files, so provide the same DER under
+    # those aliases; agent-dx resolves one DER to the node identity.
+    destination = Path(config_dir) / "tls" / "internal-peer.der"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for name in ("internal-peer.der", "apiserver.der", "coordinator.der", "ingress.der"):
+        path = Path(config_dir) / "tls" / name
+        fd, temporary = tempfile.mkstemp(prefix=f".{name}-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(der)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return destination
+
+
+def configure_control_plane_tls(config, values, config_dir, node_ip):
+    """Render ADX control-plane TLS values for strict mode.
+
+    Node-level peers map one shared internal certificate to the node id. The
+    outbound ``server_name`` is ``auto`` so every connection validates the
+    target node IP against its IP SAN instead of a deployment-wide hostname.
+    """
+    security = config.get("security") or {}
+    strict = bool(str(security.get("certificate_path") or "").strip())
+    if not strict:
+        values.update(
+            ADX_INTERNAL_SECURITY="network",
+            ADX_TLS_MODE="network",
+            ADX_TLS_CA="",
+            ADX_TLS_CERT="",
+            ADX_TLS_KEY="",
+            ADX_TLS_SERVER_NAME="",
+            ADX_TLS_PEERS="{}",
+            ADX_COORDINATOR_SCHEME="http",
+            ADX_REDIS_TLS_CERT="",
+            ADX_REDIS_TLS_KEY="",
+        )
+        return None
+    # 私钥只允许保存在 tmpfs；清理可能残留在持久目录的密钥副本。
+    for legacy in ("internal.key", "ingress-public.key", "redis-client.key"):
+        path = Path(config_dir) / "tls" / legacy
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+    ca, certificate, key = _certificate_material(config, "internal")
+    # 明文私钥只允许停留在部署侧 tmpfs（AGENTOS_CERT_RUNTIME_DIR）；
+    # 不复制到 /opt/adx 等持久目录。CA/证书公钥可以持久化供运维查看。
+    key_path = Path(key)
+    if not key_path.is_file():
+        raise ValueError(f"internal private key is not readable: {key_path}")
+    ca_path = Path(ca)
+    cert_path = Path(certificate)
+    der_path = _certificate_der(config_dir, certificate)
+    node_id = values.get("ADX_NODE_ID") or "node-" + node_ip.replace(".", "-")
+    # Single-node deployments peer only themselves. Multi-node deployments
+    # provide the full node-level DER map via ADX_TLS_PEERS (a JSON object of
+    # node:<id> -> DER path distributed by manager).
+    peers = os.environ.get("ADX_TLS_PEERS", "").strip() or json.dumps(
+        {f"node:{node_id}": str(der_path)}, separators=(",", ":")
+    )
+    values.update(
+        ADX_INTERNAL_SECURITY="mtls",
+        ADX_TLS_MODE="mtls",
+        ADX_TLS_CA=str(ca_path),
+        ADX_TLS_CERT=str(cert_path),
+        ADX_TLS_KEY=str(key_path),
+        ADX_TLS_SERVER_NAME="auto",
+        ADX_TLS_PEERS=peers,
+        ADX_COORDINATOR_SCHEME="https",
+        # Redis clients reuse the same internal node identity (never the
+        # Redis server's common key).
+        ADX_REDIS_TLS_CERT=str(cert_path),
+        ADX_REDIS_TLS_KEY=str(key_path),
+    )
+    return str(ca_path)
 
 
 def prepare_environment(config_path, output, node_ip, python, config_dir, *, sandbox_bridge, redis_host=None):
@@ -759,6 +1046,7 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         raise ValueError("business credential is missing; run Master up and verify the deployment SSH connection")
     context = deployment_node_context(Path(values["ADX_PACKAGE_DIR"]), settings.get("network", {}), node_id=values.get("ADX_NODE_ID"))
     listeners, node_url = node_ingress_bindings(context, sandbox_bridge=sandbox_bridge)
+    # 对外入口 8443 本期仍不启用；仅在显式配置 HTTPS ingress_url 时准备证书。
     values["ADX_INGRESS_LISTENERS"] = json.dumps(listeners, separators=(",", ":"))
     values["ADX_BRIDGE_IP"] = context["bridge_ip"]
     values["ADX_SANDBOX_CIDR"] = context["sandbox_cidr"]
@@ -775,6 +1063,8 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         values["ADX_SUPERVISOR_LEGACY_CIDRS"] = json.dumps(legacy, separators=(",", ":"))
         print("Supervisor address pool: " + pool)
     values["ADX_NODE_CONTEXT_FILE"] = "/etc/agentos/sandboxd/node-context.json"
+    # Internal control-plane mTLS only; the public ingress 8443 listener stays disabled.
+    configure_control_plane_tls(config, values, config_dir, node_ip)
     if settings["ingress_url"].startswith("https://"):
         ensure_ingress_certificate(config_dir, node_ip)
         certificate = Path(config_dir) / "tls/ingress-public.pem"
@@ -815,10 +1105,15 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
             )
         values["ADX_DEPLOY_REDIS_URL"] = external_redis
         if external_redis.startswith("rediss://"):
-            external_ca = os.environ.get("ADX_REDIS_TLS_CA", "").strip()
-            if not external_ca:
-                raise ValueError("external rediss:// requires ADX_REDIS_TLS_CA")
-            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(config_dir, external_ca)
+            for env_name in ("ADX_REDIS_TLS_CA", "ADX_REDIS_TLS_CERT", "ADX_REDIS_TLS_KEY"):
+                if not os.environ.get(env_name, "").strip():
+                    raise ValueError(f"external rediss:// requires {env_name}")
+            # 只有 CA（公钥）落持久目录；客户端证书/明文私钥保持在 tmpfs。
+            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(
+                config_dir, os.environ["ADX_REDIS_TLS_CA"].strip()
+            )
+            values["ADX_REDIS_TLS_CERT"] = os.environ["ADX_REDIS_TLS_CERT"].strip()
+            values["ADX_REDIS_TLS_KEY"] = os.environ["ADX_REDIS_TLS_KEY"].strip()
     else:
         password = Path(os.environ.get("ADX_REDIS_PASSWORD_FILE", "/etc/agentos/redis-password")).read_text().strip()
         if not password:
