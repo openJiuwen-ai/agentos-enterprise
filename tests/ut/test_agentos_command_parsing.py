@@ -81,6 +81,39 @@ def test_cert_consumers_detects_afs():
     assert_consumer_active("agentos-afs-node")
 
 
+def test_afs_defines_restart_preflight_hook():
+    module_source = (
+        ROOT / "deploy/afs/module.sh"
+    ).read_text(encoding="utf-8")
+    assert "afs_restart_preflight()" in module_source
+    assert "_afs_run restart --preflight" in module_source
+
+
+def test_install_defers_afs_certificate_preparation_to_afs_hook():
+    body = function("deploy_install")
+    assert "_prepare_security_certs" not in body
+    assert "run_hooks install" in body
+
+
+def test_empty_certificate_path_clears_stale_afs_cert_material():
+    script = (
+        "set -euo pipefail\n"
+        "_security_config_path() { echo config.yaml; }\n"
+        "_security_certificate_path() { :; }\n"
+        "info() { :; }\n"
+        "export AGENTOS_CERT_CA=/stale/ca.crt\n"
+        "export AGENTOS_CERT_INTERNAL_CERT=/stale/server.crt\n"
+        "export AGENTOS_CERT_INTERNAL_KEY=/stale/server.key\n"
+        + function("_prepare_security_certs")
+        + "\n_prepare_security_certs\n"
+        'printf "%s|%s|%s\\n" "${AGENTOS_CERT_CA:-}" '
+        '"${AGENTOS_CERT_INTERNAL_CERT:-}" "${AGENTOS_CERT_INTERNAL_KEY:-}"\n'
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "||"
+
+
 def test_cert_consumers_detects_stopped_services():
     script = """
 systemctl() { return 1; }

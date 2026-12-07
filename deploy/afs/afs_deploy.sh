@@ -67,11 +67,13 @@ _afs_load_config() {
     local _env_outlet_interval="${AFS_OUTLET_MIRROR_INTERVAL_MS:-}"
     local _env_ownerfs_mount="${AFS_OWNERFS_MOUNT:-}"
     local _env_ownerfs_data="${AFS_OWNERFS_DATA_DIR:-}" _env_ownerfs_adopt="${AFS_OWNERFS_ADOPT_ON_STARTUP:-}"
-    local _env_tls_script="${AFS_TLS_PREPARE_SCRIPT:-}" _env_default_user="${AFS_WORKSPACE_DEFAULT_USER:-}"
-    local _env_tls_days="${AFS_TLS_DAYS:-}" _env_tls_ca_dir="${AFS_TLS_CA_DIR:-}"
+    local _env_default_user="${AFS_WORKSPACE_DEFAULT_USER:-}"
+    local _env_cert_ca="${AGENTOS_CERT_CA:-}" _env_cert="${AGENTOS_CERT_INTERNAL_CERT:-}"
+    local _env_cert_key="${AGENTOS_CERT_INTERNAL_KEY:-}"
     local _env_template_dir="${AFS_TEMPLATE_DIR:-}"
     local _env_uid="${AFS_WORKSPACE_DEFAULT_UID:-}" _env_gid="${AFS_WORKSPACE_DEFAULT_GID:-}"
     local _env_fsid="${AFS_NFS_EXPORT_FSID:-}"
+    local _env_meta_etcd="${AFS_META_ETCD_ENDPOINTS:-}"
     local _env_use_adxctl="${AFS_USE_ADXCTL:-}" _env_adxctl="${ADXCTL_BIN:-}" _env_node_id="${AFS_NODE_ID:-}"
     local _env_create_mode="${AFS_CREATE_MODE:-}" _env_load_balance="${AFS_MKDIR_LOAD_BALANCE:-}"
     local _env_log_dir="${AFS_LOG_DIR:-}" _env_log_group="${AFS_LOG_GROUP:-}"
@@ -100,14 +102,15 @@ _afs_load_config() {
     [ -n "${_env_ownerfs_data}" ] && AFS_OWNERFS_DATA_DIR="${_env_ownerfs_data}"
     [ -n "${_env_ownerfs_adopt}" ] && AFS_OWNERFS_ADOPT_ON_STARTUP="${_env_ownerfs_adopt}"
     [ -n "${_env_data}" ] && AFS_DATA_ROOT="${_env_data}"
-    [ -n "${_env_tls_script}" ] && AFS_TLS_PREPARE_SCRIPT="${_env_tls_script}"
-    [ -n "${_env_tls_days}" ] && AFS_TLS_DAYS="${_env_tls_days}"
-    [ -n "${_env_tls_ca_dir}" ] && AFS_TLS_CA_DIR="${_env_tls_ca_dir}"
+    [ -n "${_env_cert_ca}" ] && AGENTOS_CERT_CA="${_env_cert_ca}"
+    [ -n "${_env_cert}" ] && AGENTOS_CERT_INTERNAL_CERT="${_env_cert}"
+    [ -n "${_env_cert_key}" ] && AGENTOS_CERT_INTERNAL_KEY="${_env_cert_key}"
     [ -n "${_env_template_dir}" ] && AFS_TEMPLATE_DIR="${_env_template_dir}"
     [ -n "${_env_default_user}" ] && AFS_WORKSPACE_DEFAULT_USER="${_env_default_user}"
     [ -n "${_env_uid}" ] && AFS_WORKSPACE_DEFAULT_UID="${_env_uid}"
     [ -n "${_env_gid}" ] && AFS_WORKSPACE_DEFAULT_GID="${_env_gid}"
     [ -n "${_env_fsid}" ] && AFS_NFS_EXPORT_FSID="${_env_fsid}"
+    [ -n "${_env_meta_etcd}" ] && AFS_META_ETCD_ENDPOINTS="${_env_meta_etcd}"
     [ -n "${_env_use_adxctl}" ] && AFS_USE_ADXCTL="${_env_use_adxctl}"
     [ -n "${_env_adxctl}" ] && ADXCTL_BIN="${_env_adxctl}"
     [ -n "${_env_node_id}" ] && AFS_NODE_ID="${_env_node_id}"
@@ -152,13 +155,14 @@ _afs_load_config() {
         0) error "AFS_EGRESS_PUBLISH_WAIT must be > 0 (got: 0)" ;;
     esac
     : "${AFS_OWNERFS_ADOPT_ON_STARTUP:="yes"}"
-    : "${AFS_TLS_PREPARE_SCRIPT:=""}"
-    : "${AFS_TLS_DAYS:="365"}"
-    : "${AFS_TLS_CA_DIR:=""}"
+    : "${AGENTOS_CERT_CA:=""}"
+    : "${AGENTOS_CERT_INTERNAL_CERT:=""}"
+    : "${AGENTOS_CERT_INTERNAL_KEY:=""}"
     : "${AFS_WORKSPACE_DEFAULT_USER:="agentos"}"
     : "${AFS_WORKSPACE_DEFAULT_UID:=""}"
     : "${AFS_WORKSPACE_DEFAULT_GID:=""}"
     : "${AFS_NFS_EXPORT_FSID:="11"}"
+    : "${AFS_META_ETCD_ENDPOINTS:=""}"
     : "${AFS_USE_ADXCTL:="no"}"
     : "${ADXCTL_BIN:=""}"
     : "${AFS_NODE_ID:=""}"
@@ -169,8 +173,6 @@ _afs_load_config() {
     case "${AFS_USE_ADXCTL}" in yes|no) ;; *) error "Invalid AFS_USE_ADXCTL: ${AFS_USE_ADXCTL} (yes/no)" ;; esac
     case "${AFS_NFS_EXPORT_FSID}" in ''|*[!0-9]*) error "Invalid AFS_NFS_EXPORT_FSID: ${AFS_NFS_EXPORT_FSID} (non-negative integer)" ;; esac
     [ "${AFS_NFS_EXPORT_FSID}" -gt 0 ] || error "AFS_NFS_EXPORT_FSID must be non-zero (fsid=0 is the NFSv4 pseudo-root)"
-    case "${AFS_TLS_DAYS}" in ''|*[!0-9]*) error "Invalid AFS_TLS_DAYS: ${AFS_TLS_DAYS} (positive integer, days)" ;; esac
-    [ "${AFS_TLS_DAYS}" -gt 0 ] || error "AFS_TLS_DAYS must be a positive number of days (got: ${AFS_TLS_DAYS})"
     case "${AFS_OWNERFS_ADOPT_ON_STARTUP}" in yes|no) ;; *) error "Invalid AFS_OWNERFS_ADOPT_ON_STARTUP: ${AFS_OWNERFS_ADOPT_ON_STARTUP} (yes/no)" ;; esac
     # AFS 侧校验范围是 10..=60000，超界会在 node 启动时被拒，这里提前拦住。
     case "${AFS_OUTLET_MIRROR_INTERVAL_MS}" in ''|*[!0-9]*) error "Invalid AFS_OUTLET_MIRROR_INTERVAL_MS: ${AFS_OUTLET_MIRROR_INTERVAL_MS} (integer, milliseconds)" ;; esac
@@ -201,7 +203,6 @@ _afs_load_config() {
         esac
     fi
 
-    _AFS_WAIT_READY="${AFS_ROOT}/bin/afs-wait-ready.sh"
     # Meta 选址开关（运行期默认开=新建 workspace 分散均衡；关掉会让新 workspace 全落在受理节点）
     AFS_MKDIR_LOAD_BALANCE="${AFS_MKDIR_LOAD_BALANCE:-true}"
     case "${AFS_MKDIR_LOAD_BALANCE}" in
@@ -284,6 +285,41 @@ _afs_python_bin() {
     command -v "python${YR_PYTHON_VERSION:-3.11}" 2>/dev/null || command -v python3 2>/dev/null || echo python3
 }
 
+# Direct up/restart invocations bypass agentos.sh; recover the same deployment
+# mode from config.yaml/material.env and fail before rendering if mTLS is incomplete.
+_afs_resolve_tls_mode() {
+    local certificate_path="" config_py configured=0
+    local material_env name path
+    config_py=$(_afs_config_py)
+    [ -f "${config_py}" ] || error "config.py not found: ${config_py} (AFS certificate mode requires deploy/config.yaml)"
+    certificate_path=$("${AFS_PYTHON_BIN}" "${config_py}" security-certificate-path) \
+        || error "Cannot read security.certificate_path from ${config_py}"
+    if [ -z "${certificate_path}" ]; then
+        unset AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY
+        return 0
+    fi
+
+    for name in AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY; do
+        path="${!name:-}"
+        [ -z "${path}" ] || configured=$((configured + 1))
+    done
+    if [ "${configured}" -gt 0 ]; then
+        _afs_require_tls_material
+        return 0
+    fi
+
+    material_env="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}/material.env"
+    [ -r "${material_env}" ] \
+        || error "certificate mode is enabled but runtime certificate material is missing: ${material_env}; run 'agentos.sh up' or provide AGENTOS_CERT_*"
+    set -a
+    # shellcheck source=/dev/null
+    . "${material_env}"
+    set +a
+    _afs_require_tls_material
+    _afs_tls_enabled \
+        || error "certificate mode is enabled but ${material_env} does not define complete AFS certificate paths"
+}
+
 # 本机是否 master 节点（跑 afs-meta）；复用 config.py 的角色判定（BIND_IP 优先）
 _afs_is_master() {
     local config_py; config_py=$(_afs_config_py)
@@ -296,20 +332,42 @@ _afs_is_master() {
 }
 
 _afs_master_ip() {
-    local config_py out
+    local config_py out cluster_nodes node found=no
     config_py=$(_afs_config_py)
     [ -f "${config_py}" ] || error "config.py not found: ${config_py} (AFS role derivation requires deploy/config.yaml)"
     out=$("${AFS_PYTHON_BIN}" "${config_py}" coordinator-ip 2>/dev/null || true)
     [ -n "${out}" ] || error "Cannot derive master node IP from config.yaml (master_nodes empty?)"
+    case "${out}" in
+        ''|0.0.0.0|127.*|localhost|*:*)
+            error "AFS Meta address must be a concrete non-loopback IPv4: ${out}" ;;
+    esac
+    cluster_nodes=$(_afs_cluster_nodes) || return 1
+    while IFS= read -r node; do
+        [ "${node}" = "${out}" ] && found=yes
+    done <<EOFS
+${cluster_nodes}
+EOFS
+    [ "${found}" = yes ] || error "AFS Meta address ${out} is not listed in cluster_nodes"
     echo "${out}"
+}
+
+_afs_is_meta_owner() {
+    [ -n "${BIND_IP:-}" ] \
+        && [ "$(_afs_master_ip)" = "${BIND_IP}" ] \
+        && _afs_is_master
 }
 
 # 约定与 workspace-storage 相同: AFS_NODE_ID > ADX_NODE_ID > node-<本机IP去点>
 _afs_resolve_node_id() {
-    # BIND_IP 为空时先探测本机 IPv4（getent hosts 可能解析到 IPv6 link-local → Invalid node id）
-    if [ -z "${BIND_IP}" ]; then
-        BIND_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
-    fi
+    # 自动选址与显式 --ip 共用同一校验，拒绝通配、非本机及 cluster_nodes 外地址。
+    local config_py local_ips requested="${BIND_IP:-auto}"
+    local -a select_args
+    config_py=$(_afs_config_py)
+    local_ips=$(_afs_get_local_ips || true)
+    select_args=(--local-ips "${local_ips}")
+    [ -z "${BIND_IP}" ] || select_args+=(--ip "${BIND_IP}")
+    BIND_IP=$("${AFS_PYTHON_BIN}" "${config_py}" "${select_args[@]}" adx-node-ip 2>/dev/null) \
+        || error "Cannot select this node's IP from ${config_py} (requested: ${requested}); check cluster_nodes and local interfaces"
     local fallback="node-${BIND_IP//./-}"
     [ -n "${BIND_IP}" ] || fallback="node-$(getent ahostsv4 "$(hostname 2>/dev/null)" 2>/dev/null | awk '{print $1; exit}' | tr '.' '-')"
     local resolved="${AFS_NODE_ID:-${ADX_NODE_ID:-${fallback}}}"
@@ -325,7 +383,7 @@ _afs_resolve_node_id() {
 
 # 集群节点列表（换行分隔）
 _afs_cluster_nodes() {
-    local config_py out
+    local config_py out node seen=" " count=0 validated=""
     config_py=$(_afs_config_py)
     [ -f "${config_py}" ] || return 1
     if [ -n "${BIND_IP}" ]; then
@@ -334,7 +392,23 @@ _afs_cluster_nodes() {
         out=$("${AFS_PYTHON_BIN}" "${config_py}" cluster-nodes 2>/dev/null || true)
     fi
     [ -n "${out}" ] || return 1
-    echo "${out}" | tr ' ' '\n' | grep -v '^$' | sort -u
+    while IFS= read -r node; do
+        [ -n "${node}" ] || continue
+        case "${node}" in
+            ''|0.0.0.0|127.*|localhost|*:*|*[!0-9.]*|.*|*.|*..*)
+                error "AFS cluster_nodes must contain concrete non-loopback IPv4 addresses: ${node}" ;;
+        esac
+        case "${seen}" in
+            *" ${node} "*) error "AFS cluster_nodes contains duplicate address: ${node}" ;;
+        esac
+        seen+="${node} "
+        count=$((count + 1))
+        validated+="${node}"$'\n'
+    done <<EOF
+$(printf '%s\n' "${out}" | tr ' ' '\n')
+EOF
+    [ "${count}" -gt 0 ] || return 1
+    printf '%s' "${validated}"
 }
 
 _AFS_UNIT_META="/etc/systemd/system/agentos-afs-meta.service"
@@ -349,105 +423,27 @@ _afs_check_binaries() {
     done
 }
 
-# mTLS 证书准备：脚本由 AFS 仓库维护（build/config/examples/afs/prepare-local-tls.sh），
-# 随 --with-afs 包交付到 ${ADX_PACKAGE_DIR}/etc/examples/afs/。deploy 侧不再自带副本，
-# 只负责传参：目标目录 / --node-id / --days / --ca-dir。
-# （证书↔NodeID 绑定由 AFS 官方脚本负责，部署脚本不自造证书）
-_afs_tls_material_ok() {
-    [ -f "${AFS_ROOT}/tls/ca.pem" ] \
-        && [ -f "${AFS_ROOT}/tls/${AFS_NODE_ID}.pem" ] \
-        && [ -f "${AFS_ROOT}/tls/${AFS_NODE_ID}-key.pem" ]
+_afs_require_tls_material() {
+    local name path configured=0
+    for name in AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY; do
+        path="${!name:-}"
+        [ -z "${path}" ] || configured=$((configured + 1))
+    done
+    [ "${configured}" -eq 0 ] && return 0
+    [ "${configured}" -eq 3 ] || error "AFS TLS material must provide all AGENTOS_CERT_* paths or none"
+    for name in AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY; do
+        path="${!name}"
+        [ -f "${path}" ] && [ -r "${path}" ] || error "${name} is not a readable file: ${path}"
+    done
 }
 
-_afs_prepare_tls() {
-    local script="" cand f missing
-    local candidates=(
-        "${AFS_TLS_PREPARE_SCRIPT}"
-        "${ADX_PACKAGE_DIR:-/opt/adx/current}/etc/examples/afs/prepare-local-tls.sh"
-        "${AFS_ROOT}/etc/examples/afs/prepare-local-tls.sh"
-    )
-    for cand in "${candidates[@]}"; do
-        [ -n "${cand}" ] && [ -x "${cand}" ] && { script="${cand}"; break; }
-    done
-    if [ -z "${script}" ]; then
-        _afs_tls_material_ok && { warning "TLS already prepared at ${AFS_ROOT}/tls; prepare-local-tls.sh not found — reusing existing certificates"; return 0; }
-        error "prepare-local-tls.sh not found and no complete TLS material at ${AFS_ROOT}/tls; set AFS_TLS_PREPARE_SCRIPT to the script shipped in the --with-afs package"
-    fi
-    if ! grep -q -- '--node-id' "${script}" 2>/dev/null; then
-        if _afs_tls_material_ok; then
-            warning "prepare-local-tls.sh at ${script} predates the deploy contract (no --node-id); reusing existing certificates at ${AFS_ROOT}/tls"
-            return 0
-        fi
-        error "prepare-local-tls.sh at ${script} does not support --node-id: it would write to its own default directory and issue meta/node-a identities instead of ${AFS_NODE_ID}
-  install a --with-afs release whose etc/examples/afs/prepare-local-tls.sh supports --node-id, or point AFS_TLS_PREPARE_SCRIPT at a newer copy"
-    fi
-    info "Preparing mTLS certificates: ${script} (dest=${AFS_ROOT}/tls, node_id=${AFS_NODE_ID}, days=${AFS_TLS_DAYS}${AFS_TLS_CA_DIR:+, ca_dir=${AFS_TLS_CA_DIR}})"
-    local -a tls_args=("${AFS_ROOT}/tls" --node-id "${AFS_NODE_ID}" --days "${AFS_TLS_DAYS}")
-    if [ -n "${AFS_TLS_CA_DIR}" ]; then
-        tls_args+=(--ca-dir "${AFS_TLS_CA_DIR}")
-    fi
-    bash "${script}" "${tls_args[@]}" || error "TLS preparation failed: ${script}"
-    missing=""
-    for f in ca.pem "${AFS_NODE_ID}.pem" "${AFS_NODE_ID}-key.pem"; do
-        [ -f "${AFS_ROOT}/tls/${f}" ] || missing+=" ${AFS_ROOT}/tls/${f}"
-    done
-    [ -z "${missing}" ] || error "TLS preparation did not produce:${missing} (node_id=${AFS_NODE_ID}; script=${script})"
-}
-
-# ===== 校验本机信任表是否覆盖了全部集群节点 =====
-_afs_warn_missing_peer_certs() {
-    local node ip missing=""
-    while IFS= read -r ip; do
-        [ -n "${ip}" ] || continue
-        node="node-${ip//./-}"
-        [ "${node}" = "${AFS_NODE_ID}" ] && continue
-        [ -f "${AFS_ROOT}/tls/${node}.pem" ] || missing+=" ${node}.pem(${ip})"
-    done <<EOF
-$(_afs_cluster_nodes 2>/dev/null || echo "")
-EOF
-    [ -z "${missing}" ] && return 0
-    warning "trusted_node_certs 缺少对端证书:${missing}"
-    warning "  这些节点不会被写入本机信任表 → 它们加入后 mTLS 会报 'peer certificate is not trusted'"
-    warning "  补法：在 master 上重跑 install（module.sh 会在 install 前自动完成集群签发与分发）"
-    warning "        手工路径：bash afs/prepare-cluster-tls.sh --dest ${AFS_ROOT}/tls"
+_afs_tls_enabled() {
+    [ -n "${AGENTOS_CERT_CA:-}" ] \
+        && [ -n "${AGENTOS_CERT_INTERNAL_CERT:-}" ] \
+        && [ -n "${AGENTOS_CERT_INTERNAL_KEY:-}" ]
 }
 
 # ===== 渲染 =====
-_afs_render_trusted_cert_entries() {
-    local node ip f name seen
-    # ① 本机：键名就是 AFS_NODE_ID（证书名与之一致，见 _afs_prepare_tls）
-    if [ -f "${AFS_ROOT}/tls/${AFS_NODE_ID}.pem" ]; then
-        echo "${AFS_NODE_ID} = \"${AFS_ROOT}/tls/${AFS_NODE_ID}.pem\""
-    else
-        echo "# ${AFS_NODE_ID} = \"${AFS_ROOT}/tls/${AFS_NODE_ID}.pem\"  # local identity cert not found; run prepare-local-tls.sh on this node"
-    fi
-    seen=" ${AFS_NODE_ID} "
-    # ② 对端：按集群 IP 推 node-<ip> 文件名；缺证书的保留注释行作为提示
-    while IFS= read -r ip; do
-        [ -n "${ip}" ] || continue
-        node="node-${ip//./-}"
-        case "${seen}" in *" ${node} "*) continue ;; esac
-        seen+="${node} "
-        if [ -f "${AFS_ROOT}/tls/${node}.pem" ]; then
-            echo "${node} = \"${AFS_ROOT}/tls/${node}.pem\""
-        else
-            echo "# ${node} = \"${AFS_ROOT}/tls/${node}.pem\"  # cert not found; run prepare-local-tls.sh for this node"
-        fi
-    done <<EOF
-$(_afs_cluster_nodes 2>/dev/null || echo "")
-EOF
-    command -v openssl >/dev/null 2>&1 || return 0
-    for f in "${AFS_ROOT}"/tls/*.pem; do
-        [ -f "${f}" ] || continue
-        name="$(basename "${f}" .pem)"
-        [ "${name}" = "ca" ] && continue
-        case "${seen}" in *" ${name} "*) continue ;; esac
-        openssl verify -CAfile "${AFS_ROOT}/tls/ca.pem" "${f}" >/dev/null 2>&1 || continue
-        seen+="${name} "
-        echo "${name} = \"${f}\""
-    done
-}
-
 _afs_template_dir() {
     if [ -n "${AFS_TEMPLATE_DIR:-}" ]; then
         echo "${AFS_TEMPLATE_DIR}"
@@ -489,37 +485,26 @@ _afs_toml_set() {
     ' "${file}" > "${file}.tmp" && mv "${file}.tmp" "${file}"
 }
 
-_afs_toml_set_certs() {
-    local file="$1" entries="$2"
-    _AFS_TOML_ENTRIES="${entries}" LC_ALL=C awk '
-        BEGIN { ins = 0; seen = 0 }
-        /^[[:space:]]*\[/ {
-            if ($0 ~ /^[[:space:]]*\[trusted_node_certs\][[:space:]]*$/) {
-                print "[trusted_node_certs]"
-                if (ENVIRON["_AFS_TOML_ENTRIES"] != "") print ENVIRON["_AFS_TOML_ENTRIES"]
-                ins = 1; seen = 1; next
-            }
-            ins = 0; print; next
-        }
-        ins { next }
-        { print }
-        END {
-            if (!seen) {
-                print ""
-                print "[trusted_node_certs]"
-                if (ENVIRON["_AFS_TOML_ENTRIES"] != "") print ENVIRON["_AFS_TOML_ENTRIES"]
-            }
-        }
+_afs_toml_delete_key() {
+    local file="$1" key="$2"
+    LC_ALL=C awk -v key="${key}" '
+        $0 !~ "^[[:space:]]*" key "[[:space:]]*=" { print }
     ' "${file}" > "${file}.tmp" && mv "${file}.tmp" "${file}"
 }
 
 _afs_validate_toml() {
-    local bin="$1" conf="$2" label="$3" err
+    local bin="$1" conf="$2" label="$3" required="${4:-no}" err
     if [ "${AFS_SKIP_TOML_VALIDATE:-0}" = "1" ]; then
         warning "skip ${label} config validation (AFS_SKIP_TOML_VALIDATE=1)"
         return 0
     fi
-    [ -x "${bin}" ] || { warning "skip ${label} config validation: ${bin} not found"; return 0; }
+    if [ ! -x "${bin}" ]; then
+        if [ "${required}" = "yes" ]; then
+            error "${label} config validation requires executable ${bin}"
+        fi
+        warning "skip ${label} config validation: ${bin} not found"
+        return 0
+    fi
     # 只收 stderr：--print-config 成功时 stdout 是整份 JSON，没必要进变量
     # 必须写全 --config：afs-meta/afs-node 的 Cli 里 config 只有 #[arg(long)]（无 short），
     # 传 -c 会被 clap 判成 "unexpected argument '-c' found"（rc=2），门禁变成永久硬失败。
@@ -531,25 +516,91 @@ ${err}
   AFS_SKIP_TOML_VALIDATE=1 to bypass (not recommended: the service will fail on start)."
 }
 
+_afs_meta_etcd_nodes() {
+    local config_py out
+    config_py=$(_afs_config_py)
+    [ -f "${config_py}" ] || return 1
+    if [ -n "${BIND_IP:-}" ]; then
+        out=$("${AFS_PYTHON_BIN}" "${config_py}" --ip "${BIND_IP}" etcd-nodes 2>/dev/null || true)
+    else
+        out=$("${AFS_PYTHON_BIN}" "${config_py}" etcd-nodes 2>/dev/null || true)
+    fi
+    [ -n "${out}" ] || return 1
+    echo "${out}"
+}
+
+_afs_meta_etcd_endpoints() {
+    local raw="${AFS_META_ETCD_ENDPOINTS:-${ETCD_ENDPOINT:-}}"
+    local scheme ep found=no node nodes port="${YR_ETCD_CLIENT_PORT:-32379}" _ifs_old
+    if _afs_tls_enabled; then scheme=https; else scheme=http; fi
+
+    if [ -n "${raw}" ]; then
+        _ifs_old="${IFS}"
+        IFS=','
+        for ep in ${raw}; do
+            ep="${ep#"${ep%%[![:space:]]*}"}"
+            ep="${ep%"${ep##*[![:space:]]}"}"
+            [ -n "${ep}" ] || continue
+            case "${ep}" in
+                http://*)
+                    [ "${scheme}" = "http" ] \
+                        || error "AFS etcd endpoint scheme does not match ${scheme} mode: ${ep}" ;;
+                https://*)
+                    [ "${scheme}" = "https" ] \
+                        || error "AFS etcd endpoint scheme does not match ${scheme} mode: ${ep}" ;;
+                *://*)
+                    error "AFS etcd endpoint has an unsupported scheme: ${ep}" ;;
+            esac
+            case "${ep}" in
+                http://*|https://*) ;;
+                *)
+                    ep="${scheme}://${ep}" ;;
+            esac
+            printf '%s\n' "${ep}"
+            found=yes
+        done
+        IFS="${_ifs_old}"
+    fi
+
+    if [ "${found}" = no ]; then
+        nodes="$(_afs_meta_etcd_nodes || true)"
+        for node in ${nodes}; do
+            printf '%s\n' "${scheme}://${node}:${port}"
+            found=yes
+        done
+    fi
+    [ "${found}" = yes ] \
+        || error "AFS Meta etcd endpoints are empty; configure AFS_META_ETCD_ENDPOINTS or cluster.etcd_nodes"
+}
+
 _afs_render_meta_toml() {
-    local tpl out cert_entries listen_ip
+    local tpl out cluster_nodes_toml etcd_endpoints etcd_endpoints_toml="" etcd_endpoint first=yes listen_ip
+    listen_ip=$(_afs_master_ip)
     tpl="$(_afs_template_path meta.toml)"
     out="${AFS_ETC_DIR}/meta.toml"
-    cert_entries="$(_afs_render_trusted_cert_entries)"
-    # 监听收窄为 master 地址（与 afs-node 拨打的 meta_endpoint 同源，调用方为跨节点宿主）
-    listen_ip=$(_afs_master_ip)
+    cluster_nodes_toml="$(_afs_render_cluster_nodes_toml)" || return 1
     install -m 644 "${tpl}" "${out}"
     # 取值覆盖（模板默认值面向示例集群，这里换成本节点/本集群的实际值）
     _afs_toml_set "${out}" id "\"${AFS_NODE_ID}\""
     _afs_toml_set "${out}" fs '"ownerfs"'
     _afs_toml_set "${out}" grpc_listen "\"${listen_ip}:${AFS_META_GRPC_PORT}\""
-    _afs_toml_set "${out}" rest_listen "\"${listen_ip}:${AFS_META_REST_PORT}\""
+    _afs_toml_set "${out}" rest_listen "\"127.0.0.1:${AFS_META_REST_PORT}\""
     _afs_toml_set "${out}" data_dir "\"${AFS_DATA_ROOT}/meta\""
+    etcd_endpoints="$(_afs_meta_etcd_endpoints)"
+    while IFS= read -r etcd_endpoint; do
+        [ -n "${etcd_endpoint}" ] || continue
+        [ "${first}" = yes ] || etcd_endpoints_toml+=", "
+        etcd_endpoints_toml+="\"${etcd_endpoint}\""
+        first=no
+    done <<EOF
+${etcd_endpoints}
+EOF
+    [ "${first}" = no ] || error "AFS Meta etcd endpoints are empty"
+    _afs_toml_set "${out}" meta_store '"etcd"'
+    _afs_toml_set "${out}" meta_etcd_endpoints "[${etcd_endpoints_toml}]"
     _afs_toml_set "${out}" ownerfs_mkdir_load_balance "${AFS_MKDIR_LOAD_BALANCE}"
-    _afs_toml_set "${out}" tls_ca_certificate "\"${AFS_ROOT}/tls/ca.pem\""
-    _afs_toml_set "${out}" tls_identity_certificate "\"${AFS_ROOT}/tls/${AFS_NODE_ID}.pem\""
-    _afs_toml_set "${out}" tls_identity_private_key "\"${AFS_ROOT}/tls/${AFS_NODE_ID}-key.pem\""
-    _afs_toml_set_certs "${out}" "${cert_entries}"
+    _afs_render_tls_toml "${out}"
+    _afs_toml_set "${out}" cluster_nodes "${cluster_nodes_toml}"
     chmod 644 "${out}"
     _afs_validate_toml "${AFS_ROOT}/bin/afs-meta" "${out}" "afs-meta"
 }
@@ -578,22 +629,54 @@ _afs_render_workspace_defaults() {
     return 0
 }
 
+_afs_render_cluster_nodes_toml() {
+    local ip first=yes out="[" cluster_nodes
+    cluster_nodes=$(_afs_cluster_nodes) || return 1
+    while IFS= read -r ip; do
+        [ -n "${ip}" ] || continue
+        [ "${first}" = yes ] || out+=", "
+        out+="\"${ip}\""
+        first=no
+    done <<EOF
+${cluster_nodes}
+EOF
+    [ "${first}" = no ] || error "cluster_nodes must contain at least one node IP"
+    printf '%s]' "${out}"
+}
+
+_afs_render_tls_toml() {
+    local out="$1" name
+    if _afs_tls_enabled; then
+        _afs_toml_set "${out}" auth_mode '"mtls"'
+        _afs_toml_set "${out}" tls_encryption_enabled true
+        _afs_toml_set "${out}" tls_ca_certificate "\"${AGENTOS_CERT_CA}\""
+        _afs_toml_set "${out}" tls_identity_certificate "\"${AGENTOS_CERT_INTERNAL_CERT}\""
+        _afs_toml_set "${out}" tls_identity_private_key "\"${AGENTOS_CERT_INTERNAL_KEY}\""
+    else
+        _afs_toml_set "${out}" auth_mode '"plain"'
+        _afs_toml_set "${out}" tls_encryption_enabled false
+        for name in tls_ca_certificate tls_identity_certificate tls_identity_private_key; do
+            _afs_toml_delete_key "${out}" "${name}"
+        done
+    fi
+}
+
 _afs_render_node_toml() {
-    local tpl out meta_ip cert_entries _adopt_bool
+    local tpl out meta_ip cluster_nodes_toml _adopt_bool scheme
     tpl="$(_afs_template_path node.toml)"
     out="${AFS_ETC_DIR}/node.toml"
     meta_ip=$(_afs_master_ip)
-    cert_entries="$(_afs_render_trusted_cert_entries)"
+    cluster_nodes_toml="$(_afs_render_cluster_nodes_toml)" || return 1
+    if _afs_tls_enabled; then scheme=https; else scheme=http; fi
     # TOML 用 true/false，配置里用 yes/no（与其它 AFS_* 开关一致）
     [ "${AFS_OWNERFS_ADOPT_ON_STARTUP}" = "yes" ] && _adopt_bool="true" || _adopt_bool="false"
     install -m 644 "${tpl}" "${out}"
     _afs_toml_set "${out}" id "\"${AFS_NODE_ID}\""
     _afs_toml_set "${out}" fs '"ownerfs"'
-    # 监听收窄为节点 IP（与 advertise_endpoint 同源的 BIND_IP，调用方为跨节点对端 node）
     _afs_toml_set "${out}" grpc_listen "\"${BIND_IP}:${AFS_NODE_GRPC_PORT}\""
-    _afs_toml_set "${out}" rest_listen "\"${BIND_IP}:${AFS_NODE_REST_PORT}\""
-    _afs_toml_set "${out}" meta_endpoint "\"https://${meta_ip}:${AFS_META_GRPC_PORT}\""
-    _afs_toml_set "${out}" advertise_endpoint "\"https://${BIND_IP}:${AFS_NODE_GRPC_PORT}\""
+    _afs_toml_set "${out}" rest_listen "\"127.0.0.1:${AFS_NODE_REST_PORT}\""
+    _afs_toml_set "${out}" meta_endpoint "\"${scheme}://${meta_ip}:${AFS_META_GRPC_PORT}\""
+    _afs_toml_set "${out}" advertise_endpoint "\"${scheme}://${BIND_IP}:${AFS_NODE_GRPC_PORT}\""
     _afs_toml_set "${out}" data_mode '"grpc"'
     _afs_toml_set "${out}" data_dir "\"${AFS_DATA_ROOT}\""
     _afs_toml_set "${out}" uds_path "\"${AFS_ROOT}/run/afs-node.sock\""
@@ -607,10 +690,8 @@ _afs_render_node_toml() {
     _afs_toml_set "${out}" outlet_nfs_addr "\"${BIND_IP}\""
     _afs_toml_set "${out}" outlet_mirror_interval_ms "${AFS_OUTLET_MIRROR_INTERVAL_MS}"
     _afs_toml_set "${out}" ownerfs_mount "\"${AFS_OWNERFS_MOUNT}\""
-    _afs_toml_set "${out}" tls_ca_certificate "\"${AFS_ROOT}/tls/ca.pem\""
-    _afs_toml_set "${out}" tls_identity_certificate "\"${AFS_ROOT}/tls/${AFS_NODE_ID}.pem\""
-    _afs_toml_set "${out}" tls_identity_private_key "\"${AFS_ROOT}/tls/${AFS_NODE_ID}-key.pem\""
-    _afs_toml_set_certs "${out}" "${cert_entries}"
+    _afs_render_tls_toml "${out}"
+    _afs_toml_set "${out}" cluster_nodes "${cluster_nodes_toml}"
     local peer_ip="" ip
     while IFS= read -r ip; do
         [ -n "${ip}" ] || continue
@@ -619,7 +700,7 @@ _afs_render_node_toml() {
 $(_afs_cluster_nodes 2>/dev/null || echo "")
 EOF
     if [ -n "${peer_ip}" ]; then
-        _afs_toml_set "${out}" peer_endpoint "\"https://${peer_ip}:${AFS_NODE_GRPC_PORT}\""
+        _afs_toml_set "${out}" peer_endpoint "\"${scheme}://${peer_ip}:${AFS_NODE_GRPC_PORT}\""
     fi
     # workspace API 段（AFS_WORKSPACE_API_ENABLED=yes 时）+ workspace 默认属主
     _afs_render_workspace_api "${out}"
@@ -694,20 +775,25 @@ _afs_release_nfs_server() {
 }
 
 _afs_render_nfs_export() {
-    local data_ownerfs="${AFS_OUTLET_USERS_ROOT}"
+    local data_ownerfs="${AFS_OUTLET_USERS_ROOT}" export_line node cluster_nodes
+    local options="(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=${AFS_NFS_EXPORT_FSID})"
+    cluster_nodes=$(_afs_cluster_nodes) || return 1
+    export_line="${data_ownerfs}"
+    while IFS= read -r node; do
+        [ -n "${node}" ] || continue
+        export_line+=" ${node}${options}"
+    done <<EOF
+${cluster_nodes}
+EOF
+    [ "${export_line}" != "${data_ownerfs}" ] \
+        || error "AFS NFS export requires at least one cluster_nodes entry"
     install -d -m 755 /etc/exports.d
     {
         echo "# AFS OwnerFs internal NFS export (pool access only; managed by agentos deploy/afs)"
         echo "# fsid must be non-zero: fsid=0 is the NFSv4 pseudo-root"
         echo "# insecure: kernel NFSv4.1 clients may bind non-privileged source ports; secure exports get EPERM"
-        # 客户端白名单固定为 `*`（不限来源），与旧方案 workspace-storage 的导出语义一致。
-        # 不做成配置项：AFS 的导出只服务节点间的 pool 互访，来源由网络层隔离，
-        # 收敛网段的需求交给防火墙/安全组，避免一个写错的空格分隔列表静默渲染成
-        # 畸形条目（exportfs 的失败被 `|| true` 吞掉，只剩一句 warning）。
-        # 注意 `*` 必须加引号：不加引号会被 shell 当通配符展开成当前目录下的文件名
-        # （实测：渲染出 `a.txt(rw,...)` 一堆畸形条目）。`"*"` 与紧随的 `(rw,...)`
-        # 相邻拼接成同一个词，引号只作用于星号本身，最终的词就是字面量 `*(rw,...)`。
-        echo "${data_ownerfs} "*"(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=${AFS_NFS_EXPORT_FSID})"
+        echo "# Clients: cluster_nodes entries only"
+        echo "${export_line}"
     } > "${_AFS_EXPORTS_FILE}"
     exportfs -rav 2>/dev/null || true
     command -v exportfs >/dev/null 2>&1 && exportfs -v 2>/dev/null | grep -qF "${data_ownerfs}" \
@@ -762,35 +848,6 @@ _afs_install_prepare_outlets() {
         rm -f -- "${tmp}" 2>/dev/null || true
         error "failed to install ${src} → ${dst}"
     }
-}
-
-_afs_write_wait_ready() {
-    install -d -m 755 "${AFS_ROOT}/bin"
-    cat > "${_AFS_WAIT_READY}" <<'EOF'
-#!/usr/bin/env bash
-# 轮询 HTTP /health 直至 2xx 或超时（systemd ExecStartPre 用）。
-# 失败语义：非零退出 = 前置依赖没就绪，让 unit 明确失败（ExecStartPre 无 "-" 前缀）。
-# 依赖方（node unit）靠 Restart=on-failure 重试：单次失败耗时 timeout+RestartSec，
-# 大于 StartLimitIntervalSec 时 burst 不会累计，等价于"等到 meta 起来为止"。
-set -u
-url="$1"; timeout="${2:-60}"
-deadline=$(( $(date +%s) + timeout ))
-while [ "$(date +%s)" -lt "${deadline}" ]; do
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsS --max-time 2 "${url}" >/dev/null 2>&1 && exit 0
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 2 -O /dev/null "${url}" >/dev/null 2>&1 && exit 0
-    else
-        # curl 是 install_deps.sh 的硬依赖；走到这里说明依赖没装全，不能静默放行
-        echo "afs-wait-ready: neither curl nor wget found; install curl (deploy/install_deps.sh)" >&2
-        exit 1
-    fi
-    sleep 1
-done
-echo "afs-wait-ready: timeout after ${timeout}s waiting ${url}" >&2
-exit 1
-EOF
-    chmod 755 "${_AFS_WAIT_READY}"
 }
 
 # unit 内容指纹：up 里据此判断"重渲染后是否真的变了"。变了且服务已在跑时必须 restart
@@ -862,14 +919,11 @@ _afs_unit_log_lines() {
 }
 
 _afs_render_units() {
-    local exec_start meta_rest_host is_master=no prepare_outlets
+    local exec_start is_meta_owner=no prepare_outlets
     local node_log_lines meta_log_lines
     exec_start=$(_afs_resolve_exec_start)
-    _afs_is_master && is_master=yes
-    # meta REST 门禁/探活地址与 meta 监听同源（master 地址），不再走本机回环
-    meta_rest_host=$(_afs_master_ip)
+    _afs_is_meta_owner && is_meta_owner=yes
     install -d -m 755 "${AFS_ROOT}/bin"
-    _afs_write_wait_ready
     _afs_install_prepare_outlets
     prepare_outlets="$(_afs_prepare_outlets_path)"
     node_log_lines="$(_afs_unit_log_lines node)"
@@ -878,7 +932,7 @@ _afs_render_units() {
     # 父目录不存在会让服务以 209/STDOUT 失败。建不出来就整段退回 journald（不能起不来）。
     if [ -n "${node_log_lines}${meta_log_lines}" ]; then
         local _log_svcs=(node)
-        if [ "${is_master}" = yes ]; then _log_svcs+=(meta); fi
+        if [ "${is_meta_owner}" = yes ]; then _log_svcs+=(meta); fi
         if _afs_prepare_log_dir "${_log_svcs[@]}"; then
             _afs_write_logrotate
         else
@@ -888,8 +942,8 @@ _afs_render_units() {
         fi
     fi
     # Units are generated inline here (single source of truth; no units/ template files).
-    # node unit: readiness gate polls meta /health before start (systemd orders start
-    # but not readiness; timeout -> fail -> Restart=on-failure retries).
+    # node unit: preparation runs locally. Meta readiness is checked by the
+    # Node's authenticated gRPC registration after systemd starts the process.
     cat > "${_AFS_UNIT_NODE}" <<UNIT_EOF
 [Unit]
 Description=AgentOS AFS Data Node (OwnerFs)
@@ -905,9 +959,7 @@ ${node_log_lines}
 # unless the unit name equals the escaped mountpoint path) -> ExecStartPre instead.
 # /run dirs are lost on reboot and afs-node only canonicalizes (never creates)
 # mountpoints, so they are rebuilt unconditionally before every start.
-# 顺序是契约：本地挂载面必须先于 meta 门禁，否则 meta 不可达时 egress 是裸 ext4。
 ExecStartPre=${prepare_outlets} ${AFS_OWNERFS_MOUNT} ${AFS_OUTLET_IMPORT_ROOT} ${AFS_EGRESS_ROOT}
-ExecStartPre=${AFS_ROOT}/bin/afs-wait-ready.sh http://${meta_rest_host}:${AFS_META_REST_PORT}/health 60
 ExecStart=${exec_start}
 Restart=on-failure
 RestartSec=5s
@@ -922,7 +974,7 @@ WantedBy=multi-user.target
 UNIT_EOF
     chmod 644 "${_AFS_UNIT_NODE}"
     # meta unit: master node only.
-    if [ "${is_master}" = yes ]; then
+    if [ "${is_meta_owner}" = yes ]; then
         cat > "${_AFS_UNIT_META}" <<UNIT_EOF
 [Unit]
 Description=AgentOS AFS Metadata (meta)
@@ -948,9 +1000,9 @@ WantedBy=multi-user.target
 UNIT_EOF
         chmod 644 "${_AFS_UNIT_META}"
     elif [ -f "${_AFS_UNIT_META}" ]; then
-        # 角色 master → worker 时会留下上次 install 生成的 meta unit（且已 enable）。
-        # 不自动删：_afs_is_master 在 config.py 缺失/读不到时会返回 1，误删会拆掉真 master。
-        warning "this node is not master but ${_AFS_UNIT_META} still exists (created when it was master); if the role change is intended, run 'systemctl disable --now agentos-afs-meta' and remove it"
+        warning "this node is no longer the AFS Meta owner; disabling and removing stale ${_AFS_UNIT_META}"
+        systemctl disable --now agentos-afs-meta.service >/dev/null 2>&1 || true
+        rm -f "${_AFS_UNIT_META}"
     fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload
@@ -966,6 +1018,7 @@ afs_do_install() {
         info "AFS storage disabled (AFS_ENABLED=no), skipping"
         return 0
     fi
+    _afs_resolve_tls_mode
     info "Installing AFS (OwnerFs) workspace storage"
 
     _afs_resolve_node_id
@@ -993,21 +1046,11 @@ afs_do_install() {
         error "fusermount3 not found; install fuse3 (install_deps.sh already covers it)"
     fi
     [ -e "/dev/fuse" ] || error "/dev/fuse missing; FUSE unavailable on this kernel"
-    # node.service 的 ExecStartPre 用 curl/wget 探测 meta /health；缺失会让门禁变成硬失败，
-    # 提前在 install 阶段暴露（install_deps.sh 的包列表已含 curl）
-    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        error "neither curl nor wget found; install curl (install_deps.sh already covers it) — node.service ExecStartPre probes meta /health with it"
-    fi
+    # 3. 证书由 enterprise 证书准备流程提供，AFS 只读取固定路径。
+    _afs_require_tls_material
 
-    # 3. 证书（AFS 恒用 mTLS）
-    _afs_prepare_tls
-    # 单机自签只保证本机身份；对端公钥由 module.sh 在 install 前调
-    # prepare-cluster-tls.sh 分发（多节点 + master 时）。缺了不阻断 install，
-    # 但必须当场告警——否则症状推迟到 up 的 mTLS 校验失败。
-    _afs_warn_missing_peer_certs
-
-    # 4. 配置渲染（meta 仅 master；node 全节点）
-    if _afs_is_master; then
+    # 4. 配置渲染（meta 仅 master_nodes[0]；node 全节点）
+    if _afs_is_meta_owner; then
         _afs_render_meta_toml
         info "meta.toml rendered (node_id=${AFS_NODE_ID}, grpc=${AFS_META_GRPC_PORT}, rest=${AFS_META_REST_PORT})"
     fi
@@ -1025,14 +1068,16 @@ afs_do_install() {
 # ===== readiness 门禁（up 用）=====
 _afs_wait_http() {
     local url="$1" tries="${2:-30}"
-    local i rc
+    local i
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        warning "AFS readiness checks require curl or wget; neither is installed"
+        return 1
+    fi
     for i in $(seq 1 "${tries}"); do
         if command -v curl >/dev/null 2>&1; then
             curl -fsS --max-time 2 "${url}" >/dev/null 2>&1 && return 0
         elif command -v wget >/dev/null 2>&1; then
             wget -q -T 2 -O /dev/null "${url}" >/dev/null 2>&1 && return 0
-        else
-            return 0  # 无客户端不判定
         fi
         sleep 1
     done
@@ -1090,10 +1135,17 @@ _afs_check_ownerfs_mount() {
 
 # ===== up =====
 afs_do_up() {
+    local config_prevalidated=no
+    case "${1:-}" in
+        "") ;;
+        --config-prevalidated) config_prevalidated=yes ;;
+        *) error "internal: afs_do_up: unknown arg '$1'" ;;
+    esac
     if _afs_should_skip; then
         info "AFS storage disabled (AFS_ENABLED=no), skipping"
         return 0
     fi
+    _afs_resolve_tls_mode
     if ! _afs_should_use_systemd; then
         error "AFS requires systemd (nohup fallback not implemented in this pass; see afs_deploy.sh print_help)"
     fi
@@ -1139,11 +1191,13 @@ afs_do_up() {
     # outlet 校验（挂载后完整 fail-fast: 4 路径存在+预期类型）
     _afs_check_outlets
 
-    # 配置幂等刷新（端点/证书可能随集群就绪变化）
-    if _afs_is_master && [ -f "$(_afs_template_dir)/meta.toml" ]; then
-        _afs_render_meta_toml
+    if [ "${config_prevalidated}" = no ]; then
+        # 配置幂等刷新（端点/证书可能随集群就绪变化）
+        if _afs_is_meta_owner && [ -f "$(_afs_template_dir)/meta.toml" ]; then
+            _afs_render_meta_toml
+        fi
+        _afs_render_node_toml
     fi
-    _afs_render_node_toml
 
     local unit_before unit_after unit_changed=no meta_was_active=no node_was_active=no
     unit_before="$(_afs_unit_fingerprint)"
@@ -1154,8 +1208,8 @@ afs_do_up() {
     systemctl is-active --quiet agentos-afs-meta.service 2>/dev/null && meta_was_active=yes
     systemctl is-active --quiet agentos-afs-node.service 2>/dev/null && node_was_active=yes
 
-    # meta（仅 master）
-    if _afs_is_master && [ -f "${_AFS_UNIT_META}" ]; then
+    # meta（仅 master_nodes[0]）
+    if _afs_is_meta_owner && [ -f "${_AFS_UNIT_META}" ]; then
         info "Starting agentos-afs-meta..."
         systemctl reset-failed agentos-afs-meta.service 2>/dev/null || true
         systemctl enable --now agentos-afs-meta.service >/dev/null 2>&1 || systemctl start agentos-afs-meta.service
@@ -1163,9 +1217,9 @@ afs_do_up() {
             info "unit content changed since last run; restarting agentos-afs-meta to apply"
             systemctl restart agentos-afs-meta.service 2>/dev/null || true
         fi
-        _afs_wait_http "http://$(_afs_master_ip):${AFS_META_REST_PORT}/health" 30 \
-            || error "afs-meta /health not ready on $(_afs_master_ip):${AFS_META_REST_PORT} (check 'systemctl status agentos-afs-meta')"
-        success "afs-meta ready (http://$(_afs_master_ip):${AFS_META_REST_PORT}/health)"
+        _afs_wait_http "http://127.0.0.1:${AFS_META_REST_PORT}/health" 30 \
+            || error "afs-meta /health not ready on 127.0.0.1:${AFS_META_REST_PORT} (check 'systemctl status agentos-afs-meta')"
+        success "afs-meta ready (http://127.0.0.1:${AFS_META_REST_PORT}/health)"
     fi
 
     # node
@@ -1179,7 +1233,7 @@ afs_do_up() {
     fi
 
     # readiness 门禁（systemd 只保顺序不保就绪）
-    _afs_wait_http "http://${BIND_IP}:${AFS_NODE_REST_PORT}/health" 30 \
+    _afs_wait_http "http://127.0.0.1:${AFS_NODE_REST_PORT}/health" 30 \
         || error "afs-node /health not ready (check 'systemctl status agentos-afs-node')"
     # FUSE 在启动流程内同步挂载（mount_fuse，失败即 node 启动失败），不存在"首次 workspace 才懒挂"；
     # 必须校验真的挂上，否则空 tmpfs 目录会被当成可用 workspace 静默吞掉写入。
@@ -1264,6 +1318,49 @@ afs_do_down() {
     success "AFS services stopped"
 }
 
+afs_do_restart() {
+    local preflight=no
+    case "${1:-}" in
+        "") ;;
+        --preflight) preflight=yes ;;
+        *) error "internal: afs_do_restart: unknown arg '$1'" ;;
+    esac
+    if _afs_should_skip; then
+        return 0
+    fi
+    _afs_resolve_tls_mode
+    _afs_check_binaries
+    _afs_resolve_node_id
+
+    local stage original_etc="${AFS_ETC_DIR}"
+    stage=$(mktemp -d "${original_etc}/.restart.XXXXXX") \
+        || error "cannot create AFS restart staging directory under ${original_etc}"
+    trap 'rm -rf -- "${stage}"' EXIT
+    AFS_ETC_DIR="${stage}"
+    if _afs_is_meta_owner; then
+        _afs_render_meta_toml
+    fi
+    _afs_render_node_toml
+    AFS_ETC_DIR="${original_etc}"
+
+    if [ "${preflight}" = yes ]; then
+        rm -rf -- "${stage}"
+        trap - EXIT
+        success "AFS restart preflight passed"
+        return 0
+    fi
+
+    afs_do_down
+    if _afs_is_meta_owner; then
+        mv -f -- "${stage}/meta.toml" "${AFS_ETC_DIR}/meta.toml"
+    fi
+    mv -f -- "${stage}/node.toml" "${AFS_ETC_DIR}/node.toml"
+    rmdir -- "${stage}"
+    trap - EXIT
+    sleep 2
+    afs_do_up --config-prevalidated
+}
+
 # ===== uninstall（保留 data/tls/bin/token）=====
 afs_do_uninstall() {
     if _afs_should_skip; then return 0; fi
@@ -1311,11 +1408,12 @@ afs_do_status() {
         echo "afs|-|disabled|AFS_ENABLED=no|-"
         return 0
     fi
+    _afs_resolve_node_id
     local rc=0 state
     # meta
-    if _afs_is_master && _afs_should_use_systemd && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-meta\.service' >/dev/null; then
+    if _afs_is_meta_owner && _afs_should_use_systemd && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-meta\.service' >/dev/null; then
         if systemctl is-active --quiet agentos-afs-meta.service 2>/dev/null; then
-            _afs_wait_http "http://$(_afs_master_ip):${AFS_META_REST_PORT}/health" 1 \
+            _afs_wait_http "http://127.0.0.1:${AFS_META_REST_PORT}/health" 1 \
                 && echo "afs|afs-meta|running|/health ok" \
                 || { echo "afs|afs-meta|failed|/health not ready"; rc=1; }
         else
@@ -1325,7 +1423,7 @@ afs_do_status() {
     # node
     if _afs_should_use_systemd && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-node\.service' >/dev/null; then
         if systemctl is-active --quiet agentos-afs-node.service 2>/dev/null; then
-            _afs_wait_http "http://${BIND_IP}:${AFS_NODE_REST_PORT}/health" 1 \
+            _afs_wait_http "http://127.0.0.1:${AFS_NODE_REST_PORT}/health" 1 \
                 && echo "afs|afs-node|running|/health ok" \
                 || { echo "afs|afs-node|failed|/health not ready"; rc=1; }
         else
@@ -1347,7 +1445,7 @@ afs_do_status() {
             || { echo "afs|workspace-api|failed|/healthz not ready at ${AFS_WORKSPACE_API_LISTEN}"; rc=1; }
     fi
     # 负载均衡状态提醒（迁移窗口遗留 → 新 workspace 单点热点）
-    if _afs_is_master && grep -Eq '^ownerfs_mkdir_load_balance *= *("?)false("?)' "${AFS_ETC_DIR}/meta.toml" 2>/dev/null; then
+    if _afs_is_meta_owner && grep -Eq '^ownerfs_mkdir_load_balance *= *("?)false("?)' "${AFS_ETC_DIR}/meta.toml" 2>/dev/null; then
         warning "meta.toml: ownerfs_mkdir_load_balance=false — new workspaces pile up on the entry node; set AFS_MKDIR_LOAD_BALANCE=true in afs.conf and re-run 'up' to restore"
     fi
     return ${rc}
@@ -1591,7 +1689,7 @@ Contract: agent-dx issue #91. Plan: afs-deploy-adaptation-plan.md.
 
 Commands:
   install    render config (meta/node toml) + TLS + units + NFS export (no start)
-  up         start meta (master) + node, readiness gates (meta/node /health)
+  up         start meta (master) + node, local readiness gates (meta/node /health)
   down       stop node + meta (ExecStop drains mounts)
   restart    down + up
   uninstall  remove units/export; KEEP data/tls/binaries
@@ -1622,7 +1720,8 @@ Options:
   -h         this help
 
 Notes:
-  - AFS binaries/TLS script come from the --with-afs release package (install it first)
+  - AFS binaries/templates come from the --with-afs release package (install it first);
+    runtime certificates are prepared by the enterprise deployment flow
   - ExecStart runs afs-meta/afs-node directly by default; AFS_USE_ADXCTL=yes switches
     the node unit to `adxctl -c deployment-afs.yaml run` (systemd wraps adxctl either way)
   - The egress root is AFS_EGRESS_ROOT in afs.conf (/home/agentos/users). It is NOT
@@ -1638,7 +1737,7 @@ main() {
         install)   afs_do_install ;;
         up)        afs_do_up ;;
         down)      afs_do_down ;;
-        restart)   afs_do_down; sleep 2; afs_do_up ;;
+        restart)   afs_do_restart ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} ;;
         uninstall) afs_do_uninstall ;;
         status)    afs_do_status ;;
         clean)     afs_do_clean ;;

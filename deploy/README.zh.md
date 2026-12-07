@@ -46,7 +46,7 @@ deploy/
 │   ├── afs_deploy.sh         # AFS 部署脚本（install/up/down/restart/uninstall/status/clean/user-init/user-delete）
 │   └── afs.conf              # AFS 配置文件（端口/outlet 路径/迁移模式等）
 │   # 无 units/、无 templates/、无 TLS 脚本副本：unit 由 afs_deploy.sh 内联生成，
-│   # meta.toml/node.toml 与 prepare-local-tls.sh 单一来源是 ADX 包 etc/examples/afs/
+│   # meta.toml/node.toml 单一来源是 ADX 包 etc/examples/afs/，证书模式读取 material.env
 ├── workspace-storage/
 │   ├── module.sh             # workspace-storage 钩子（autofs-nfs 后端）
 │   ├── deploy.sh             # agentos-workspace 服务部署（install/up/down/migrate）
@@ -174,7 +174,7 @@ cluster:
 
 | 字段 | 说明 |
 | --- | --- |
-| `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
+| `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）；启用 AFS 时必填。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段，填 `127.0.0.1` 会让其他节点无法连接 |
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway/registry 实际只在持有 VIP 的节点启动 |
 | `ingress_virtual_ip` | 统一入口虚拟 IP，gateway/registry/web 等对外服务绑定该地址。单机填本机局域网 IP；多机填专用 VIP。**填 `127.0.0.1` 会导致 web/gateway 只能本机访问** |
@@ -345,7 +345,7 @@ security:
   certificate_path: ""                # 非空=开启；空/缺省=关闭
 ```
 
-- **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。
+- **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/etcd/Redis 等组件的 TLS 消费改造尚未全部完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。若启用 AFS，该路径为空时 AFS 使用无证书 Plain，非空时使用全程加密 mTLS。
 - **证书来源**：manager 统一签发的 `/opt/agentos/deploy/external/`，目录结构 `ca.crt` + `public/`、`internal/`、`common/`（每个档位含 `server.crt`、`server.key`、`cert.json`）。本工具不生成/续签证书，只消费路径。
 - **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。`public` 用于 jiuwenswarm（Gateway 19000 服务端）；19001 的 TUI/ACP 入口不在 TLS 管理范围内。`jiuwenswarm` 还需要 `common` 作为 etcd/Registry/auth 客户端身份，因此 Gateway 同时消费 `public`+`common`。Execd / Runtime Control 无证书，不参与校验；`jiuwenbox` 无证书；`agent-gateway` 模块是 A2X Registry，服务端与 etcd 客户端都使用 `common`。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
 - **升级须知**：本版本起严格模式下 `jiuwenswarm` 默认要求 `public`+`common` 两档；旧部署若只准备了 `common`，`init`/`up` 会在证书预检阶段 fail-closed。升级前必须由 manager 重新签发/分发包含 `public/` 的证书目录，或在 `security.certificate_path` 为空时保持关闭。
@@ -364,7 +364,7 @@ security:
 
   `agent-runtime`/`afs`/`etcd.sh`/`redis.sh` 等部署脚本应直接读取这些路径，不再自行解密或解析 `cert.json`。
 - **SAN 契约**：`public`/`internal`/`common` 证书 SAN 都必须包含节点 IP 与回环地址；多机对外使用 `ingress_virtual_ip` 时，Manager 签发的 `public`/`common` 证书还必须覆盖该 VIP，否则 Gateway 19000 与 Registry mTLS 的客户端校验会失败。沙箱入口 `10.88.0.1:8080` 保持 HTTP。`external`、`host.docker.internal` DNS SAN 缺失只告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
-- **生命周期**：`install` 不处理证书；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm，含 Gateway）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
+- **生命周期**：一般模块的 `install` 不处理证书，启用 AFS 时由 AFS `install` 在 ADX 发布包解包后准备证书并渲染 Plain/mTLS；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm，含 Gateway）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
 - **重启语义**：etcd/redis unit 不设置开机自启。主机重启后 `/run` 证书被清空，必须先执行 `init` 再执行 `up`；`up` 只做 etcd/redis 可达性检查，不会启动它们，直接 `up` 会在检查处 fail-closed 并提示先 `init`。
 - **check 当前范围**：只做证书相关检查（开关、布局、权限、有效期、SAN、EKU、密钥强度、私钥匹配、证书链、解密可用性）。`public`/`internal`/`common` 的 SAN 至少覆盖节点 IP 与回环地址；Gateway 动态端口的 advertise host 与多机 VIP 仍需部署侧按实际地址校验。证书链校验兼容 OpenSSL 1.1.1/3.x（`-no-CAstore` 仅在 `openssl verify` 支持时传入）。`peers`/`trusted_node_certs`、ACL、workspace token、监听矩阵等检查项待对应组件开发完成后再接入。
 - **只读约束**：`check` 不创建/修改任何文件（含不写 `__pycache__`）；`prepare` 只写 `AGENTOS_CERT_RUNTIME_DIR`，且只复用空目录或带 `security_certs` manifest、runtime 指针一致的目录（允许 `certificate_path` 切换后复用；写材料前先写占位 manifest，半途失败后仍可重新 prepare/clean）；`clean` 只删除带 `security_certs` manifest 的目录，未知目录（含空目录）默认拒绝，`--force` 仅用于确认过的目录。
@@ -390,7 +390,7 @@ workspace 目录通过 NFS + autofs 共享，归属记录存放在 etcd 单键�
 
 #### afs
 
-AFS（OwnerFs）workspace 存储模块：`AGENTOS_STORAGE_BACKEND=afs` 时启用，顶替 `workspace-storage`（autofs + NFS）成为 workspace 后端。`install` 校验 ADX release 包 `manifest.json` 的 `with_afs` 标记（`true` 才放行），并把包内 `bin/{afs-meta,afs-node}` 装到 `${AFS_ROOT}/bin`（默认 `/opt/agentos/afs`）——逐字节比对后**内容不同才覆盖**，换新 release 包重装即完成二进制升级；包内无 AFS 载荷（离线重跑、未打 AFS 的包）时保留现有二进制并告警，首次安装则会硬失败。TLS 证书脚本不在 deploy 侧留存，直接取包内 `etc/examples/afs/prepare-local-tls.sh`。`up` 幂等重渲染 unit 与 `afs-wait-ready.sh` 后启动 `agentos-afs-meta` / `agentos-afs-node`（systemd 托管，ExecStartPre 幂等准备 outlet 目录与 egress tmpfs）；unit 内容有变化且服务已在跑时会 restart 使之生效。
+AFS（OwnerFs）workspace 存储模块：`AGENTOS_STORAGE_BACKEND=afs` 时启用，顶替 `workspace-storage`（autofs + NFS）成为 workspace 后端。`install` 校验 ADX release 包 `manifest.json` 的 `with_afs` 标记（`true` 才放行），并把包内 `bin/{afs-meta,afs-node}` 装到 `${AFS_ROOT}/bin`（默认 `/opt/agentos/afs`）——逐字节比对后**内容不同才覆盖**，换新 release 包重装即完成二进制升级；包内无 AFS 载荷（离线重跑、未打 AFS 的包）时保留现有二进制并告警，首次安装则会硬失败。`certificate_path` 非空时 AFS 读取 `material.env` 中的 Root CA、本节点 `internal` 证书链和私钥路径，节点间启用加密 mTLS，同时以同一内部证书连接启用客户端认证的 etcd。路径为空时 AFS 渲染无证书 Plain 配置并使用 HTTP etcd。两种模式都要求 `cluster_nodes` 为具体、非回环且不重复的 IPv4 地址，并将其渲染进两份 TOML，AFS 内部 NFS export 也仅向这些节点开放。Meta 只在 `master_nodes[0]` 启动并固定使用 `meta_store = "etcd"`；endpoint 依次取 `AFS_META_ETCD_ENDPOINTS`、`ETCD_ENDPOINT`、`config.yaml` 的 `etcd_nodes`，无协议地址按认证模式补全 `https://` 或 `http://`，显式协议不匹配时在启动前失败。`up` 幂等重渲染 unit 后启动 `agentos-afs-meta` / `agentos-afs-node`（systemd 托管，ExecStartPre 只准备本地 outlet 与 egress tmpfs）；Meta 就绪由 Node 的 AFS 注册重试判断。unit 内容有变化且服务已在跑时会 restart 使之生效。独立 `restart` 和 `agentos.sh restart` 都会在停服前按当前配置生成候选 TOML，并调用已安装 AFS 二进制校验；首个 master 校验 Meta 和 Node，其他节点只校验 Node。校验通过后才停服并替换配置，启动时直接复用已校验文件。AFS mTLS 使用实际 TCP 对端 IP 校验证书 SAN，多网卡主机必须通过 `--ip` 指定实际集群网卡，节点间不支持 SNAT/NAT 地址转换。
 
 **切回 autofs-nfs 后端必须走完整拆除链路 `down → deinit → uninstall`，不能只 `down` 后改环境变量再 `up`。**
 
@@ -399,7 +399,7 @@ AFS（OwnerFs）workspace 存储模块：`AGENTOS_STORAGE_BACKEND=afs` 时启用
 - **egress 根**（`/home/agentos/users`）：`agentos-afs-node` 的 `ExecStartPre` 调用 `afs-prepare-outlets.sh`，遇到 `autofs`/`autofs4` 会先 `umount -l` 再挂 tmpfs，autofs 的挂载面随之失效；
 - **`127.0.0.1:18889`**：既是 `AFS_WORKSPACE_API_LISTEN` 也是 `WORKSPACE_API_LISTEN`，两者不能同时绑定。
 
-`agentos-workspace` 是 `Type=simple` 且与 afs unit 无 `After`/`Before` 约束，谁先起不保证。无论哪种结果都不健康：afs 先起则 autofs 挂载被拆、`agentos-workspace` 绑不上端口；workspace-storage 先起则 afs-node 的就绪门禁失败。`uninstall` 会 `disable` 并删除 unit，从根上消除并存。
+`agentos-workspace` 是 `Type=simple` 且与 afs unit 无 `After`/`Before` 约束，谁先起不保证。无论哪种结果都不健康：afs 先起则 autofs 挂载被拆、`agentos-workspace` 绑不上端口；workspace-storage 先起则 AFS 初始化冲突。`uninstall` 会 `disable` 并删除 unit，从根上消除并存。
 
 完整切换流程（每个节点执行，按生命周期逆序拆除）：
 

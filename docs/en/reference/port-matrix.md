@@ -52,7 +52,7 @@
 | sshd | **22** | 0.0.0.0 | In-container SSH (the container's own management channel) |
 | Auth service | **8090** | host IP | External service called by the gateway when authentication is enabled |
 | OTLP Collector | **4317 / 4318** | — | Trace export target when tracing is enabled (gRPC / HTTP; the gRPC port maps to the HTTP port on the same address) |
-| AFS storage backend | **7400 / 7401 / 7500 / 7501** | node IP | gRPC / REST ports of meta / node; enabled when the AFS backend is selected |
+| AFS storage backend | **7400 / 7401 / 7500 / 7501** | node IP for gRPC / 127.0.0.1 for REST | gRPC / REST ports of meta / node; enabled when the AFS backend is selected |
 | conch service | **4063** | — | conch tool-sandbox backend |
 
 ## 4. Unix Sockets

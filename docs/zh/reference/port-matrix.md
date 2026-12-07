@@ -52,7 +52,7 @@
 | sshd | **22** | 0.0.0.0 | 容器内 SSH（容器自身管理通道） |
 | 认证服务 | **8090** | 主机ip | 网关开启认证时调用的外部服务 |
 | OTLP Collector | **4317 / 4318** | — | 链路追踪启用时的上报目标（gRPC / HTTP，gRPC 口自动映射为同地址 HTTP 口） |
-| AFS 存储后端 | **7400 / 7401 / 7500 / 7501** | 节点ip | meta / node 的 gRPC / REST 口；选用 AFS 后端时启用 |
+| AFS 存储后端 | **7400 / 7401 / 7500 / 7501** | gRPC 节点ip / REST 127.0.0.1 | meta / node 的 gRPC / REST 口；选用 AFS 后端时启用 |
 | conch 服务 | **4063** | — | conch 工具沙箱后端 |
 
 ## 4. Unix Socket 面

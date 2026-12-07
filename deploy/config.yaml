@@ -1,6 +1,6 @@
 # AgentOS 集群配置文件（单机模板）
 # up 前请将下面的 127.0.0.1 替换为本机实际部署 IP；ADX 不从网卡列表猜测节点地址。
-# cluster_nodes 可选：存在时按名单选择本机地址；缺省时取到 master/etcd 的路由源 IP。
+# cluster_nodes 可选；启用 AFS 时必须配置。存在时按名单选择本机地址，缺省时取到 master/etcd 的路由源 IP。
 # --ip / BIND_IP 必须是本机非回环、非通配地址；有 cluster_nodes 时还须属于该名单。
 #
 # 此配置随 deploy 目录一起持久化到 ~/.agentos/deploy/config.yaml
@@ -11,7 +11,7 @@
 # 配置格式说明：
 #   etcd_nodes: etcd 集群节点列表（单机 1 节点 / 4 机 HA 3 节点）
 #   master_nodes: master 节点列表（单机 1 节点 / 4 机 HA 2 节点）
-#   cluster_nodes: 可选，整个集群的全部节点列表（workspace 亲和 HRW 候选集 / 数据迁移节点来源）
+#   cluster_nodes: 可选；启用 AFS 时必填。整个集群的全部节点列表（workspace 亲和 HRW 候选集 / 数据迁移节点来源）
 #   ingress_virtual_ip: 统一入口虚拟 IP，抢占到 VIP 的节点部署 gateway/registry/web-server
 #   trace_otlp_endpoints: AgentGateway、AgentRuntime、JiuwenSwarm 统一 tracing 配置
 #     （host:port 形式，不要带 http:// 前缀；支持多项主备）。空列表/缺省关闭各组件配置开关。
@@ -39,13 +39,14 @@ cluster:
   ingress_virtual_ip: "127.0.0.1"
 
 # 请求认证（严格模式）开关：只配置证书路径，由 agentos.sh 统一读取。
-#   certificate_path 非空 = 开启：init/up 前必须完成证书校验与部署侧解密
+#   certificate_path 非空 = 开启：AFS install 及 init/up 前必须完成证书校验与部署侧解密
 #     （/opt/agentos/deploy/external/ 的 ca.crt + public/internal/common），
 #     agentos.sh check 按严格模式校验；证书缺失/非法时 fail-closed。
 #   certificate_path 为空或缺省 = 关闭：跳过证书校验与准备（仅开发/隔离/受控
 #     维护窗口使用）。
-# 当前 ADX/AFS/etcd/Redis 等组件的 TLS 改造尚未完成，模板先留空（默认关闭）；
+# 当前 ADX/etcd/Redis 等组件的 TLS 消费改造尚未全部完成，模板先留空（默认关闭）；
 # 各组件改造完成后改回推荐值 /opt/agentos/deploy/external/。
+# AFS 启用时，空值选择无证书 Plain 模式，非空值选择加密 mTLS。
 # 严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
 # （从 /etc/agentos/sandboxd/sandboxd.toml 或运行中的 sandbox0 推导）。
 security:

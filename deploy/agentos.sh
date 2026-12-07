@@ -165,7 +165,7 @@ _agentos_export_registry_tls_switch() {
 # ===== 指定本机 IP（多网卡环境）=====
 # agentos.sh --ip 1.2.3.4 up  →  export BIND_IP 后所有子脚本都能读到
 # 子脚本各自实现 get_local_ip / is_local_host 的 BIND_IP 优先逻辑
-# cluster_nodes 存在时校验节点名单；缺省时自动选址使用 master/etcd 路由源地址。
+# cluster_nodes 存在时校验节点名单；启用 AFS 时该字段必填，其它部署缺省时使用 master/etcd 路由源地址。
 BIND_IP="${BIND_IP:-}"
 
 # AgentServer 生命周期和工具执行使用 ADX HTTP/Relay；业务 SSH 独立配置。
@@ -223,7 +223,7 @@ _validate_bind_ip() {
 
 # ===== 请求认证 / 证书（security.certificate_path）=====
 # 证书路径解析、校验、解密与分发全部收敛在 scripts/security_certs.py：
-#   - 本脚本只读取开关、在 init/up 前准备 0600 明文副本、在 deinit/uninstall 后清理；
+#   - 本脚本只读取开关；AFS install 以及 init/up 前准备 0600 明文副本，在 deinit/uninstall 后清理；
 #   - 证书档位按最终 MODULES 推导：agent-runtime/afs -> internal，etcd/redis/
 #     workspace-storage/agent-gateway -> common，jiuwenswarm -> public+common；
 #     Execd/Runtime Control/jiuwenbox 无证书。
@@ -260,7 +260,7 @@ _security_cert_helper() {
     python3 -B "${SCRIPT_DIR}/scripts/security_certs.py" "${cmd}" "$@"
 }
 
-# init/up 前完成证书校验与部署侧解密（证书必须前置，不支持懒加载）。
+# AFS install 以及 init/up 前完成证书校验与部署侧解密（证书必须前置，不支持懒加载）。
 _prepare_security_certs() {
     local config cert_path modules_arg
     local -a node_args=() local_args=()
@@ -271,6 +271,7 @@ _prepare_security_certs() {
     _agentos_export_registry_tls_switch "${cert_path}"
     if [ -z "${cert_path}" ]; then
         info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
+        unset AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY
         return 0
     fi
     # jiuwenbox/jiuwenswarm 的 etcd 客户端目前只支持明文 endpoint，不具备
@@ -464,6 +465,23 @@ run_hooks() {
         else
             error "${mod} ${hook} FAILED, aborting"
         fi
+    done
+}
+
+# Restart remains a full down/up for modules without restart hooks. Before stopping
+# anything, let modules that own restart-safe config validation fail fast.
+run_restart_preflight_hooks() {
+    local mod fn hook_rc
+    for mod in $(modules_for_hook up); do
+        fn="${mod}_restart_preflight"
+        declare -f "${fn}" >/dev/null 2>&1 || continue
+        info "Restart preflight: ${mod}"
+        set +e
+        ( set -e; set -o pipefail; "${fn}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} )
+        hook_rc=$?
+        set -e
+        [ "${hook_rc}" -eq 0 ] \
+            || error "Module '${mod}' restart preflight FAILED; services were not stopped"
     done
 }
 
@@ -881,6 +899,8 @@ deploy_down() {
 
 deploy_restart() {
     _prepare_node_config
+    _prepare_security_certs
+    run_restart_preflight_hooks
     deploy_down
     echo ""
     deploy_up
@@ -928,6 +948,8 @@ deploy_install() {
     fi
     # 先把 deploy 目录持久化到 ~/.agentos/deploy，避免安装包/解压目录被删除后无法 up/down
     _persist_deploy_dir
+    # AFS 的证书依赖 ADX release 内的 sandboxd.toml；由 afs_install 在
+    # agent-runtime install 解包完成后、渲染 AFS 配置前统一准备。
     run_hooks install
     _print_summary install
 }
@@ -1281,7 +1303,7 @@ Commands (Required):
               证书：security.certificate_path 开关、external 目录布局、有效期、
               SAN（internal 需含节点 IP + 沙箱网桥 IP）、EKU、私钥匹配、证书链、
               解密可用性。开关为空时提示严格模式关闭并返回 0。
-              待 peers/trusted_node_certs、ACL、workspace token、监听矩阵等组件
+              待 ACL、workspace token、监听矩阵等组件
               开发完成后再接入其余检查项。
   preflight   check 的别名
   restart     重启全部应用组件（先 down 再 up；不含 init/deinit）
@@ -1301,6 +1323,7 @@ Commands (Required):
 
 Options:
   --ip IP          指定本机持有的非回环 IP；配置 cluster_nodes 时须属于该名单。
+                   AFS 部署必须配置非空 cluster_nodes，且本机 IP 必须包含在名单中。
                    指定后所有子组件（agent-runtime/moosefs/conch/jiuwenbox/gateway/jiuwenswarm/etcd）
                    的 local-ip 探测统一使用该 IP，避免自动探测不准导致 down/up 的 IP 对不上。
                    不指定时统一选址；缺少 cluster_nodes 时使用到 master/etcd 的路由源 IP。
@@ -1313,11 +1336,11 @@ etcd / redis 数据清理（独立操作，需交互确认；-y 跳过确认）:
 
 Config:
   security    deploy/config.yaml 的 security.certificate_path 是请求认证（严格模式）
-              开关：非空=开启，空/缺省=关闭。开启时 init/up 在启动任何组件前完成
+              开关：非空=开启，空/缺省=关闭。开启时 AFS install 及 init/up 在启动任何组件前完成
               证书校验与部署侧解密（agentos_certs/CBB 解口令），把 0600 明文副本
               落到 AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）并生成
               material.env；证书缺失/非法时 fail-closed 拒绝启动。deinit/uninstall
-              结束时清理明文副本。当前组件 TLS 改造未完成，模板默认留空。
+              结束时清理明文副本。AFS 使用空值无证书 Plain，或非空值加密 mTLS。
               严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
               （从 sandboxd.toml 或运行中的 sandbox0 推导）。
   storage      存储后端二选一: AGENTOS_STORAGE_BACKEND=autofs-nfs / afs

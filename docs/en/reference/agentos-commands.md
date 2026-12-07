@@ -38,7 +38,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | `--ip IP` | Non-loopback local IPv4 address used by all sub-components. When `cluster.cluster_nodes` is configured, the address must also belong to that list. Otherwise it only needs to be a locally owned, non-loopback, non-unspecified address. May be placed before or after the command |
 | `-h`, `--help` | Show help |
 
-`cluster.cluster_nodes` is optional. When it is omitted and `--ip` is unset, query IPv4 routes to `master_nodes` followed by `etcd_nodes` and select the first locally owned, non-loopback, non-unspecified `src` address. These control-node lists provide route destinations; a worker's source address need not appear in them. If no suitable route source exists, check the peer routes or specify `--ip`. With `cluster_nodes` configured, automatic selection remains restricted to the intersection of that list and local interface addresses.
+`cluster.cluster_nodes` is optional, but an AFS deployment requires a non-empty list of unique concrete non-loopback IPv4 addresses, and the local IP must belong to it; `--ip` cannot replace this field. When it is omitted and `--ip` is unset, query IPv4 routes to `master_nodes` followed by `etcd_nodes` and select the first locally owned, non-loopback, non-unspecified `src` address. These control-node lists provide route destinations; a worker's source address need not appear in them. If no suitable route source exists, check the peer routes or specify `--ip`. With `cluster_nodes` configured, automatic selection remains restricted to the intersection of that list and local interface addresses.
 
 ## Common environment variables
 

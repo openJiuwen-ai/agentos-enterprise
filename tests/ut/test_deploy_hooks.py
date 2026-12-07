@@ -194,3 +194,60 @@ run_hooks {hook}
     result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.index('FIRST_OK') < result.stdout.index('SECOND_OK')
+
+
+def test_restart_preflight_runs_before_global_restart_stop():
+    body = function('deploy_restart')
+    assert body.index('run_restart_preflight_hooks') < body.index('deploy_down')
+
+
+def test_global_restart_does_not_stop_services_when_preflight_fails():
+    script = '''set -euo pipefail
+_prepare_node_config() { echo PREPARE_NODE; }
+_prepare_security_certs() { echo PREPARE_CERTS; }
+run_restart_preflight_hooks() { echo PREFLIGHT_FAILED; return 1; }
+deploy_down() { echo DOWN; }
+deploy_up() { echo UP; }
+''' + function('deploy_restart') + '''
+deploy_restart
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'PREFLIGHT_FAILED' in result.stdout
+    assert 'DOWN' not in result.stdout
+    assert 'UP' not in result.stdout
+
+
+def test_restart_preflight_runs_only_modules_that_define_it():
+    script = '''set -euo pipefail
+EXTRA_ARGS=()
+modules_for_hook() { echo 'first second'; }
+info() { echo "INFO:$*"; }
+error() { echo "ERROR:$*"; exit 1; }
+''' + function('run_restart_preflight_hooks') + '''
+first_restart_preflight() { echo FIRST_PREFLIGHT; }
+run_restart_preflight_hooks
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert 'FIRST_PREFLIGHT' in result.stdout
+    assert 'second' not in result.stdout
+
+
+def test_restart_preflight_failure_prevents_service_stop():
+    script = '''set -euo pipefail
+EXTRA_ARGS=()
+modules_for_hook() { echo 'first second'; }
+info() { :; }
+error() { echo "ERROR:$*"; exit 1; }
+''' + function('run_restart_preflight_hooks') + '''
+first_restart_preflight() { return 1; }
+second_restart_preflight() { echo SECOND_PREFLIGHT; }
+run_restart_preflight_hooks
+echo UNREACHABLE
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'restart preflight FAILED' in result.stdout
+    assert 'SECOND_PREFLIGHT' not in result.stdout
+    assert 'UNREACHABLE' not in result.stdout

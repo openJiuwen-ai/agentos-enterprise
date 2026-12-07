@@ -17,6 +17,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -38,7 +39,6 @@ AFS_META_GRPC_PORT="7400"
 AFS_NFS_EXPORT_FSID="42"
 AFS_MKDIR_LOAD_BALANCE="true"
 AFS_CREATE_MODE="fuse"
-AFS_TLS_DAYS="365"
 # 留空 = journald：单测不得往真实的 /var/log/agentos/afs、/etc/logrotate.d 写文件。
 # （脚本用 ${AFS_LOG_DIR-默认值} 而非 :-，故这里的空串能真正关掉落盘）
 AFS_LOG_DIR=""
@@ -57,6 +57,10 @@ EXPORT_CLIENT = "*"
 # master 的 readiness 探本机，脚本按回环地址拼 URL；这里由 socket 推导，
 # 避免在源码里出现地址字面量（codecheck 禁止硬编码 IP）。
 LOOPBACK = socket.gethostbyname("localhost")
+CLUSTER_MASTER_IP = socket.inet_ntoa(bytes([10, 0, 0, 11]))
+CLUSTER_WORKER_IP = socket.inet_ntoa(bytes([10, 0, 0, 12]))
+OTHER_IP = socket.inet_ntoa(bytes([10, 0, 0, 13]))
+UNSPECIFIED_IP = socket.inet_ntoa(bytes(4))
 
 FAKE_CONFIG_PY = """\
 #!/usr/bin/env bash
@@ -66,6 +70,31 @@ case "${cmd}" in
     coordinator-ip) echo "${FAKE_MASTER_IP:-%(master)s}"; exit 0 ;;
     cluster-nodes)  echo "${FAKE_CLUSTER_NODES:-%(cluster)s}"; exit 0 ;;
     etcd-nodes)     echo "${FAKE_ETCD_NODES:-%(etcd)s}"; exit 0 ;;
+    adx-node-ip)
+        requested=""
+        previous=""
+        for argument in "$@"; do
+            [ "${previous}" = "--ip" ] && requested="${argument}"
+            previous="${argument}"
+        done
+        if [ "${FAKE_VALIDATE_SELECTED_IP:-0}" = "1" ] && [ -n "${requested}" ]; then
+            case "${requested}" in
+                0.0.0.0|::|127.*|localhost) exit 1 ;;
+            esac
+            case " ${FAKE_CLUSTER_NODES:-%(cluster)s} " in
+                *" ${requested} "*) ;;
+                *) exit 1 ;;
+            esac
+        fi
+        echo "${FAKE_SELECTED_IP:-${requested:-${FAKE_MASTER_IP:-%(master)s}}}"
+        exit 0 ;;
+    security-certificate-path)
+        if [ "${FAKE_SECURITY_CERTIFICATE_PATH_ERROR:-0}" = "1" ]; then
+            echo "security.certificate_path must be a string" >&2
+            exit 1
+        fi
+        echo "${FAKE_SECURITY_CERTIFICATE_PATH:-}"
+        exit 0 ;;
     *) exit 0 ;;
 esac
 """ % {
@@ -124,17 +153,19 @@ class AfsDeployHelpersTest(unittest.TestCase):
     def _run(self, snippet: str, **env):
         base = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "BIND_IP": NODE_SELF,
+            "BIND_IP": CLUSTER_MASTER_IP,
             "YR_PYTHON_VERSION": "3.11",
             "ADX_NODE_ID": "",
             "ADX_PACKAGE_DIR": "",
             "ADX_CONFIG_DIR": "",
             "AFS_NODE_ID": "",
             "AFS_TEMPLATE_DIR": "",
-            "AFS_SKIP_TOML_VALIDATE": "",
+            # Rendering helpers are tested in isolation from the host's installed
+            # AFS binary; strict-path tests opt back into validation.
+            "AFS_SKIP_TOML_VALIDATE": "1",
             "FAKE_IS_MASTER": "1",
-            "FAKE_MASTER_IP": NODE_MASTER,
-            "FAKE_CLUSTER_NODES": NODE_MASTER + " " + NODE_WORKER,
+            "FAKE_MASTER_IP": CLUSTER_MASTER_IP,
+            "FAKE_CLUSTER_NODES": CLUSTER_MASTER_IP + " " + CLUSTER_WORKER_IP,
             "FAKE_ETCD_NODES": NODE_ETCD,
         }
         base.update({k: str(v) for k, v in env.items()})
@@ -161,7 +192,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
         """
         base = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "BIND_IP": NODE_SELF,
+            "BIND_IP": CLUSTER_MASTER_IP,
             "YR_PYTHON_VERSION": "3.11",
             "ADX_NODE_ID": "",
             "ADX_PACKAGE_DIR": "",
@@ -170,8 +201,8 @@ class AfsDeployHelpersTest(unittest.TestCase):
             "AFS_TEMPLATE_DIR": "",
             "AFS_SKIP_TOML_VALIDATE": "",
             "FAKE_IS_MASTER": "1",
-            "FAKE_MASTER_IP": NODE_MASTER,
-            "FAKE_CLUSTER_NODES": NODE_MASTER + " " + NODE_WORKER,
+            "FAKE_MASTER_IP": CLUSTER_MASTER_IP,
+            "FAKE_CLUSTER_NODES": CLUSTER_MASTER_IP + " " + CLUSTER_WORKER_IP,
             "FAKE_ETCD_NODES": NODE_ETCD,
         }
         base.update({k: str(v) for k, v in env.items()})
@@ -303,6 +334,732 @@ class AfsDeployHelpersTest(unittest.TestCase):
             text = (etc / "node.toml").read_text(encoding="utf-8")
             self.assertIn("outlet_mirror_interval_ms = 120", text)
 
+    def test_node_toml_uses_material_tls_paths_and_cluster_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            etc = Path(tmp) / "etc"
+            etc.mkdir()
+            tpl_dir = Path(tmp) / "tpl"
+            tpl_dir.mkdir()
+            (tpl_dir / "node.toml").write_text('id = "x"\n', encoding="utf-8")
+            result = self._run(
+                "_afs_load_config\n"
+                f'AFS_TEMPLATE_DIR="{_posix(tpl_dir)}"\n'
+                f'AFS_ETC_DIR="{_posix(etc)}"\n'
+                "_afs_resolve_node_id\n"
+                "_afs_render_node_toml\n",
+                BIND_IP=CLUSTER_WORKER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
+                AGENTOS_CERT_INTERNAL_CERT="/run/agentos/certs/internal/server.crt",
+                AGENTOS_CERT_INTERNAL_KEY="/run/agentos/certs/internal/server.key",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = (etc / "node.toml").read_text(encoding="utf-8")
+            self.assertIn('auth_mode = "mtls"', text)
+            self.assertIn("tls_encryption_enabled = true", text)
+            self.assertIn('tls_ca_certificate = "/run/agentos/certs/ca.crt"', text)
+            self.assertIn(
+                'tls_identity_certificate = "/run/agentos/certs/internal/server.crt"',
+                text,
+            )
+            self.assertIn(
+                f'cluster_nodes = ["{CLUSTER_MASTER_IP}", "{CLUSTER_WORKER_IP}"]',
+                text,
+            )
+            self.assertIn(f'grpc_listen = "{CLUSTER_WORKER_IP}:7500"', text)
+            self.assertIn('rest_listen = "127.0.0.1:7501"', text)
+            self.assertNotIn("trusted_node_certs", text)
+            self.assertNotIn("tls_server_name", text)
+
+    def test_meta_toml_uses_material_tls_paths_and_cluster_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            etc = Path(tmp) / "etc"
+            etc.mkdir()
+            tpl_dir = Path(tmp) / "tpl"
+            tpl_dir.mkdir()
+            (tpl_dir / "meta.toml").write_text('id = "x"\n', encoding="utf-8")
+            result = self._run(
+                "_afs_load_config\n"
+                f'AFS_TEMPLATE_DIR="{_posix(tpl_dir)}"\n'
+                f'AFS_ETC_DIR="{_posix(etc)}"\n'
+                "_afs_resolve_node_id\n"
+                "_afs_render_meta_toml\n",
+                BIND_IP=CLUSTER_MASTER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                AFS_META_ETCD_ENDPOINTS="etcd-a:2379,etcd-b:2379",
+                AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
+                AGENTOS_CERT_INTERNAL_CERT="/run/agentos/certs/internal/server.crt",
+                AGENTOS_CERT_INTERNAL_KEY="/run/agentos/certs/internal/server.key",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = (etc / "meta.toml").read_text(encoding="utf-8")
+            parsed = tomllib.loads(text)
+            self.assertIn('auth_mode = "mtls"', text)
+            self.assertIn("tls_encryption_enabled = true", text)
+            self.assertIn(
+                f'cluster_nodes = ["{CLUSTER_MASTER_IP}", "{CLUSTER_WORKER_IP}"]',
+                text,
+            )
+            self.assertIn(f'grpc_listen = "{CLUSTER_MASTER_IP}:7400"', text)
+            self.assertIn('rest_listen = "127.0.0.1:7401"', text)
+            self.assertIn('meta_store = "etcd"', text)
+            self.assertEqual(
+                parsed["meta_etcd_endpoints"],
+                ["https://etcd-a:2379", "https://etcd-b:2379"],
+            )
+            self.assertNotIn("trusted_node_certs", text)
+            self.assertNotIn("tls_server_name", text)
+
+    def test_plain_tomls_use_http_and_no_certificate_paths(self):
+        for role, port in [("meta", 7401), ("node", 7501)]:
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
+                etc = Path(tmp) / "etc"
+                etc.mkdir()
+                tpl_dir = Path(tmp) / "tpl"
+                tpl_dir.mkdir()
+                (tpl_dir / f"{role}.toml").write_text(
+                    'id = "x"\ntls_ca_certificate = "/stale/ca.crt"\n'
+                    'tls_identity_certificate = "/stale/node.crt"\n'
+                    'tls_identity_private_key = "/stale/node.key"\n',
+                    encoding="utf-8",
+                )
+                result = self._run(
+                    "_afs_load_config\n"
+                    f'AFS_TEMPLATE_DIR="{_posix(tpl_dir)}"\n'
+                    f'AFS_ETC_DIR="{_posix(etc)}"\n'
+                    "_afs_resolve_node_id\n"
+                    f"_afs_render_{role}_toml\n",
+                    BIND_IP=CLUSTER_MASTER_IP,
+                    FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                    FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = (etc / f"{role}.toml").read_text(encoding="utf-8")
+                self.assertIn('auth_mode = "plain"', text)
+                self.assertIn("tls_encryption_enabled = false", text)
+                self.assertNotIn("tls_ca_certificate", text)
+                self.assertNotIn("tls_identity_certificate", text)
+                self.assertNotIn("tls_identity_private_key", text)
+                self.assertIn(
+                    f'cluster_nodes = ["{CLUSTER_MASTER_IP}", "{CLUSTER_WORKER_IP}"]',
+                    text,
+                )
+                if role == "node":
+                    self.assertIn(f'grpc_listen = "{CLUSTER_MASTER_IP}:7500"', text)
+                else:
+                    self.assertIn(f'grpc_listen = "{CLUSTER_MASTER_IP}:7400"', text)
+                self.assertIn(f'rest_listen = "127.0.0.1:{port}"', text)
+                if role == "node":
+                    self.assertIn('meta_endpoint = "http://', text)
+                    self.assertIn('advertise_endpoint = "http://', text)
+                else:
+                    self.assertIn('meta_store = "etcd"', text)
+                    self.assertIn(
+                        f'meta_etcd_endpoints = ["http://{NODE_ETCD}:32379"]',
+                        text,
+                    )
+
+    def test_meta_etcd_endpoints_use_plain_http_and_trim_explicit_list(self):
+        result = self._run(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS=" etcd-a:2379,  etcd-b:2379 ",
+            ETCD_ENDPOINT="",
+            AGENTOS_CERT_CA="",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "http://etcd-a:2379\nhttp://etcd-b:2379",
+        )
+
+    def test_meta_etcd_endpoints_use_https_with_internal_identity(self):
+        result = self._run(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS="etcd-a:2379",
+            ETCD_ENDPOINT="",
+            AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
+            AGENTOS_CERT_INTERNAL_CERT="/run/agentos/certs/internal/server.crt",
+            AGENTOS_CERT_INTERNAL_KEY="/run/agentos/certs/internal/server.key",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "https://etcd-a:2379")
+
+    def test_meta_etcd_endpoints_follow_explicit_endpoint_and_config_nodes(self):
+        result = self._run(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS="",
+            ETCD_ENDPOINT="etcd-fallback:2379",
+            FAKE_ETCD_NODES="ignored",
+            AGENTOS_CERT_CA="",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "http://etcd-fallback:2379")
+
+        result = self._run(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS="",
+            ETCD_ENDPOINT="",
+            FAKE_ETCD_NODES="etcd-a etcd-b",
+            AGENTOS_CERT_CA="",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "http://etcd-a:32379\nhttp://etcd-b:32379",
+        )
+
+    def test_meta_etcd_endpoints_reject_scheme_mismatch(self):
+        result = self._run_strict(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS="https://etcd-a:2379",
+            ETCD_ENDPOINT="",
+            AGENTOS_CERT_CA="",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match http mode", result.stderr)
+
+        result = self._run_strict(
+            "_afs_load_config; _afs_meta_etcd_endpoints",
+            AFS_META_ETCD_ENDPOINTS="http://etcd-a:2379",
+            ETCD_ENDPOINT="",
+            AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
+            AGENTOS_CERT_INTERNAL_CERT="/run/agentos/certs/internal/server.crt",
+            AGENTOS_CERT_INTERNAL_KEY="/run/agentos/certs/internal/server.key",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match https mode", result.stderr)
+
+    def test_tls_material_paths_are_all_or_none(self):
+        result = self._run(
+            "_afs_load_config\n_afs_require_tls_material\n",
+            BIND_IP=CLUSTER_MASTER_IP,
+            FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+            AGENTOS_CERT_CA="",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        result = self._run(
+            "_afs_load_config\n_afs_require_tls_material\n",
+            BIND_IP=CLUSTER_MASTER_IP,
+            FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+            AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
+            AGENTOS_CERT_INTERNAL_CERT="",
+            AGENTOS_CERT_INTERNAL_KEY="",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("all AGENTOS_CERT_*", result.stderr)
+
+        result = self._run(
+            "_afs_load_config\n_afs_require_tls_material\n",
+            BIND_IP=CLUSTER_MASTER_IP,
+            FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+            AGENTOS_CERT_CA="/missing/afs-ca.crt",
+            AGENTOS_CERT_INTERNAL_CERT="/missing/afs-server.crt",
+            AGENTOS_CERT_INTERNAL_KEY="/missing/afs-server.key",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/missing/afs-ca.crt", result.stderr)
+
+    def test_tls_mode_loads_material_env_for_standalone_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            runtime = root / "runtime"
+            etc.mkdir()
+            runtime.mkdir()
+            ca = root / "ca.crt"
+            cert = root / "server.crt"
+            key = root / "server.key"
+            for path in (ca, cert, key):
+                path.write_text("fixture", encoding="utf-8")
+            (runtime / "material.env").write_text(
+                f'AGENTOS_CERT_CA="{_posix(ca)}"\n'
+                f'AGENTOS_CERT_INTERNAL_CERT="{_posix(cert)}"\n'
+                f'AGENTOS_CERT_INTERNAL_KEY="{_posix(key)}"\n',
+                encoding="utf-8",
+            )
+            result = self._run(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'printf "%s|%s|%s\\n" '
+                '"${AGENTOS_CERT_CA}" "${AGENTOS_CERT_INTERNAL_CERT}" '
+                '"${AGENTOS_CERT_INTERNAL_KEY}"\n',
+                AFS_ETC_DIR=etc,
+                AGENTOS_CERT_RUNTIME_DIR=runtime,
+                AGENTOS_CERT_CA="",
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.strip(),
+                f"{_posix(ca)}|{_posix(cert)}|{_posix(key)}",
+            )
+
+    def test_tls_mode_missing_runtime_material_keeps_existing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            runtime = root / "runtime"
+            etc.mkdir()
+            runtime.mkdir()
+            meta = etc / "meta.toml"
+            original = 'auth_mode = "mtls"\n'
+            meta.write_text(original, encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'echo "REACHED_AFTER_TLS"\n',
+                AFS_ETC_DIR=etc,
+                AGENTOS_CERT_RUNTIME_DIR=runtime,
+                AGENTOS_CERT_CA="",
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("runtime certificate material is missing", result.stderr)
+            self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+            self.assertEqual(meta.read_text(encoding="utf-8"), original)
+
+    def test_tls_mode_empty_material_env_keeps_existing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            runtime = root / "runtime"
+            etc.mkdir()
+            runtime.mkdir()
+            meta = etc / "meta.toml"
+            original = 'auth_mode = "mtls"\n'
+            meta.write_text(original, encoding="utf-8")
+            (runtime / "material.env").write_text("", encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'echo "REACHED_AFTER_TLS"\n',
+                AFS_ETC_DIR=etc,
+                AGENTOS_CERT_RUNTIME_DIR=runtime,
+                AGENTOS_CERT_CA="",
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not define complete AFS certificate paths", result.stderr)
+            self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+            self.assertEqual(meta.read_text(encoding="utf-8"), original)
+
+    def test_tls_mode_material_env_without_afs_paths_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "runtime"
+            runtime.mkdir()
+            (runtime / "material.env").write_text("UNRELATED=value\n", encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'echo "REACHED_AFTER_TLS"\n',
+                AGENTOS_CERT_RUNTIME_DIR=runtime,
+                AGENTOS_CERT_CA="",
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not define complete AFS certificate paths", result.stderr)
+            self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+
+    def test_install_and_up_do_not_rewrite_toml_for_empty_material_env(self):
+        for command in ("install", "up"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                etc = root / "etc"
+                runtime = root / "runtime"
+                etc.mkdir()
+                runtime.mkdir()
+                meta = etc / "meta.toml"
+                node = etc / "node.toml"
+                meta.write_text('auth_mode = "mtls"\n', encoding="utf-8")
+                node.write_text('auth_mode = "mtls"\n', encoding="utf-8")
+                (runtime / "material.env").write_text("", encoding="utf-8")
+                result = self._run_strict(
+                    "_afs_load_config\n"
+                    "AFS_ENABLED=yes\n"
+                    f"afs_do_{command}\n",
+                    AFS_ETC_DIR=etc,
+                    AGENTOS_CERT_RUNTIME_DIR=runtime,
+                    AGENTOS_CERT_CA="",
+                    AGENTOS_CERT_INTERNAL_CERT="",
+                    AGENTOS_CERT_INTERNAL_KEY="",
+                    FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(meta.read_text(encoding="utf-8"), 'auth_mode = "mtls"\n')
+                self.assertEqual(node.read_text(encoding="utf-8"), 'auth_mode = "mtls"\n')
+
+    def test_tls_mode_partial_environment_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = Path(tmp) / "ca.crt"
+            ca.write_text("fixture", encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'echo "REACHED_AFTER_TLS"\n',
+                AFS_ETC_DIR=Path(tmp) / "etc",
+                AGENTOS_CERT_CA=ca,
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("all AGENTOS_CERT_*", result.stderr)
+            self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+
+    def test_tls_mode_config_parse_error_never_falls_back_to_plain(self):
+        result = self._run_strict(
+            "_afs_load_config\n"
+            "_afs_resolve_tls_mode\n"
+            'echo "REACHED_AFTER_TLS"\n',
+            FAKE_SECURITY_CERTIFICATE_PATH_ERROR="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot read security.certificate_path", result.stderr)
+        self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "read permission denial requires POSIX mode bits and a non-root user",
+    )
+    def test_tls_mode_unreadable_material_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = Path(tmp) / "ca.crt"
+            cert = Path(tmp) / "server.crt"
+            key = Path(tmp) / "server.key"
+            for path in (ca, cert, key):
+                path.write_text("fixture", encoding="utf-8")
+            key.chmod(0)
+            result = self._run_strict(
+                "_afs_load_config\n"
+                "_afs_resolve_tls_mode\n"
+                'echo "REACHED_AFTER_TLS"\n',
+                AFS_ETC_DIR=Path(tmp) / "etc",
+                AGENTOS_CERT_CA=ca,
+                AGENTOS_CERT_INTERNAL_CERT=cert,
+                AGENTOS_CERT_INTERNAL_KEY=key,
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AGENTOS_CERT_INTERNAL_KEY is not a readable file", result.stderr)
+            self.assertNotIn("REACHED_AFTER_TLS", result.stdout)
+
+    def test_empty_certificate_path_clears_stale_tls_material(self):
+        result = self._run(
+            "_afs_load_config\n"
+            "_afs_resolve_tls_mode\n"
+            'printf "%s|%s|%s\\n" "${AGENTOS_CERT_CA:-}" '
+            '"${AGENTOS_CERT_INTERNAL_CERT:-}" '
+            '"${AGENTOS_CERT_INTERNAL_KEY:-}"\n',
+            AGENTOS_CERT_CA="/stale/ca.crt",
+            AGENTOS_CERT_INTERNAL_CERT="/stale/server.crt",
+            AGENTOS_CERT_INTERNAL_KEY="/stale/server.key",
+            FAKE_SECURITY_CERTIFICATE_PATH="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "||")
+
+    def test_restart_checks_tls_before_stopping_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            runtime = root / "runtime"
+            marker = root / "calls"
+            etc.mkdir()
+            runtime.mkdir()
+            (etc / "node.toml").write_text('auth_mode = "mtls"\n', encoding="utf-8")
+            (runtime / "material.env").write_text("", encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                'afs_do_down() { echo down >> "${CALL_MARKER}"; }\n'
+                'afs_do_up() { echo up >> "${CALL_MARKER}"; }\n'
+                "afs_do_restart\n",
+                AFS_ETC_DIR=etc,
+                AGENTOS_CERT_RUNTIME_DIR=runtime,
+                AGENTOS_CERT_CA="",
+                AGENTOS_CERT_INTERNAL_CERT="",
+                AGENTOS_CERT_INTERNAL_KEY="",
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+                CALL_MARKER=marker,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(marker.exists(), "restart must not stop services before TLS preflight")
+
+    def test_restart_rejects_invalid_candidate_configs_before_stopping_services(self):
+        for failing_role, reason in (
+            ("meta", "invalid PEM"),
+            ("node", "certificate and private key do not match"),
+        ):
+            with self.subTest(role=failing_role, reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bin_dir = root / "bin"
+                etc = root / "etc"
+                templates = root / "templates"
+                marker = root / "calls"
+                bin_dir.mkdir()
+                etc.mkdir()
+                templates.mkdir()
+                (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+                (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+                meta = etc / "meta.toml"
+                node = etc / "node.toml"
+                meta_original = 'auth_mode = "plain"\nid = "meta"\n'
+                node_original = 'auth_mode = "plain"\nid = "node"\n'
+                meta.write_text(meta_original, encoding="utf-8")
+                node.write_text(node_original, encoding="utf-8")
+                for role in ("meta", "node"):
+                    binary = bin_dir / f"afs-{role}"
+                    if role == failing_role:
+                        body = f'#!/bin/sh\necho "{reason}" >&2\nexit 1\n'
+                    else:
+                        body = "#!/bin/sh\nexit 0\n"
+                    binary.write_text(body, encoding="utf-8")
+                    binary.chmod(0o755)
+                result = self._run_strict(
+                    "_afs_load_config\n"
+                    'afs_do_down() { echo down >> "${CALL_MARKER}"; }\n'
+                    'afs_do_up() { echo up >> "${CALL_MARKER}"; }\n'
+                    "afs_do_restart\n",
+                    AFS_ROOT=root,
+                    AFS_ETC_DIR=etc,
+                    AFS_TEMPLATE_DIR=templates,
+                    BIND_IP=CLUSTER_MASTER_IP,
+                    FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                    FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                    FAKE_SECURITY_CERTIFICATE_PATH="",
+                    CALL_MARKER=marker,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(marker.exists(), "restart must validate installed configs before stopping services")
+                self.assertEqual(meta.read_text(encoding="utf-8"), meta_original)
+                self.assertEqual(node.read_text(encoding="utf-8"), node_original)
+
+    def test_restart_rejects_new_etcd_scheme_before_stopping_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            etc = root / "etc"
+            templates = root / "templates"
+            marker = root / "calls"
+            for directory in (bin_dir, etc, templates):
+                directory.mkdir()
+            (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+            (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+            meta = etc / "meta.toml"
+            node = etc / "node.toml"
+            meta_original = 'auth_mode = "plain"\n'
+            node_original = 'auth_mode = "plain"\n'
+            meta.write_text(meta_original, encoding="utf-8")
+            node.write_text(node_original, encoding="utf-8")
+            for role in ("meta", "node"):
+                binary = bin_dir / f"afs-{role}"
+                binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                binary.chmod(0o755)
+            result = self._run_strict(
+                "_afs_load_config\n"
+                'afs_do_down() { echo down >> "${CALL_MARKER}"; }\n'
+                'afs_do_up() { echo up >> "${CALL_MARKER}"; }\n'
+                "afs_do_restart\n",
+                AFS_ROOT=root,
+                AFS_ETC_DIR=etc,
+                AFS_TEMPLATE_DIR=templates,
+                AFS_META_ETCD_ENDPOINTS="https://etcd-a:2379",
+                BIND_IP=CLUSTER_MASTER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                FAKE_SECURITY_CERTIFICATE_PATH="",
+                CALL_MARKER=marker,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match http mode", result.stderr)
+            self.assertFalse(marker.exists(), "restart must not stop services for invalid candidate config")
+            self.assertEqual(meta.read_text(encoding="utf-8"), meta_original)
+            self.assertEqual(node.read_text(encoding="utf-8"), node_original)
+
+    def test_restart_preflight_validates_candidates_without_stopping_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            etc = root / "etc"
+            templates = root / "templates"
+            marker = root / "calls"
+            for directory in (bin_dir, etc, templates):
+                directory.mkdir()
+            (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+            (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+            meta = etc / "meta.toml"
+            node = etc / "node.toml"
+            meta.write_text('id = "installed-meta"\n', encoding="utf-8")
+            node.write_text('id = "installed-node"\n', encoding="utf-8")
+            for role in ("meta", "node"):
+                binary = bin_dir / f"afs-{role}"
+                binary.write_text(
+                    f'#!/bin/sh\necho "validate-{role}" >> "$CALL_MARKER"\n',
+                    encoding="utf-8",
+                )
+                binary.chmod(0o755)
+            result = self._run_strict(
+                "_afs_load_config\n"
+                'afs_do_down() { echo down >> "${CALL_MARKER}"; }\n'
+                'afs_do_up() { echo up >> "${CALL_MARKER}"; }\n'
+                "afs_do_restart --preflight\n",
+                AFS_ROOT=root,
+                AFS_ETC_DIR=etc,
+                AFS_TEMPLATE_DIR=templates,
+                BIND_IP=CLUSTER_MASTER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                FAKE_SECURITY_CERTIFICATE_PATH="",
+                CALL_MARKER=marker,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), [
+                "validate-meta",
+                "validate-node",
+            ])
+            self.assertEqual(meta.read_text(encoding="utf-8"), 'id = "installed-meta"\n')
+            self.assertEqual(node.read_text(encoding="utf-8"), 'id = "installed-node"\n')
+            self.assertFalse(list(etc.glob(".restart.*")))
+
+    def test_restart_validates_candidate_configs_before_stopping_and_installs_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            etc = root / "etc"
+            templates = root / "templates"
+            marker = root / "calls"
+            for directory in (bin_dir, etc, templates):
+                directory.mkdir()
+            (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+            (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+            unit_dir = root / "units"
+            unit_dir.mkdir()
+            node_unit = unit_dir / "agentos-afs-node.service"
+            meta_unit = unit_dir / "agentos-afs-meta.service"
+            node_unit.write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+            prepare_outlets = root / "prepare-outlets.sh"
+            prepare_outlets.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            meta = etc / "meta.toml"
+            node = etc / "node.toml"
+            meta.write_text('id = "old-meta"\n', encoding="utf-8")
+            node.write_text('id = "old-node"\n', encoding="utf-8")
+            for role in ("meta", "node"):
+                binary = bin_dir / f"afs-{role}"
+                binary.write_text(
+                    f'#!/bin/sh\necho "validate-{role}" >> "$CALL_MARKER"\n',
+                    encoding="utf-8",
+                )
+                binary.chmod(0o755)
+            result = self._run_strict(
+                "_afs_load_config\n"
+                f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
+                f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
+                'AFS_LOG_DIR=""\n'
+                "_afs_should_use_systemd() { return 0; }\n"
+                f'_afs_prepare_outlets_path() {{ echo "{_posix(prepare_outlets)}"; }}\n'
+                "_afs_install_prepare_outlets() { :; }\n"
+                "_afs_ensure_nfs_server() { :; }\n"
+                "_afs_check_outlets() { :; }\n"
+                "_afs_wait_http() { echo http >> \"${CALL_MARKER}\"; return 0; }\n"
+                "_afs_check_ownerfs_mount() { :; }\n"
+                'systemctl() {\n'
+                '  case "$1 ${2:-} ${3:-}" in\n'
+                '    "is-active --quiet agentos-afs-meta.service"|"is-active --quiet agentos-afs-node.service") return 1 ;;\n'
+                '    "enable --now agentos-afs-meta.service"|"enable --now agentos-afs-node.service") echo "systemctl-start:${3}" >> "${CALL_MARKER}" ;;\n'
+                '  esac\n'
+                '  return 0\n'
+                '}\n'
+                'sleep() { :; }\n'
+                'afs_do_down() { echo down >> "${CALL_MARKER}"; echo corrupt > "${AFS_TEMPLATE_DIR}/node.toml"; }\n'
+                "afs_do_restart\n",
+                AFS_ROOT=root,
+                AFS_ETC_DIR=etc,
+                AFS_TEMPLATE_DIR=templates,
+                BIND_IP=CLUSTER_MASTER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                FAKE_SECURITY_CERTIFICATE_PATH="",
+                AFS_WORKSPACE_API_ENABLED="no",
+                CALL_MARKER=marker,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), [
+                "validate-meta",
+                "validate-node",
+                "down",
+                "systemctl-start:agentos-afs-meta.service",
+                "http",
+                "systemctl-start:agentos-afs-node.service",
+                "http",
+            ])
+            self.assertNotEqual(meta.read_text(encoding="utf-8"), 'id = "old-meta"\n')
+            self.assertNotEqual(node.read_text(encoding="utf-8"), 'id = "old-node"\n')
+            self.assertFalse(list(etc.glob(".restart.*")))
+
+    def test_status_uses_cluster_interface_selection_without_default_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "route_lookups"
+            result = self._run(
+                "_afs_load_config\n"
+                "_afs_should_use_systemd() { return 0; }\n"
+                "_afs_ownerfs_mount_ok() { return 1; }\n"
+                "_afs_wait_http() { return 0; }\n"
+                'hostname() { [ "$1" = "-I" ] && echo "${LOCAL_IPS}" || return 1; }\n'
+                'ip() { echo "$*" >> "${CALL_MARKER}"; return 2; }\n'
+                'systemctl() {\n'
+                '  case "$1 ${2:-} ${3:-}" in\n'
+                '    list-unit-files*) printf "%s\\n%s\\n" "agentos-afs-meta.service enabled" "agentos-afs-node.service enabled" ;;\n'
+                '    "is-active --quiet agentos-afs-meta.service") return 1 ;;\n'
+                '    "is-active --quiet agentos-afs-node.service"|"is-active --quiet agentos-afs-node") return 0 ;;\n'
+                '  esac\n'
+                '  return 0\n'
+                '}\n'
+                "afs_do_status; echo rc=$?\n",
+                BIND_IP="",
+                FAKE_SELECTED_IP=CLUSTER_MASTER_IP,
+                FAKE_IS_MASTER="1",
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=CLUSTER_MASTER_IP,
+                LOCAL_IPS=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                CALL_MARKER=marker,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("afs|afs-meta|stopped|-", result.stdout)
+            self.assertIn("afs|afs-node|running|/health ok", result.stdout)
+            self.assertIn("rc=1", result.stdout)
+            self.assertFalse(marker.exists(), "status must select the configured cluster address, not a default-route source")
+
+    def test_restart_is_noop_when_afs_is_disabled(self):
+        result = self._run_strict(
+            "_afs_load_config\n"
+            "afs_do_restart\n"
+            'echo "AFS_DISABLED_RESTART_OK"\n',
+            AFS_ENABLED="no",
+            AFS_ROOT="/nonexistent-afs-root",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("AFS_DISABLED_RESTART_OK", result.stdout)
+
     def test_egress_publish_wait_defaults_to_10s(self):
         """egress 发布等待默认 10s，三处等待共用同一取值。"""
         result = self._run('_afs_load_config; echo "${AFS_EGRESS_PUBLISH_WAIT}"')
@@ -332,11 +1089,6 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("fsid=0", result.stderr)
 
-
-    def test_tls_days_nonpositive_rejected(self):
-        result = self._run("_afs_load_config", AFS_TLS_DAYS="0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("AFS_TLS_DAYS", result.stderr)
 
     def test_invalid_load_balance_rejected(self):
         result = self._run("_afs_load_config", AFS_MKDIR_LOAD_BALANCE="on")
@@ -382,36 +1134,6 @@ class AfsDeployHelpersTest(unittest.TestCase):
             result = self._run(f'_afs_toml_set "{_posix(toml)}" fs "\\"ownerfs\\""; cat "{_posix(toml)}"')
             self.assertEqual(result.stdout.splitlines(), ["fsid = 11", 'fs = "ownerfs"'])
 
-    def test_toml_set_certs_rebuilds_existing_section(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            toml = Path(tmp) / "x.toml"
-            toml.write_text(
-                '[trusted_node_certs]\nnode-stale-example = "/stale/example.pem"\n[tls]\nca = "x"\n',
-                encoding="utf-8",
-            )
-            entries = 'node-id-from-adx = "/tls/node-id-from-adx.pem"'
-            # entries 内含双引号，bash 侧必须用单引号包裹
-            result = self._run(
-                f"_afs_toml_set_certs \"{_posix(toml)}\" '{entries}'; cat \"{_posix(toml)}\""
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            lines = result.stdout.splitlines()
-            self.assertIn("[trusted_node_certs]", lines)
-            self.assertIn(entries, lines)
-            self.assertNotIn('node-stale-example = "/stale/example.pem"', lines)
-            self.assertIn("[tls]", lines)
-            # 新段必须仍在 [tls] 之前（段顺序保持）
-            self.assertLess(lines.index("[trusted_node_certs]"), lines.index("[tls]"))
-
-    def test_toml_set_certs_appends_when_absent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            toml = Path(tmp) / "x.toml"
-            toml.write_text("foo = 1\n", encoding="utf-8")
-            result = self._run(
-                f'_afs_toml_set_certs "{_posix(toml)}" "node-a = \\"/p.pem\\""; cat "{_posix(toml)}"'
-            )
-            self.assertIn("[trusted_node_certs]", result.stdout)
-
     # ===== 模板定位 =====
     def test_template_path_prefers_afs_template_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,7 +1175,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
     # ===== node id 解析（R-3） =====
     def test_node_id_prefers_afs_node_id(self):
         result = self._run(
-            '_afs_resolve_node_id; echo "${AFS_NODE_ID}"',
+            '_afs_load_config\n_afs_resolve_node_id; echo "${AFS_NODE_ID}"',
             AFS_NODE_ID="node-a",
             ADX_NODE_ID="node-a",
         )
@@ -461,12 +1183,15 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "node-a")
 
     def test_node_id_falls_back_to_adx(self):
-        result = self._run('_afs_resolve_node_id; echo "${AFS_NODE_ID}"', ADX_NODE_ID="node-id-from-adx")
+        result = self._run(
+            '_afs_load_config\n_afs_resolve_node_id; echo "${AFS_NODE_ID}"',
+            ADX_NODE_ID="node-id-from-adx",
+        )
         self.assertEqual(result.stdout.strip(), "node-id-from-adx")
 
     def test_node_id_mismatch_fails(self):
         result = self._run(
-            '_afs_resolve_node_id',
+            '_afs_load_config\n_afs_resolve_node_id',
             AFS_NODE_ID="node-a",
             ADX_NODE_ID="node-b",
         )
@@ -474,9 +1199,84 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertIn("node_id", result.stderr)
 
     def test_node_id_rejects_unsafe_characters(self):
-        result = self._run("_afs_resolve_node_id", AFS_NODE_ID="node a/b")
+        result = self._run("_afs_load_config\n_afs_resolve_node_id", AFS_NODE_ID="node a/b")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Invalid AFS node id", result.stderr)
+
+    def test_node_id_rejects_wildcard_bind_ip(self):
+        result = self._run_strict(
+            "_afs_load_config\n_afs_resolve_node_id\n",
+            BIND_IP=UNSPECIFIED_IP,
+            FAKE_VALIDATE_SELECTED_IP="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot select this node's IP", result.stderr)
+
+    def test_master_ip_rejects_wildcard_and_non_cluster_address(self):
+        for candidate in (UNSPECIFIED_IP, LOOPBACK, "localhost", OTHER_IP):
+            with self.subTest(candidate=candidate):
+                result = self._run_strict(
+                    "_afs_load_config\n"
+                    "_afs_resolve_node_id\n"
+                    "_afs_master_ip\n",
+                    BIND_IP=CLUSTER_MASTER_IP,
+                    FAKE_MASTER_IP=candidate,
+                    FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("AFS Meta address", result.stderr)
+
+    def test_cluster_nodes_reject_loopback_wildcard_ipv6_and_duplicates(self):
+        cases = (
+            f"{CLUSTER_MASTER_IP} {LOOPBACK}",
+            f"{CLUSTER_MASTER_IP} {UNSPECIFIED_IP}",
+            f"{CLUSTER_MASTER_IP} localhost",
+            f"{CLUSTER_MASTER_IP} ::1",
+            f"{CLUSTER_MASTER_IP} {CLUSTER_MASTER_IP}",
+        )
+        for nodes in cases:
+            with self.subTest(nodes=nodes):
+                result = self._run_strict(
+                    "_afs_load_config\n_afs_cluster_nodes\n",
+                    FAKE_CLUSTER_NODES=nodes,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("AFS cluster_nodes", result.stderr)
+
+    def test_invalid_cluster_nodes_do_not_render_truncated_configs_or_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            templates = root / "templates"
+            exports = root / "afs-ownerfs.exports"
+            etc.mkdir()
+            templates.mkdir()
+            (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+            (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config\n"
+                f'AFS_TEMPLATE_DIR="{_posix(templates)}"\n'
+                f'AFS_ETC_DIR="{_posix(etc)}"\n'
+                f'_AFS_EXPORTS_FILE="{_posix(exports)}"\n'
+                "if _afs_render_meta_toml; then echo META_RENDERED; else echo META_REJECTED; fi\n"
+                "if _afs_render_node_toml; then echo NODE_RENDERED; else echo NODE_REJECTED; fi\n"
+                "if _afs_render_nfs_export; then echo EXPORT_RENDERED; else echo EXPORT_REJECTED; fi\n",
+                BIND_IP=CLUSTER_MASTER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {LOOPBACK}",
+                AFS_OWNERFS_DATA_DIR=EXPORT_SRC,
+                AFS_OUTLET_USERS_ROOT=EXPORT_SRC,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("META_REJECTED", result.stdout)
+            self.assertIn("NODE_REJECTED", result.stdout)
+            self.assertIn("EXPORT_REJECTED", result.stdout)
+            self.assertNotIn("META_RENDERED", result.stdout)
+            self.assertNotIn("NODE_RENDERED", result.stdout)
+            self.assertNotIn("EXPORT_RENDERED", result.stdout)
+            self.assertFalse((etc / "meta.toml").exists())
+            self.assertFalse((etc / "node.toml").exists())
+            self.assertFalse(exports.exists())
 
     # ===== 旧方案数据根推导 =====
 
@@ -715,8 +1515,6 @@ class AfsDeployHelpersTest(unittest.TestCase):
             result = self._run(
                 "_afs_load_config\n"
                 f'AFS_ROOT="{_posix(Path(tmp) / "afs-root")}"\n'
-                # _AFS_WAIT_READY 在 _afs_load_config 内按默认 AFS_ROOT 计算，改根后须同步
-                '_AFS_WAIT_READY="${AFS_ROOT}/bin/afs-wait-ready.sh"\n'
                 f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
                 f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
                 "_afs_resolve_node_id\n"
@@ -727,27 +1525,20 @@ class AfsDeployHelpersTest(unittest.TestCase):
             node_text = node_unit.read_text(encoding="utf-8")
             meta_text = meta_unit.read_text(encoding="utf-8")
             self.assertIn("ExecStartPre=", node_text)
-            self.assertIn(f"afs-wait-ready.sh http://{LOOPBACK}:7401/health 60", node_text)
+            self.assertNotIn("afs-wait-ready.sh http://", node_text)
             self.assertIn("ExecStart=", node_text)
             self.assertIn("afs-node --config /etc/agentos/afs/node.toml", node_text)
             self.assertIn("Restart=on-failure", node_text)
-            # node unit 排在 meta 之后（systemd 只保顺序不保就绪，就绪由 ExecStartPre 门禁保证）
+            # systemd 保启动顺序；Meta 就绪由 Node 的 mTLS 注册重试判断。
             self.assertIn("After=network-online.target agentos-afs-meta.service", node_text)
             self.assertIn("afs-meta --config /etc/agentos/afs/meta.toml", meta_text)
-            # wait-ready 助手脚本落盘且可执行
-            wait_ready = Path(tmp) / "afs-root" / "bin" / "afs-wait-ready.sh"
-            self.assertTrue(wait_ready.is_file())
-            self.assertTrue(os.access(wait_ready, os.X_OK))
             # prepare-outlets 脚本落盘且可执行（node unit 的第一条 ExecStartPre）
             prepare = Path(tmp) / "afs-root" / "bin" / "afs-prepare-outlets.sh"
             self.assertTrue(prepare.is_file())
             self.assertTrue(os.access(prepare, os.X_OK))
 
-    def test_render_units_prepare_outlets_runs_before_meta_gate(self):
-        """顺序是 ISSUE-01 的核心契约：本地挂载面必须在 meta 门禁之前。
-
-        反过来的话 meta 不可达时 mount 会被整段跳过，egress 退化成裸 ext4 目录。
-        """
+    def test_render_units_only_runs_local_mount_preparation(self):
+        """节点启动前不访问远端 HTTP，仅准备本地挂载面。"""
         with tempfile.TemporaryDirectory() as tmp:
             unit_dir = Path(tmp) / "units"
             unit_dir.mkdir()
@@ -756,7 +1547,6 @@ class AfsDeployHelpersTest(unittest.TestCase):
             result = self._run(
                 "_afs_load_config\n"
                 f'AFS_ROOT="{_posix(Path(tmp) / "afs-root")}"\n'
-                '_AFS_WAIT_READY="${AFS_ROOT}/bin/afs-wait-ready.sh"\n'
                 f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
                 f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
                 "_afs_resolve_node_id\n"
@@ -766,12 +1556,8 @@ class AfsDeployHelpersTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             node_text = node_unit.read_text(encoding="utf-8")
             pre_lines = [ln for ln in node_text.splitlines() if ln.startswith("ExecStartPre=")]
-            self.assertGreaterEqual(len(pre_lines), 2)
-            self.assertIn("afs-prepare-outlets.sh", pre_lines[0],
-                          "prepare-outlets 必须是第一条 ExecStartPre")
-            self.assertIn("afs-wait-ready.sh", pre_lines[1],
-                          "meta 门禁必须排在挂载面之后")
-            # 两条都必须是硬失败（无 "-" 前缀）：任一被跳过都会造成静默降级
+            self.assertEqual(len(pre_lines), 1)
+            self.assertIn("afs-prepare-outlets.sh", pre_lines[0])
             for line in pre_lines:
                 self.assertNotIn("ExecStartPre=-", line,
                                  f"ExecStartPre 不得用 '-' 前缀（会静默跳过）: {line}")
@@ -788,7 +1574,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
         # 不得再有内联的 tmpfs 挂载 heredoc
         self.assertNotIn("grep -qx tmpfs || /bin/mount -t tmpfs", text)
 
-    def test_render_units_worker_skips_meta_unit(self):
+    def test_render_units_worker_skips_meta_unit_and_remote_health(self):
         with tempfile.TemporaryDirectory() as tmp:
             unit_dir = Path(tmp) / "units"
             unit_dir.mkdir()
@@ -808,13 +1594,72 @@ class AfsDeployHelpersTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(meta_unit.exists())
-            # worker 的 readiness 探测应指向 master 节点而非本机回环
             node_text = (unit_dir / "agentos-afs-node.service").read_text(encoding="utf-8")
-            self.assertIn(f"afs-wait-ready.sh http://{NODE_MASTER}:7401/health 60", node_text)
+            self.assertNotIn("afs-wait-ready.sh http://", node_text)
+            self.assertIn("afs-prepare-outlets.sh", node_text)
             # worker 不跑 meta，不该留下一个永远为空的 afs-meta.log（会误导排查）
             self.assertTrue((log_dir / "afs-node.log").is_file())
             self.assertFalse((log_dir / "afs-meta.log").exists(),
                              "worker 上不应预建 afs-meta.log")
+
+    def test_only_first_master_owns_meta_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unit_dir = root / "units"
+            unit_dir.mkdir()
+            etc_dir = root / "etc"
+            etc_dir.mkdir()
+            node_unit = unit_dir / "agentos-afs-node.service"
+            meta_unit = unit_dir / "agentos-afs-meta.service"
+            result = self._run(
+                "_afs_load_config\n"
+                f'AFS_ROOT="{_posix(root / "afs-root")}"\n'
+                f'AFS_ETC_DIR="{_posix(etc_dir)}"\n'
+                f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
+                f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
+                "_afs_resolve_node_id\n"
+                + self._SYSTEMD_STUB
+                + "if _afs_is_meta_owner; then _afs_render_meta_toml; fi\n"
+                + "_afs_render_units\n",
+                FAKE_IS_MASTER="1",
+                BIND_IP=CLUSTER_WORKER_IP,
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(node_unit.is_file())
+            self.assertFalse(meta_unit.exists(), "only master_nodes[0] may own AFS Meta")
+            self.assertFalse((etc_dir / "meta.toml").exists(),
+                             "secondary master must not render meta.toml")
+
+    def test_non_meta_owner_removes_stale_meta_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unit_dir = root / "units"
+            unit_dir.mkdir()
+            meta_unit = unit_dir / "agentos-afs-meta.service"
+            meta_unit.write_text("[Unit]\nDescription=stale meta\n", encoding="utf-8")
+            marker = root / "systemctl.calls"
+            result = self._run(
+                "_afs_load_config\n"
+                f'AFS_ROOT="{_posix(root / "afs-root")}"\n'
+                f'AFS_LOG_DIR=""\n'
+                f'_AFS_UNIT_NODE="{_posix(unit_dir / "agentos-afs-node.service")}"\n'
+                f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
+                "_afs_resolve_node_id\n"
+                'systemctl() { echo "$*" >> "${CALL_MARKER}"; return 0; }\n'
+                "_afs_render_units\n",
+                BIND_IP=CLUSTER_WORKER_IP,
+                FAKE_IS_MASTER="1",
+                FAKE_MASTER_IP=CLUSTER_MASTER_IP,
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                CALL_MARKER=marker,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = marker.read_text(encoding="utf-8")
+            self.assertIn("disable --now agentos-afs-meta.service", calls)
+            self.assertIn("daemon-reload", calls)
+            self.assertFalse(meta_unit.exists())
 
     def test_unit_fingerprint_detects_change(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1180,6 +2025,32 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertIn("_afs_export_active", body,
                       "必须校验导出是否真的生效，而不是只看 nfsd 线程")
 
+    def test_render_nfs_export_limits_clients_to_cluster_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exports = Path(tmp) / "afs-ownerfs.exports"
+            result = self._run(
+                "_afs_load_config\n"
+                f'_AFS_EXPORTS_FILE="{_posix(exports)}"\n'
+                'exportfs() { [ "$1" = "-v" ] && echo "${EXPORT_SRC}"; }\n'
+                "_afs_render_nfs_export\n",
+                AFS_OWNERFS_DATA_DIR=EXPORT_SRC,
+                AFS_OUTLET_USERS_ROOT=EXPORT_SRC,
+                AFS_NFS_EXPORT_FSID="11",
+                FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                EXPORT_SRC=EXPORT_SRC,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = [
+                line for line in exports.read_text(encoding="utf-8").splitlines()
+                if line and not line.startswith("#")
+            ]
+            self.assertEqual(lines, [
+                f"{EXPORT_SRC} "
+                f"{CLUSTER_MASTER_IP}(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=11) "
+                f"{CLUSTER_WORKER_IP}(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=11)"
+            ])
+            self.assertNotIn("*", lines[0])
+
     def test_export_active_checks_ownerfs_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(
@@ -1421,37 +2292,6 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertIn("autofs|autofs4) break", body,
                       "autofs 是合法挂载，必须保留")
 
-    def test_bootstrap_cluster_tls_passes_explicit_config_path(self):
-        """证书编排必须显式指定 --config，不能依赖 config.py 的默认路径。
-
-        config.py 的默认路径是 ~/.agentos/deploy/config.yaml（DEFAULT_CONFIG_PATH），
-        那是 agentos.sh 在 install 时对 deploy 目录做的**持久化副本**，新解包环境里
-        还不存在。而 _afs_bootstrap_cluster_tls 在 install 早期就跑（早于持久化），
-        走默认路径会拿到 "Config file not found"，被 `2>/dev/null` 吞掉后
-        nodes_str 为空 → 整个证书自动编排**静默跳过**：install 正常返回、无告警，
-        只在后面抱怨缺对端证书，极难定位。
-
-        用户实际编辑的是 ${SCRIPT_DIR}/config.yaml（主流程也读同一份），
-        所以这里必须传 --config 对齐，做到"只改一处配置"。
-        """
-        text = MODULE_SH.read_text(encoding="utf-8")
-        start = text.index("_afs_bootstrap_cluster_tls() {")
-        end = text.index("\n}", start)
-        body = text[start:end]
-
-        # 必须构造 --config 参数
-        self.assertIn("--config", body, "必须显式传 --config")
-        self.assertIn('"${SCRIPT_DIR}/config.yaml"', body,
-                      "应指向部署目录下的 config.yaml（用户编辑的那份）")
-        # 每一处 config.py 调用都必须带上 cfg_arg，不能有一个漏掉
-        for line in body.splitlines():
-            if "config.py" in line and "python3" in line:
-                self.assertIn("cfg_arg", line,
-                              f"config.py 调用缺 --config: {line.strip()}")
-        # 不能直接裸调（旧实现）
-        self.assertNotIn('python3 "${config_py}" cluster-nodes', body,
-                         "不得裸调 cluster-nodes，会走 ~/.agentos 默认路径")
-
     def test_down_unmounts_before_stopping_services(self):
         """顺序契约：先解除挂载占用，再 systemctl stop。
 
@@ -1496,6 +2336,48 @@ class AfsDeployHelpersTest(unittest.TestCase):
         for fn in ("afs_up()", "afs_down()", "afs_install()", "afs_uninstall()",
                    "afs_status()", "afs-migrate()"):
             self.assertIn(fn, text)
+
+    def test_afs_install_prepares_certificates_before_rendering(self):
+        text = MODULE_SH.read_text(encoding="utf-8")
+        body = text[text.index("afs_install() {"):]
+        body = body[:body.index("\n}", body.index('_afs_run install')) + 2]
+        prepare_node = body.index("_prepare_node_config")
+        prepare_certs = body.index("_prepare_security_certs")
+        render = body.index('_afs_run install')
+        self.assertLess(prepare_node, prepare_certs)
+        self.assertLess(prepare_certs, render)
+
+    def test_wait_http_fails_without_probe_client(self):
+        result = self._run(
+            "command() { "
+            'case "$1:$2" in -v:curl|-v:wget) return 1 ;; esac; '
+            'builtin command "$@"; }\n'
+            '_afs_wait_http "http://127.0.0.1:1/health" 1\n'
+            'echo "rc=$?"\n'
+        )
+        self.assertIn("neither is installed", result.stderr)
+        self.assertIn("rc=1", result.stdout)
+
+    def test_wait_http_accepts_wget_when_curl_is_absent(self):
+        result = self._run(
+            "command() { "
+            'case "$1:$2" in -v:curl) return 1 ;; -v:wget) return 0 ;; esac; '
+            'builtin command "$@"; }\n'
+            "wget() { return 0; }\n"
+            '_afs_wait_http "http://127.0.0.1:1/health" 1\n'
+            'echo "rc=$?"\n'
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rc=0", result.stdout)
+
+    def test_wait_http_fails_when_probe_never_succeeds(self):
+        result = self._run(
+            "curl() { return 1; }\n"
+            "sleep() { :; }\n"
+            '_afs_wait_http "http://127.0.0.1:1/health" 3\n'
+            'echo "rc=$?"\n'
+        )
+        self.assertIn("rc=1", result.stdout)
 
 
     # ===== up 内联迁移窗口收尾（finalize-on-up）=====
