@@ -19,7 +19,7 @@ anyio==4.14.2
 asyncpg==0.32.0
 asyncssh==2.23.1
 attrs==26.1.0
-Authlib==1.7.2
+Authlib==1.9.10
 babel==2.18.0
 backports.tarfile==1.2.0
 bcrypt==5.0.0
@@ -102,7 +102,7 @@ jaraco.functools==4.6.0
 jeepney==0.9.0
 Jinja2==3.1.6
 jiter==0.16.0
-jiuwenmemory==0.2.1
+jiuwenmemory==0.2.2
 joserfc==1.7.4
 json-rpc==1.15.0
 json_repair==0.59.10
@@ -142,8 +142,8 @@ openai==2.54.0
 openai-codex==0.144.4
 openai-codex-cli-bin==0.144.4
 openapi-pydantic==0.5.1
-openjiuwen-e2a==0.3.0
-openjiuwen-runtime-foundation==0.1.2b1
+openjiuwen-e2a==0.3.1
+openjiuwen-runtime-foundation==0.1.2b3
 openjiuwen-security==0.0.1b2
 openpyxl==3.1.5
 opentelemetry-api==1.45.2
@@ -222,7 +222,7 @@ python-socks==2.8.2
 python-telegram-bot==22.8
 pytz==2026.2
 PyYAML==6.0.3
-redis==8.0.1
+redis==8.0.0
 referencing==0.37.0
 regex==2026.7.19
 requests==2.34.2
@@ -265,7 +265,7 @@ tree-sitter-batch==0.11.1
 tree-sitter-pwsh==0.38.1
 truststore==0.10.4
 typer==0.27.0
-typing-inspection==0.4.2
+typing-inspection==0.4.4
 typing_extensions==4.16.0
 tzdata==2026.6
 tzlocal==5.4.4
@@ -274,7 +274,7 @@ urllib3==2.7.0
 uv==0.12.5
 uvicorn==0.54.0
 uvloop==0.22.1
-watchdog==6.0.0
+watchdog==7.1.1
 watchfiles==1.2.0
 webauthn==3.0.1
 websocket-client==1.9.2
@@ -282,5 +282,5 @@ websockets==15.0.1
 wecom-aibot-sdk==1.0.8
 wrapt==2.2.2
 xlsxwriter==3.2.9
-yarl==1.24.5
+yarl==1.25.1
 zipp==4.1.0
