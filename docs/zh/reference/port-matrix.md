@@ -21,10 +21,10 @@
 
 | 接口 | 所属进程 | 端口 | 绑定地址 | 语义 |
 |---|---|---|---|---|
-| Coordinator API | adx-coordinator | **19500** | 0.0.0.0 | 集群控制面|
-| Node API | adxlet | **19501** | 0.0.0.0 | 节点控制面 |
-| Node Relay | adxlet | **19502** | 0.0.0.0 | 数据面业务流量代理 |
-| Runtime Control | adxlet | **19503** | 沙箱网桥ip | 沙箱内 Execd 回连的控制接口 |
+| Coordinator API | adx-coordinator | **19500** | 节点ip | 集群控制面|
+| Node API | adxlet | **19501** | 节点ip | 节点控制面 |
+| Node Relay | adxlet | **19502** | 节点ip | 数据面业务流量代理 |
+| Runtime Control | adxlet | **19503** | 沙箱网桥ip(runsc)/节点ip | 沙箱内 Execd 回连的控制接口 |
 | APIServer 控制面 | adx-apiserver | **8888** | 127.0.0.1 | 管理面控制 API（仅绑定回环，Ingress 管理面路由的上游） |
 | Ingress Health | adx-apiserver | **18080** | 127.0.0.1 | 数据面 ingress 健康检查/指标 |
 | Relay Health | adxlet | **18443** | 127.0.0.1 | Relay 健康检查 |
@@ -42,9 +42,9 @@
 
 | 组件 | 端口 | 绑定 | 说明 |
 |---|---|---|---|
-| etcd client | **32379** | 0.0.0.0 | 集群元数据 |
-| etcd peer | **32380** | 0.0.0.0 | raft 节点间通信 |
-| Redis | **6379** | 0.0.0.0 | ADX 协调缓存（访问需口令） |
+| etcd client | **32379** | 节点ip+127.0.0.1（两种形态均双绑） | 集群元数据 |
+| etcd peer | **32380** | 单机 127.0.0.1 / 多节点 节点ip | raft 节点间通信（仅成员间，无本机调用方） |
+| Redis | **6379** | 单机 127.0.0.1 / 多节点 节点ip+127.0.0.1 | ADX 协调缓存（访问需口令） |
 | NFS/nfsd | **2049** | 0.0.0.0 | workspace 存储（NFS 后端数据面） |
 | rpcbind | **111** | 0.0.0.0 | NFS 发现（TCP+UDP） |
 | rpc.mountd | **20048** | 0.0.0.0 | NFS 挂载协商 |
@@ -52,7 +52,7 @@
 | sshd | **22** | 0.0.0.0 | 容器内 SSH（容器自身管理通道） |
 | 认证服务 | **8090** | 主机ip | 网关开启认证时调用的外部服务 |
 | OTLP Collector | **4317 / 4318** | — | 链路追踪启用时的上报目标（gRPC / HTTP，gRPC 口自动映射为同地址 HTTP 口） |
-| AFS 存储后端 | **7400 / 7401 / 7500 / 7501** | — | meta / node 的 gRPC / REST 口；选用 AFS 后端时启用 |
+| AFS 存储后端 | **7400 / 7401 / 7500 / 7501** | 节点ip | meta / node 的 gRPC / REST 口；选用 AFS 后端时启用 |
 | conch 服务 | **4063** | — | conch 工具沙箱后端 |
 
 ## 4. Unix Socket 面

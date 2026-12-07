@@ -21,10 +21,10 @@
 
 | Interface | Process | Port | Bind Address | Semantics |
 |---|---|---|---|---|
-| Coordinator API | adx-coordinator | **19500** | 0.0.0.0 | Cluster control plane |
-| Node API | adxlet | **19501** | 0.0.0.0 | Node control plane |
-| Node Relay | adxlet | **19502** | 0.0.0.0 | Data-plane business traffic proxy |
-| Runtime Control | adxlet | **19503** | sandbox bridge IP | Control interface that the in-sandbox Execd connects back to |
+| Coordinator API | adx-coordinator | **19500** | node IP | Cluster control plane |
+| Node API | adxlet | **19501** | node IP | Node control plane |
+| Node Relay | adxlet | **19502** | node IP | Data-plane business traffic proxy |
+| Runtime Control | adxlet | **19503** | sandbox bridge IP (runsc) / node IP | Control interface that the in-sandbox Execd connects back to |
 | APIServer Control Plane | adx-apiserver | **8888** | 127.0.0.1 | Management-plane control API (loopback only; upstream of the ingress management-plane routes) |
 | Ingress Health | adx-apiserver | **18080** | 127.0.0.1 | Data-plane ingress health check / metrics |
 | Relay Health | adxlet | **18443** | 127.0.0.1 | Relay health check |
@@ -42,9 +42,9 @@
 
 | Component | Port | Bind | Notes |
 |---|---|---|---|
-| etcd client | **32379** | 0.0.0.0 | Cluster metadata |
-| etcd peer | **32380** | 0.0.0.0 | Raft inter-node communication |
-| Redis | **6379** | 0.0.0.0 | ADX coordination cache (password required) |
+| etcd client | **32379** | node IP + 127.0.0.1 (dual-bind in both forms) | Cluster metadata |
+| etcd peer | **32380** | single-node 127.0.0.1 / multi-node node IP | Raft inter-node communication (members only, no local callers) |
+| Redis | **6379** | single-node 127.0.0.1 / multi-node node IP + 127.0.0.1 | ADX coordination cache (password required) |
 | NFS/nfsd | **2049** | 0.0.0.0 | Workspace storage (NFS backend data plane) |
 | rpcbind | **111** | 0.0.0.0 | NFS discovery (TCP+UDP) |
 | rpc.mountd | **20048** | 0.0.0.0 | NFS mount negotiation |
@@ -52,7 +52,7 @@
 | sshd | **22** | 0.0.0.0 | In-container SSH (the container's own management channel) |
 | Auth service | **8090** | host IP | External service called by the gateway when authentication is enabled |
 | OTLP Collector | **4317 / 4318** | — | Trace export target when tracing is enabled (gRPC / HTTP; the gRPC port maps to the HTTP port on the same address) |
-| AFS storage backend | **7400 / 7401 / 7500 / 7501** | — | gRPC / REST ports of meta / node; enabled when the AFS backend is selected |
+| AFS storage backend | **7400 / 7401 / 7500 / 7501** | node IP | gRPC / REST ports of meta / node; enabled when the AFS backend is selected |
 | conch service | **4063** | — | conch tool-sandbox backend |
 
 ## 4. Unix Sockets

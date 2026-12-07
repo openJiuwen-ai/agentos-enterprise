@@ -10,7 +10,7 @@ services:
 - id: coordinator
   role: coordinator
   config:
-    listen: 0.0.0.0:19500
+    listen: ${ADX_NODE_IP}:19500
     scheduler_shards: 1
     placement: pack
     rpc_timeout_seconds: 30

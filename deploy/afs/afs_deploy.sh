@@ -532,16 +532,18 @@ ${err}
 }
 
 _afs_render_meta_toml() {
-    local tpl out cert_entries
+    local tpl out cert_entries listen_ip
     tpl="$(_afs_template_path meta.toml)"
     out="${AFS_ETC_DIR}/meta.toml"
     cert_entries="$(_afs_render_trusted_cert_entries)"
+    # 监听收窄为 master 地址（与 afs-node 拨打的 meta_endpoint 同源，调用方为跨节点宿主）
+    listen_ip=$(_afs_master_ip)
     install -m 644 "${tpl}" "${out}"
     # 取值覆盖（模板默认值面向示例集群，这里换成本节点/本集群的实际值）
     _afs_toml_set "${out}" id "\"${AFS_NODE_ID}\""
     _afs_toml_set "${out}" fs '"ownerfs"'
-    _afs_toml_set "${out}" grpc_listen "\"0.0.0.0:${AFS_META_GRPC_PORT}\""
-    _afs_toml_set "${out}" rest_listen "\"0.0.0.0:${AFS_META_REST_PORT}\""
+    _afs_toml_set "${out}" grpc_listen "\"${listen_ip}:${AFS_META_GRPC_PORT}\""
+    _afs_toml_set "${out}" rest_listen "\"${listen_ip}:${AFS_META_REST_PORT}\""
     _afs_toml_set "${out}" data_dir "\"${AFS_DATA_ROOT}/meta\""
     _afs_toml_set "${out}" ownerfs_mkdir_load_balance "${AFS_MKDIR_LOAD_BALANCE}"
     _afs_toml_set "${out}" tls_ca_certificate "\"${AFS_ROOT}/tls/ca.pem\""
@@ -587,8 +589,9 @@ _afs_render_node_toml() {
     install -m 644 "${tpl}" "${out}"
     _afs_toml_set "${out}" id "\"${AFS_NODE_ID}\""
     _afs_toml_set "${out}" fs '"ownerfs"'
-    _afs_toml_set "${out}" grpc_listen "\"0.0.0.0:${AFS_NODE_GRPC_PORT}\""
-    _afs_toml_set "${out}" rest_listen "\"0.0.0.0:${AFS_NODE_REST_PORT}\""
+    # 监听收窄为节点 IP（与 advertise_endpoint 同源的 BIND_IP，调用方为跨节点对端 node）
+    _afs_toml_set "${out}" grpc_listen "\"${BIND_IP}:${AFS_NODE_GRPC_PORT}\""
+    _afs_toml_set "${out}" rest_listen "\"${BIND_IP}:${AFS_NODE_REST_PORT}\""
     _afs_toml_set "${out}" meta_endpoint "\"https://${meta_ip}:${AFS_META_GRPC_PORT}\""
     _afs_toml_set "${out}" advertise_endpoint "\"https://${BIND_IP}:${AFS_NODE_GRPC_PORT}\""
     _afs_toml_set "${out}" data_mode '"grpc"'
@@ -863,11 +866,8 @@ _afs_render_units() {
     local node_log_lines meta_log_lines
     exec_start=$(_afs_resolve_exec_start)
     _afs_is_master && is_master=yes
-    if [ "${is_master}" = yes ]; then
-        meta_rest_host="127.0.0.1"
-    else
-        meta_rest_host="$(_afs_master_ip)"
-    fi
+    # meta REST 门禁/探活地址与 meta 监听同源（master 地址），不再走本机回环
+    meta_rest_host=$(_afs_master_ip)
     install -d -m 755 "${AFS_ROOT}/bin"
     _afs_write_wait_ready
     _afs_install_prepare_outlets
@@ -1163,9 +1163,9 @@ afs_do_up() {
             info "unit content changed since last run; restarting agentos-afs-meta to apply"
             systemctl restart agentos-afs-meta.service 2>/dev/null || true
         fi
-        _afs_wait_http "http://127.0.0.1:${AFS_META_REST_PORT}/health" 30 \
-            || error "afs-meta /health not ready on 127.0.0.1:${AFS_META_REST_PORT} (check 'systemctl status agentos-afs-meta')"
-        success "afs-meta ready (http://127.0.0.1:${AFS_META_REST_PORT}/health)"
+        _afs_wait_http "http://$(_afs_master_ip):${AFS_META_REST_PORT}/health" 30 \
+            || error "afs-meta /health not ready on $(_afs_master_ip):${AFS_META_REST_PORT} (check 'systemctl status agentos-afs-meta')"
+        success "afs-meta ready (http://$(_afs_master_ip):${AFS_META_REST_PORT}/health)"
     fi
 
     # node
@@ -1179,7 +1179,7 @@ afs_do_up() {
     fi
 
     # readiness 门禁（systemd 只保顺序不保就绪）
-    _afs_wait_http "http://127.0.0.1:${AFS_NODE_REST_PORT}/health" 30 \
+    _afs_wait_http "http://${BIND_IP}:${AFS_NODE_REST_PORT}/health" 30 \
         || error "afs-node /health not ready (check 'systemctl status agentos-afs-node')"
     # FUSE 在启动流程内同步挂载（mount_fuse，失败即 node 启动失败），不存在"首次 workspace 才懒挂"；
     # 必须校验真的挂上，否则空 tmpfs 目录会被当成可用 workspace 静默吞掉写入。
@@ -1315,7 +1315,7 @@ afs_do_status() {
     # meta
     if _afs_is_master && _afs_should_use_systemd && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-meta\.service' >/dev/null; then
         if systemctl is-active --quiet agentos-afs-meta.service 2>/dev/null; then
-            _afs_wait_http "http://127.0.0.1:${AFS_META_REST_PORT}/health" 1 \
+            _afs_wait_http "http://$(_afs_master_ip):${AFS_META_REST_PORT}/health" 1 \
                 && echo "afs|afs-meta|running|/health ok" \
                 || { echo "afs|afs-meta|failed|/health not ready"; rc=1; }
         else
@@ -1325,7 +1325,7 @@ afs_do_status() {
     # node
     if _afs_should_use_systemd && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-node\.service' >/dev/null; then
         if systemctl is-active --quiet agentos-afs-node.service 2>/dev/null; then
-            _afs_wait_http "http://127.0.0.1:${AFS_NODE_REST_PORT}/health" 1 \
+            _afs_wait_http "http://${BIND_IP}:${AFS_NODE_REST_PORT}/health" 1 \
                 && echo "afs|afs-node|running|/health ok" \
                 || { echo "afs|afs-node|failed|/health not ready"; rc=1; }
         else

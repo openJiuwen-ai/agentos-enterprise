@@ -374,9 +374,19 @@ _yr_generate_etcd_unit() {
 
     # 客户端监听保留回环 + 节点 IP：节点 IP 服务跨机/配置中的 etcd_nodes，
     # 回环服务本机未显式配置 endpoint 的消费者（避免 127.0.0.1 回退链失效）。
+    # 单机回环形态追加本机非回环地址，让跨容器/跨网络命名空间的消费者（如 Manager）可达。
     local client_listen="${scheme}://${advertise_ip}:${YR_ETCD_CLIENT_PORT}"
     if [ "${advertise_ip}" != "127.0.0.1" ]; then
         client_listen="${scheme}://127.0.0.1:${YR_ETCD_CLIENT_PORT},${client_listen}"
+    else
+        local node_ip
+        node_ip="${BIND_IP:-}"
+        if [ -z "${node_ip}" ]; then
+            node_ip=$(_yr_cfg local-ip 2>/dev/null || true)
+        fi
+        if [ -n "${node_ip}" ] && [ "${node_ip}" != "127.0.0.1" ] && [ "${node_ip}" != "0.0.0.0" ] && [ "${node_ip}" != "::" ]; then
+            client_listen="${client_listen},${scheme}://${node_ip}:${YR_ETCD_CLIENT_PORT}"
+        fi
     fi
     local -a etcd_args=(
         "--name ${node_name}"
