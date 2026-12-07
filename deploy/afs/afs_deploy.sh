@@ -77,6 +77,16 @@ _afs_load_config() {
     local _env_use_adxctl="${AFS_USE_ADXCTL:-}" _env_adxctl="${ADXCTL_BIN:-}" _env_node_id="${AFS_NODE_ID:-}"
     local _env_create_mode="${AFS_CREATE_MODE:-}" _env_load_balance="${AFS_MKDIR_LOAD_BALANCE:-}"
     local _env_log_dir="${AFS_LOG_DIR:-}" _env_log_group="${AFS_LOG_GROUP:-}"
+    local _env_quota_enabled="${AFS_QUOTA_ENABLED:-}" _env_quota_interval="${AFS_QUOTA_SCAN_INTERVAL:-}"
+    local _env_quota_limit="${AFS_QUOTA_LIMIT_BYTES:-}"
+    local _env_quota_state="${AFS_QUOTA_STATE_DIR:-}" _env_quota_timeout="${AFS_QUOTA_OWNER_SCAN_TIMEOUT:-}"
+    local _env_quota_workers="${AFS_QUOTA_SCAN_WORKERS:-}"
+    local _env_quota_scan_root="${AFS_QUOTA_SCAN_ROOT:-}" _env_quota_terminate="${AFS_QUOTA_TERMINATE:-}"
+    local _env_quota_adx_url="${AFS_QUOTA_ADX_URL:-}" _env_quota_adx_token="${AFS_QUOTA_ADX_TOKEN:-}"
+    local _env_quota_adx_token_file="${AFS_QUOTA_ADX_TOKEN_FILE:-}"
+    local _env_quota_denylist="${AFS_QUOTA_DENYLIST:-}"
+    local _env_quota_esc_step="${AFS_QUOTA_ESCALATION_STEP_BYTES:-}" _env_quota_esc_cap="${AFS_QUOTA_ESCALATION_CAP_BYTES:-}"
+    local _env_quota_win_ladder="${AFS_QUOTA_WINDOW_LADDER:-}" _env_quota_win_poll="${AFS_QUOTA_WINDOW_POLL:-}"
 
     local conf_file="${SCRIPT_DIR}/afs.conf"
     if [ -f "${conf_file}" ]; then
@@ -118,6 +128,22 @@ _afs_load_config() {
     [ -n "${_env_load_balance}" ] && AFS_MKDIR_LOAD_BALANCE="${_env_load_balance}"
     [ -n "${_env_log_dir}" ] && AFS_LOG_DIR="${_env_log_dir}"
     [ -n "${_env_log_group}" ] && AFS_LOG_GROUP="${_env_log_group}"
+    [ -n "${_env_quota_enabled}" ] && AFS_QUOTA_ENABLED="${_env_quota_enabled}"
+    [ -n "${_env_quota_interval}" ] && AFS_QUOTA_SCAN_INTERVAL="${_env_quota_interval}"
+    [ -n "${_env_quota_limit}" ] && AFS_QUOTA_LIMIT_BYTES="${_env_quota_limit}"
+    [ -n "${_env_quota_state}" ] && AFS_QUOTA_STATE_DIR="${_env_quota_state}"
+    [ -n "${_env_quota_timeout}" ] && AFS_QUOTA_OWNER_SCAN_TIMEOUT="${_env_quota_timeout}"
+    [ -n "${_env_quota_workers}" ] && AFS_QUOTA_SCAN_WORKERS="${_env_quota_workers}"
+    [ -n "${_env_quota_scan_root}" ] && AFS_QUOTA_SCAN_ROOT="${_env_quota_scan_root}"
+    [ -n "${_env_quota_terminate}" ] && AFS_QUOTA_TERMINATE="${_env_quota_terminate}"
+    [ -n "${_env_quota_adx_url}" ] && AFS_QUOTA_ADX_URL="${_env_quota_adx_url}"
+    [ -n "${_env_quota_adx_token}" ] && AFS_QUOTA_ADX_TOKEN="${_env_quota_adx_token}"
+    [ -n "${_env_quota_adx_token_file}" ] && AFS_QUOTA_ADX_TOKEN_FILE="${_env_quota_adx_token_file}"
+    [ -n "${_env_quota_denylist}" ] && AFS_QUOTA_DENYLIST="${_env_quota_denylist}"
+    [ -n "${_env_quota_esc_step}" ] && AFS_QUOTA_ESCALATION_STEP_BYTES="${_env_quota_esc_step}"
+    [ -n "${_env_quota_esc_cap}" ] && AFS_QUOTA_ESCALATION_CAP_BYTES="${_env_quota_esc_cap}"
+    [ -n "${_env_quota_win_ladder}" ] && AFS_QUOTA_WINDOW_LADDER="${_env_quota_win_ladder}"
+    [ -n "${_env_quota_win_poll}" ] && AFS_QUOTA_WINDOW_POLL="${_env_quota_win_poll}"
 
     # 默认值
     : "${AFS_ENABLED:="auto"}"
@@ -220,8 +246,97 @@ _afs_load_config() {
         fuse|api) ;;
         *) error "AFS_CREATE_MODE must be fuse or api (got: '${AFS_CREATE_MODE}')" ;;
     esac
+    # ---- 工作区配额巡检（quota watchdog：扫描 + 阈值判定 + 终止）----
+    # 枚举/扫描走 AFS 数据池根（一级目录名即 owner 名，不依赖 workspace API）；
+    # 终止走 ADX 实例接口（本机 apiserver 回环为默认）。
+    # 状态需求只剩 limit：全局默认走 env，per-owner 覆盖落
+    # ${AFS_QUOTA_STATE_DIR}/limits.json（watchdog 每轮重读）。
+    : "${AFS_QUOTA_ENABLED:="yes"}"
+    : "${AFS_QUOTA_SCAN_INTERVAL:="60"}"
+    : "${AFS_QUOTA_SCAN_ROOT:="${AFS_OWNERFS_DATA_DIR}"}"
+    : "${AFS_QUOTA_LIMIT_BYTES:="21474836480"}"
+    : "${AFS_QUOTA_TERMINATE:="yes"}"
+    : "${AFS_QUOTA_ADX_URL:="http://127.0.0.1:8888"}"
+    : "${AFS_QUOTA_ADX_TOKEN:=""}"
+    # 留空 = 不发送 Authorization。部署使用 unauthenticated_tenant（可信单租户），
+    # 服务端固定映射租户并赋予 administrator，不需要专用凭据。
+    : "${AFS_QUOTA_ADX_TOKEN_FILE:=""}"
+    : "${AFS_QUOTA_DENYLIST:="yes"}"
+    : "${AFS_QUOTA_ESCALATION_STEP_BYTES:="1073741824"}"
+    : "${AFS_QUOTA_ESCALATION_CAP_BYTES:="4294967296"}"
+    # 用 - 而非 :=：空串是合法取值（禁用开窗 = 硬门禁语义），只有未设置才取默认。
+    AFS_QUOTA_WINDOW_LADDER="${AFS_QUOTA_WINDOW_LADDER-60,180,540}"
+    : "${AFS_QUOTA_WINDOW_POLL:="5"}"
+    : "${AFS_QUOTA_STATE_DIR:="${AFS_DATA_ROOT}/quota"}"
+    : "${AFS_QUOTA_OWNER_SCAN_TIMEOUT:="120"}"
+    : "${AFS_QUOTA_SCAN_WORKERS:="4"}"
+    case "${AFS_QUOTA_ENABLED}" in yes|no) ;; *) error "Invalid AFS_QUOTA_ENABLED: ${AFS_QUOTA_ENABLED} (yes/no)" ;; esac
+    case "${AFS_QUOTA_SCAN_INTERVAL}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_SCAN_INTERVAL: ${AFS_QUOTA_SCAN_INTERVAL} (integer seconds)" ;; esac
+    [ "${AFS_QUOTA_SCAN_INTERVAL}" -ge 5 ] || error "AFS_QUOTA_SCAN_INTERVAL must be >= 5 (got: ${AFS_QUOTA_SCAN_INTERVAL})"
+    case "${AFS_QUOTA_LIMIT_BYTES}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_LIMIT_BYTES: ${AFS_QUOTA_LIMIT_BYTES} (integer bytes)" ;; esac
+    [ "${AFS_QUOTA_LIMIT_BYTES}" -gt 0 ] || error "AFS_QUOTA_LIMIT_BYTES must be > 0 (got: ${AFS_QUOTA_LIMIT_BYTES})"
+    case "${AFS_QUOTA_OWNER_SCAN_TIMEOUT}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_OWNER_SCAN_TIMEOUT: ${AFS_QUOTA_OWNER_SCAN_TIMEOUT} (integer seconds, 0 = unlimited idle timeout)" ;; esac
+    case "${AFS_QUOTA_SCAN_WORKERS}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_SCAN_WORKERS: ${AFS_QUOTA_SCAN_WORKERS} (integer 1..64)" ;; esac
+    { [ "${AFS_QUOTA_SCAN_WORKERS}" -ge 1 ] && [ "${AFS_QUOTA_SCAN_WORKERS}" -le 64 ]; } \
+        || error "AFS_QUOTA_SCAN_WORKERS must be 1..64 (got: ${AFS_QUOTA_SCAN_WORKERS})"
+    case "${AFS_QUOTA_TERMINATE}" in yes|no) ;; *) error "Invalid AFS_QUOTA_TERMINATE: ${AFS_QUOTA_TERMINATE} (yes/no)" ;; esac
+    case "${AFS_QUOTA_DENYLIST}" in yes|no) ;; *) error "Invalid AFS_QUOTA_DENYLIST: ${AFS_QUOTA_DENYLIST} (yes/no)" ;; esac
+    # 阶梯参数：非负整数；同为 0（禁用）或同为正；cap >= step
+    case "${AFS_QUOTA_ESCALATION_STEP_BYTES}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_ESCALATION_STEP_BYTES: ${AFS_QUOTA_ESCALATION_STEP_BYTES} (integer bytes)" ;; esac
+    case "${AFS_QUOTA_ESCALATION_CAP_BYTES}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_ESCALATION_CAP_BYTES: ${AFS_QUOTA_ESCALATION_CAP_BYTES} (integer bytes)" ;; esac
+    if { [ "${AFS_QUOTA_ESCALATION_STEP_BYTES}" -eq 0 ] && [ "${AFS_QUOTA_ESCALATION_CAP_BYTES}" -ne 0 ]; } \
+       || { [ "${AFS_QUOTA_ESCALATION_STEP_BYTES}" -ne 0 ] && [ "${AFS_QUOTA_ESCALATION_CAP_BYTES}" -eq 0 ]; }; then
+        error "AFS_QUOTA_ESCALATION_STEP_BYTES and AFS_QUOTA_ESCALATION_CAP_BYTES must both be zero (ladder disabled) or both positive"
+    fi
+    if [ "${AFS_QUOTA_ESCALATION_STEP_BYTES}" -gt 0 ] && [ "${AFS_QUOTA_ESCALATION_CAP_BYTES}" -lt "${AFS_QUOTA_ESCALATION_STEP_BYTES}" ]; then
+        error "AFS_QUOTA_ESCALATION_CAP_BYTES (${AFS_QUOTA_ESCALATION_CAP_BYTES}) must be >= step (${AFS_QUOTA_ESCALATION_STEP_BYTES})"
+    fi
+    # 开窗参数：ladder 为空/off = 禁用开窗（硬门禁），此时其余三项不参与判定，
+    # 但仍要求可解析——配置里留个 "abc" 却在关掉开关时静默通过，等哪天打开
+    # 才发现起不来。这里只做"整数/正数"这一层，跨字段关系（poll < seconds）
+    # 也一并拦，否则 watch 循环第一轮就已窗满，门开了却没人盯。
+    case "${AFS_QUOTA_WINDOW_LADDER}" in
+        ''|off|none|no) ;;
+        ',*'|*,|*,,*) error "Invalid AFS_QUOTA_WINDOW_LADDER: ${AFS_QUOTA_WINDOW_LADDER} (empty element; use e.g. 60,180,540)" ;;
+        *[!0-9,]*)
+            error "Invalid AFS_QUOTA_WINDOW_LADDER: ${AFS_QUOTA_WINDOW_LADDER} (comma-separated integer seconds, or off)" ;;
+    esac
+    # 逐段校验 >= 1：0 会让门在同一轮开完就关（next_window_at 恒为过去），
+    # 阶梯退化成每轮都开门，等于黑名单根本不存在。
+    if [ -n "${AFS_QUOTA_WINDOW_LADDER}" ] && [ "${AFS_QUOTA_WINDOW_LADDER}" != "off" ] \
+       && [ "${AFS_QUOTA_WINDOW_LADDER}" != "none" ] && [ "${AFS_QUOTA_WINDOW_LADDER}" != "no" ]; then
+        local _ladder_rest="${AFS_QUOTA_WINDOW_LADDER}" _ladder_item=""
+        while [ -n "${_ladder_rest}" ]; do
+            _ladder_item="${_ladder_rest%%,*}"
+            if [ "${_ladder_rest}" = "${_ladder_item}" ]; then _ladder_rest=""; else _ladder_rest="${_ladder_rest#*,}"; fi
+            # 上面的 case 已挡掉非数字，这里只剩"数字但是 0"这一种，单独报更准
+            [ "${_ladder_item}" -ge 1 ] \
+                || error "AFS_QUOTA_WINDOW_LADDER elements must be >= 1 second (got: ${AFS_QUOTA_WINDOW_LADDER})"
+        done
+    fi
+    case "${AFS_QUOTA_WINDOW_POLL}" in ''|*[!0-9]*) error "Invalid AFS_QUOTA_WINDOW_POLL: ${AFS_QUOTA_WINDOW_POLL} (positive integer seconds)" ;; esac
+    [ "${AFS_QUOTA_WINDOW_POLL}" -ge 1 ] || error "AFS_QUOTA_WINDOW_POLL must be >= 1 (got: ${AFS_QUOTA_WINDOW_POLL})"
+    case "${AFS_QUOTA_SCAN_ROOT}" in
+        /*) ;;
+        *) error "AFS_QUOTA_SCAN_ROOT must be an absolute path; got: ${AFS_QUOTA_SCAN_ROOT}" ;;
+    esac
+    case "${AFS_QUOTA_ADX_URL}" in
+        http://*|https://*) ;;
+        *) error "AFS_QUOTA_ADX_URL must start with http:// or https://; got: ${AFS_QUOTA_ADX_URL}" ;;
+    esac
+    # EnvironmentFile 走 systemd 双引号语义：内嵌双引号/换行会破坏渲染出的 env 文件
+    case "${AFS_QUOTA_ADX_TOKEN}" in *'"'*) error "AFS_QUOTA_ADX_TOKEN must not contain double quotes (EnvironmentFile quoting)" ;; esac
+    if [ "$(printf '%s' "${AFS_QUOTA_ADX_TOKEN}" | wc -l)" -gt 0 ]; then
+        error "AFS_QUOTA_ADX_TOKEN must not contain newlines"
+    fi
+    case "${AFS_QUOTA_ADX_TOKEN_FILE}" in *'"'*) error "AFS_QUOTA_ADX_TOKEN_FILE must not contain double quotes (EnvironmentFile quoting)" ;; esac
+    if [ "$(printf '%s' "${AFS_QUOTA_ADX_TOKEN_FILE}" | wc -l)" -gt 0 ]; then
+        error "AFS_QUOTA_ADX_TOKEN_FILE must not contain newlines"
+    fi
     # python 解析（config.py 角色推导用；YR_PYTHON_VERSION 由 agentos.sh 导出，独立运行时默认 3.11）
     AFS_PYTHON_BIN="$(_afs_python_bin)"
+    # quota watchdog 的 EnvironmentFile 路径（AFS_ETC_DIR 此时已定）
+    _AFS_QUOTA_ENV_FILE="${AFS_ETC_DIR}/quota-watchdog.env"
 }
 
 # api 通道的前置条件，仅在真正走 API 的子命令里调用。
@@ -413,6 +528,7 @@ EOF
 
 _AFS_UNIT_META="/etc/systemd/system/agentos-afs-meta.service"
 _AFS_UNIT_NODE="/etc/systemd/system/agentos-afs-node.service"
+_AFS_UNIT_QUOTA="/etc/systemd/system/agentos-afs-quota-watchdog.service"
 _AFS_LOGROTATE_CONF="/etc/logrotate.d/agentos-afs"
 _AFS_EXPORTS_FILE="/etc/exports.d/afs-ownerfs.exports"
 # ===== 二进制与证书 =====
@@ -850,11 +966,96 @@ _afs_install_prepare_outlets() {
     }
 }
 
+# ===== 工作区配额巡检（quota watchdog）=====
+_afs_quota_watchdog_src()   { printf '%s\n' "${SCRIPT_DIR}/quota_watchdog.py"; }
+_afs_quota_watchdog_path()  { printf '%s\n' "${AFS_ROOT}/bin/quota_watchdog.py"; }
+
+_afs_install_quota_watchdog() {
+    local src dst
+    src="$(_afs_quota_watchdog_src)"
+    dst="$(_afs_quota_watchdog_path)"
+    [ -f "${src}" ] || error "quota_watchdog.py not found at ${src}
+  agentos-afs-quota-watchdog.service 的 ExecStart 依赖它；缺失会导致 unit 起不来。
+  修复：确认 deploy/afs/quota_watchdog.py 随包交付。"
+    [ -x "${AFS_PYTHON_BIN}" ] || error "python not found (${AFS_PYTHON_BIN}); quota watchdog requires python3"
+    install -d -m 755 "${AFS_ROOT}/bin"
+    # 返回值是契约：0 = 内容已替换，1 = 内容相同未动。调用方据此决定是否 restart
+    # （unit 与 env 都没变时脚本仍可能换版）。
+    if [ -f "${dst}" ] && cmp -s "${src}" "${dst}"; then
+        return 1
+    fi
+    # 原子替换（与 prepare-outlets 同模式）：避免 unit 执行到写一半的文件。
+    local tmp="${dst}.new.$$"
+    install -m 755 "${src}" "${tmp}" && mv -f -- "${tmp}" "${dst}" || {
+        rm -f -- "${tmp}" 2>/dev/null || true
+        error "failed to install ${src} → ${dst}"
+    }
+    return 0
+}
+
+# quota watchdog 的 EnvironmentFile（systemd 双引号语义；值在 load_config 已拒内嵌引号/换行）。
+# 扫描根 = AFS 数据池根（跟随 AFS_OWNERFS_DATA_DIR）；egress 根仅用于终止时的挂载
+# 路径匹配（create 请求挂载的是 egress 门牌路径）；ADX 地址/token 供终止链路。
+_afs_render_quota_env() {
+    install -d -m 755 "${AFS_ETC_DIR}"
+    cat > "${_AFS_QUOTA_ENV_FILE}.new" <<EOF
+# Generated by agentos afs_deploy.sh — do not edit manually (source: afs.conf)
+AFS_QUOTA_SCAN_INTERVAL="${AFS_QUOTA_SCAN_INTERVAL}"
+AFS_QUOTA_SCAN_ROOT="${AFS_QUOTA_SCAN_ROOT}"
+AFS_QUOTA_SCAN_WORKERS="${AFS_QUOTA_SCAN_WORKERS}"
+AFS_QUOTA_EGRESS_ROOT="${AFS_EGRESS_ROOT}"
+AFS_QUOTA_LIMIT_BYTES="${AFS_QUOTA_LIMIT_BYTES}"
+AFS_QUOTA_ESCALATION_STEP_BYTES="${AFS_QUOTA_ESCALATION_STEP_BYTES}"
+AFS_QUOTA_ESCALATION_CAP_BYTES="${AFS_QUOTA_ESCALATION_CAP_BYTES}"
+AFS_QUOTA_WINDOW_LADDER="${AFS_QUOTA_WINDOW_LADDER}"
+AFS_QUOTA_WINDOW_POLL="${AFS_QUOTA_WINDOW_POLL}"
+AFS_QUOTA_TERMINATE="${AFS_QUOTA_TERMINATE}"
+AFS_QUOTA_ADX_URL="${AFS_QUOTA_ADX_URL}"
+AFS_QUOTA_ADX_TOKEN="${AFS_QUOTA_ADX_TOKEN}"
+AFS_QUOTA_ADX_TOKEN_FILE="${AFS_QUOTA_ADX_TOKEN_FILE}"
+AFS_QUOTA_DENYLIST="${AFS_QUOTA_DENYLIST}"
+AFS_QUOTA_STATE_DIR="${AFS_QUOTA_STATE_DIR}"
+AFS_QUOTA_OWNER_SCAN_TIMEOUT="${AFS_QUOTA_OWNER_SCAN_TIMEOUT}"
+EOF
+    mv -f -- "${_AFS_QUOTA_ENV_FILE}.new" "${_AFS_QUOTA_ENV_FILE}"
+    chmod 640 "${_AFS_QUOTA_ENV_FILE}"
+}
+
+_afs_write_wait_ready() {
+    install -d -m 755 "${AFS_ROOT}/bin"
+    cat > "${_AFS_WAIT_READY}" <<'EOF'
+#!/usr/bin/env bash
+# 轮询 HTTP /health 直至 2xx 或超时（systemd ExecStartPre 用）。
+# 失败语义：非零退出 = 前置依赖没就绪，让 unit 明确失败（ExecStartPre 无 "-" 前缀）。
+# 依赖方（node unit）靠 Restart=on-failure 重试：单次失败耗时 timeout+RestartSec，
+# 大于 StartLimitIntervalSec 时 burst 不会累计，等价于"等到 meta 起来为止"。
+set -u
+url="$1"; timeout="${2:-60}"
+deadline=$(( $(date +%s) + timeout ))
+while [ "$(date +%s)" -lt "${deadline}" ]; do
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 2 "${url}" >/dev/null 2>&1 && exit 0
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 2 -O /dev/null "${url}" >/dev/null 2>&1 && exit 0
+    else
+        # curl 是 install_deps.sh 的硬依赖；走到这里说明依赖没装全，不能静默放行
+        echo "afs-wait-ready: neither curl nor wget found; install curl (deploy/install_deps.sh)" >&2
+        exit 1
+    fi
+    sleep 1
+done
+echo "afs-wait-ready: timeout after ${timeout}s waiting ${url}" >&2
+exit 1
+EOF
+    chmod 755 "${_AFS_WAIT_READY}"
+}
+
 # unit 内容指纹：up 里据此判断"重渲染后是否真的变了"。变了且服务已在跑时必须 restart
 _afs_unit_fingerprint() {
     {
         cat "${_AFS_UNIT_NODE}" 2>/dev/null || true
         cat "${_AFS_UNIT_META}" 2>/dev/null || true
+        cat "${_AFS_UNIT_QUOTA}" 2>/dev/null || true
     } | sha256sum | awk '{print $1}'
 }
 
@@ -920,7 +1121,7 @@ _afs_unit_log_lines() {
 
 _afs_render_units() {
     local exec_start is_meta_owner=no prepare_outlets
-    local node_log_lines meta_log_lines
+    local node_log_lines meta_log_lines quota_log_lines=""
     exec_start=$(_afs_resolve_exec_start)
     _afs_is_meta_owner && is_meta_owner=yes
     install -d -m 755 "${AFS_ROOT}/bin"
@@ -928,17 +1129,24 @@ _afs_render_units() {
     prepare_outlets="$(_afs_prepare_outlets_path)"
     node_log_lines="$(_afs_unit_log_lines node)"
     meta_log_lines="$(_afs_unit_log_lines meta)"
+    # quota unit 只要 enabled 就生成：枚举走数据目录（无 API 依赖），
+    # 终止走本机 ADX apiserver（不可达时按发现失败跳过，不挡 unit 起来）
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ]; then
+        quota_log_lines="$(_afs_unit_log_lines quota)"
+    fi
     # 日志落盘：目录/文件必须先建好——append: 在 ExecStartPre 之前打开 stdout，
     # 父目录不存在会让服务以 209/STDOUT 失败。建不出来就整段退回 journald（不能起不来）。
-    if [ -n "${node_log_lines}${meta_log_lines}" ]; then
+    if [ -n "${node_log_lines}${meta_log_lines}${quota_log_lines}" ]; then
         local _log_svcs=(node)
         if [ "${is_meta_owner}" = yes ]; then _log_svcs+=(meta); fi
+        [ -n "${quota_log_lines}" ] && _log_svcs+=(quota)
         if _afs_prepare_log_dir "${_log_svcs[@]}"; then
             _afs_write_logrotate
         else
             warning "AFS log dir ${AFS_LOG_DIR} unusable; falling back to journald (logs won't survive reboot)"
             node_log_lines=""
             meta_log_lines=""
+            quota_log_lines=""
         fi
     fi
     # Units are generated inline here (single source of truth; no units/ template files).
@@ -1004,6 +1212,53 @@ UNIT_EOF
         systemctl disable --now agentos-afs-meta.service >/dev/null 2>&1 || true
         rm -f "${_AFS_UNIT_META}"
     fi
+    # quota watchdog unit：传感器 + 行刑人（扫描 + 阈值判定 + 经 ADX 终止）。
+    # DELETE 带 WorkspaceQuotaExceeded 原因与 create 熔断属 ADX 侧扩展，落地后
+    # 仅改脚本的 AdxClient 一处，unit 不变。放在 node 之后（After=，数据池目录
+    # 已由 install 建立），无硬门禁——ADX 不可达按"发现失败跳过本轮"处理。
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ]; then
+        cat > "${_AFS_UNIT_QUOTA}" <<UNIT_EOF
+[Unit]
+Description=AgentOS AFS Workspace Quota Watchdog (scan + threshold + terminate)
+After=network-online.target agentos-afs-node.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+${quota_log_lines}
+EnvironmentFile=${_AFS_QUOTA_ENV_FILE}
+ExecStart=${AFS_PYTHON_BIN} ${AFS_ROOT}/bin/quota_watchdog.py run
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+UMask=0077
+# 巡检 IO 用 idle 档：全量遍历的读 IO 不与业务沙箱争磁盘（设计 §4 的扫描预算约束）
+IOSchedulingClass=idle
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+        chmod 644 "${_AFS_UNIT_QUOTA}"
+    elif [ -f "${_AFS_UNIT_QUOTA}" ] \
+        || [ -L "/etc/systemd/system/multi-user.target.wants/agentos-afs-quota-watchdog.service" ] \
+        || systemctl is-active --quiet agentos-afs-quota-watchdog.service 2>/dev/null; then
+        # enabled=no 的语义是"这个节点不跑巡检"，不是"只删文件"。必须先停进程再删
+        # unit：unit 一删 systemctl 就找不到它，但 systemd 仍托管着那个 cgroup，
+        # 进程会带着旧参数继续扫描、继续终止沙箱——运维以为关掉了，实际还在执法。
+        # 三个条件都要认：unit 文件、wants 软链、以及"文件已被删但进程还活着"的
+        # 历史遗留态（旧版本只删文件，必须能被这版收敛掉）。顺带清 wants 软链，
+        # 否则留下指向不存在 unit 的悬空链接，之后连 enable 都做不了。
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now agentos-afs-quota-watchdog.service >/dev/null 2>&1 || true
+        fi
+        rm -f "${_AFS_UNIT_QUOTA}" \
+              "/etc/systemd/system/multi-user.target.wants/agentos-afs-quota-watchdog.service"
+    fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload
     else
@@ -1056,6 +1311,15 @@ afs_do_install() {
     fi
     _afs_render_node_toml
     info "node.toml rendered (node_id=${AFS_NODE_ID}, grpc=${AFS_NODE_GRPC_PORT}, outlet_public=${AFS_EGRESS_ROOT}, outlet_users=${AFS_OUTLET_USERS_ROOT}, workspace_api=$([ "${AFS_WORKSPACE_API_ENABLED}" = "yes" ] && echo "${AFS_WORKSPACE_API_LISTEN}" || echo off))"
+
+    # 4b. 工作区配额巡检：脚本 + EnvironmentFile（须先于 _afs_render_units——
+    # quota unit 引用 env 文件；unit 本身在 _afs_render_units 里内联生成）
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ]; then
+        local _quota_script_state="unchanged"
+        _afs_install_quota_watchdog && _quota_script_state="updated" || true
+        _afs_render_quota_env
+        info "quota watchdog ${_quota_script_state} (${AFS_ROOT}/bin/quota_watchdog.py, env=${_AFS_QUOTA_ENV_FILE}, scan_root=${AFS_QUOTA_SCAN_ROOT}, default_limit=${AFS_QUOTA_LIMIT_BYTES} bytes, interval=${AFS_QUOTA_SCAN_INTERVAL}s, terminate=${AFS_QUOTA_TERMINATE})"
+    fi
 
     # 5. mount units + NFS 导出（先确保 nfs-server 存活）
     _afs_ensure_nfs_server
@@ -1199,6 +1463,18 @@ afs_do_up() {
         _afs_render_node_toml
     fi
 
+    # quota watchdog 幂等刷新（脚本 + EnvironmentFile；须先于 unit 渲染——unit 引用 env 文件）。
+    # env 与脚本内容各记一个指纹：AFS_QUOTA_* 变更或脚本换版只 restart watchdog，
+    # 不动 node/meta（unit 指纹不含这两者，避免配额改动连坐重启存储面）。
+    local quota_env_before="" quota_env_after="" quota_script_changed=no
+    if [ -f "${_AFS_QUOTA_ENV_FILE}" ]; then
+        quota_env_before="$(sha256sum "${_AFS_QUOTA_ENV_FILE}" 2>/dev/null | awk '{print $1}')"
+    fi
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ]; then
+        _afs_install_quota_watchdog && quota_script_changed=yes || true
+        _afs_render_quota_env
+    fi
+
     local unit_before unit_after unit_changed=no meta_was_active=no node_was_active=no
     unit_before="$(_afs_unit_fingerprint)"
     _afs_render_units
@@ -1243,6 +1519,27 @@ afs_do_up() {
     if [ "${AFS_WORKSPACE_API_ENABLED}" = "yes" ]; then
         _afs_wait_http "http://${AFS_WORKSPACE_API_LISTEN}/healthz" 20 \
             || error "afs-node workspace API /healthz not ready at ${AFS_WORKSPACE_API_LISTEN} (check 'systemctl status agentos-afs-node' and node.toml [ownerfs_workspace_api])"
+    fi
+
+    # quota watchdog：观测组件，启动失败不阻断 up（不能让巡检起不来拖住存储面）。
+    # 必须用 if 包住：set -e 下 `a || b` 两侧都失败会让函数直接返回，巡检装不起来
+    # 就整体中断 up——观测组件不该拖住存储面。
+    # 刻意放在 workspace API 探活之后——首轮枚举大概率成功。
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ] && [ -f "${_AFS_UNIT_QUOTA}" ]; then
+        quota_env_after="$(sha256sum "${_AFS_QUOTA_ENV_FILE}" 2>/dev/null | awk '{print $1}')"
+        local quota_was_active=no
+        systemctl is-active --quiet agentos-afs-quota-watchdog.service 2>/dev/null && quota_was_active=yes
+        info "Starting agentos-afs-quota-watchdog..."
+        systemctl reset-failed agentos-afs-quota-watchdog.service 2>/dev/null || true
+        if ! { systemctl enable --now agentos-afs-quota-watchdog.service || systemctl start agentos-afs-quota-watchdog.service; }; then
+            warning "agentos-afs-quota-watchdog failed to start; AFS storage is up, quota scanning is not running (check 'systemctl status agentos-afs-quota-watchdog')"
+        fi
+        if [ "${quota_was_active}" = "yes" ] \
+            && { [ "${unit_changed}" = "yes" ] || [ "${quota_script_changed}" = "yes" ] \
+                 || [ "${quota_env_before}" != "${quota_env_after}" ]; }; then
+            info "quota watchdog unit/env/script changed since last run; restarting agentos-afs-quota-watchdog to apply"
+            systemctl restart agentos-afs-quota-watchdog.service 2>/dev/null || true
+        fi
     fi
 
     success "AFS services are up (node_id=${AFS_NODE_ID})"
@@ -1300,6 +1597,8 @@ afs_do_down() {
     _afs_unmount_imports
     _afs_unmount_egress_tmpfs
     if _afs_should_use_systemd; then
+        # 先停巡检（它按 listdir 扫数据目录 + 调本机 ADX 反查），再停存储面
+        systemctl stop agentos-afs-quota-watchdog.service 2>/dev/null || true
         systemctl stop agentos-afs-node.service 2>/dev/null || true
         systemctl stop agentos-afs-meta.service 2>/dev/null || true
         local _w=0
@@ -1369,10 +1668,11 @@ afs_do_uninstall() {
     if _afs_should_use_systemd; then
         systemctl disable agentos-afs-node.service >/dev/null 2>&1 || true
         systemctl disable agentos-afs-meta.service >/dev/null 2>&1 || true
+        systemctl disable agentos-afs-quota-watchdog.service >/dev/null 2>&1 || true
         # 清理历史遗留的非规范 mount unit（afs-pool.mount 等；现行方案走 ExecStartPre）
         systemctl disable afs-pool.mount afs-ownerfs.mount >/dev/null 2>&1 || true
         rm -f /etc/systemd/system/afs-pool.mount /etc/systemd/system/afs-ownerfs.mount
-        rm -f "${_AFS_UNIT_NODE}" "${_AFS_UNIT_META}"
+        rm -f "${_AFS_UNIT_NODE}" "${_AFS_UNIT_META}" "${_AFS_UNIT_QUOTA}"
         systemctl daemon-reload 2>/dev/null || true
     fi
     # down 已撤导出，这里再调一次保证幂等（uninstall 可能在 down 之外的路径上跑）
@@ -1443,6 +1743,15 @@ afs_do_status() {
         _afs_wait_http "http://${AFS_WORKSPACE_API_LISTEN}/healthz" 1 \
             && echo "afs|workspace-api|running|/healthz ok at ${AFS_WORKSPACE_API_LISTEN}" \
             || { echo "afs|workspace-api|failed|/healthz not ready at ${AFS_WORKSPACE_API_LISTEN}"; rc=1; }
+    fi
+    # quota watchdog（enabled 时；unit 未落盘不出行，与其他行口径一致）
+    # 巡检不提供 HTTP，存活只能看 systemd 状态。
+    if [ "${AFS_QUOTA_ENABLED}" = "yes" ] && systemctl list-unit-files 2>/dev/null | grep '^agentos-afs-quota-watchdog\.service' >/dev/null; then
+        if systemctl is-active --quiet agentos-afs-quota-watchdog.service 2>/dev/null; then
+            echo "afs|quota-watchdog|running|active (see events.jsonl for enforcement trail)"
+        else
+            echo "afs|quota-watchdog|stopped|-"; rc=1
+        fi
     fi
     # 负载均衡状态提醒（迁移窗口遗留 → 新 workspace 单点热点）
     if _afs_is_meta_owner && grep -Eq '^ownerfs_mkdir_load_balance *= *("?)false("?)' "${AFS_ETC_DIR}/meta.toml" 2>/dev/null; then
@@ -1724,6 +2033,11 @@ Notes:
     runtime certificates are prepared by the enterprise deployment flow
   - ExecStart runs afs-meta/afs-node directly by default; AFS_USE_ADXCTL=yes switches
     the node unit to `adxctl -c deployment-afs.yaml run` (systemd wraps adxctl either way)
+  - AFS_QUOTA_ENABLED=yes deploys agentos-afs-quota-watchdog (data-pool-root scan +
+    threshold judgment + termination of live environments mounting over-limit
+    workspaces via the ADX workspace-quota governance contract: reason-carrying
+    DELETE + host-path denylist + host_path lookup;
+    per-owner limits via `quota_watchdog.py set-limit`)
   - The egress root is AFS_EGRESS_ROOT in afs.conf (/home/agentos/users). It is NOT
     cross-checked against AGENTOS_HOME_BASE or the ADX defaults; keep all three equal
 EOF

@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_SH = ROOT / "deploy/afs/afs_deploy.sh"
 PREPARE_OUTLETS = ROOT / "deploy/afs/afs-prepare-outlets.sh"
+QUOTA_WATCHDOG = ROOT / "deploy/afs/quota_watchdog.py"
 CONF_SRC = ROOT / "deploy/afs/afs.conf"
 # prepare-outlets 的三个路径参数。保持与生产一致的路径形态（挂载表桩按路径做 key），
 # 实际的 mkdir/umount/mount 都由桩接管，因此不需要写权限。
@@ -131,6 +132,11 @@ class AfsDeployHelpersTest(unittest.TestCase):
         # 缺失会让 _afs_render_units 直接按"打包遗漏"硬失败
         (cls.afs_dir / "afs-prepare-outlets.sh").write_text(
             PREPARE_OUTLETS.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        # quota_watchdog.py 同理：_afs_install_quota_watchdog 以 SCRIPT_DIR 为源，
+        # 缺失会让 up/restart 直接按"打包遗漏"硬失败（AFS_QUOTA_ENABLED=yes 时）。
+        (cls.afs_dir / "quota_watchdog.py").write_text(
+            QUOTA_WATCHDOG.read_text(encoding="utf-8"), encoding="utf-8"
         )
         (cls.afs_dir / "afs.conf").write_text(TEST_CONF, encoding="utf-8")
         scripts_dir = root / "scripts"
@@ -974,6 +980,9 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 "_afs_load_config\n"
                 f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
                 f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
+                # 配额 unit 同样要落到临时目录：AFS_QUOTA_ENABLED 默认 yes，
+                # afs_do_restart 会渲染它；不覆盖就会写到真实的 /etc/systemd/system。
+                f'_AFS_UNIT_QUOTA="{_posix(unit_dir / "agentos-afs-quota-watchdog.service")}"\n'
                 'AFS_LOG_DIR=""\n'
                 "_afs_should_use_systemd() { return 0; }\n"
                 f'_afs_prepare_outlets_path() {{ echo "{_posix(prepare_outlets)}"; }}\n'
@@ -2398,11 +2407,88 @@ class AfsDeployHelpersTest(unittest.TestCase):
             "echo rc=$? restarts=$meta_restarts\n".format(**kw)
         )
 
+    # ===== AFS_QUOTA_ENABLED=no：必须停服务，不能只删 unit =====
+    def test_quota_disabled_stops_service_before_removing_unit(self):
+        """enabled=no 的语义是"不跑巡检"，不是"只删文件"。
 
+        实测（2026-12-03）：旧实现只 `rm -f` unit，systemd 仍托管那个 cgroup，
+        进程带着旧参数继续扫描、继续终止沙箱，且 multi-user.target.wants 下留下
+        指向不存在 unit 的悬空软链（之后连 enable 都做不了）。因此必须
+        `systemctl disable --now` 先停再删，并清掉 wants 软链。
+        """
+        body = self._fn_body("_afs_render_units")
+        # 定位 enabled=no 的清理分支（从 elif 到该 if 块结束）
+        marker = 'elif [ -f "${_AFS_UNIT_QUOTA}" ]'
+        self.assertIn(marker, body, "enabled=no 时必须仍有清理分支")
+        tail = body[body.index(marker):]
+        disabled = tail[: tail.index("\n    fi\n")]
 
+        self.assertIn("systemctl disable --now agentos-afs-quota-watchdog.service", disabled,
+                      "删 unit 前必须先停进程，否则巡检会静默继续执法")
+        self.assertIn("multi-user.target.wants/agentos-afs-quota-watchdog.service", disabled,
+                      "必须清 wants 软链，否则留下指向已删 unit 的悬空链接")
+        # 顺序：disable --now 必须在 rm 之前
+        self.assertLess(
+            disabled.index("systemctl disable --now"),
+            disabled.index("rm -f"),
+            "必须先生效停止再删文件；反过来 systemctl 就找不到 unit 了",
+        )
 
+    def test_quota_disabled_converges_legacy_leftover(self):
+        """旧版本只删 unit 的遗留态（文件没了、进程还在）必须能被这版收敛。
 
+        否则升级后运维把 enabled 设成 no 再 install，仍然关不掉那个孤儿进程。
+        """
+        body = self._fn_body("_afs_render_units")
+        tail = body[body.index('elif [ -f "${_AFS_UNIT_QUOTA}" ]'):]
+        # 条件跨多行，取到分支体开始处（`then` 之后的第一条语句）
+        cond = tail[: tail.index("; then")]
+        self.assertIn("systemctl is-active --quiet agentos-afs-quota-watchdog.service", cond,
+                      "判定条件必须包含'进程还活着'，才能收敛旧版遗留的孤儿进程")
+        self.assertIn("multi-user.target.wants", cond,
+                      "判定条件必须包含 wants 软链，才能清掉悬空链接")
 
+    def test_quota_disabled_branch_actually_stops(self):
+        """行为验证：enabled=no 且服务在跑时，_afs_render_units 真的发出 disable --now。"""
+        # systemctl shim 记录所有调用；is-active 返回 0 模拟"进程还活着、unit 已删"
+        shim = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False)
+        calls = Path(self._tmp.name) / "systemctl_calls.txt"
+        shim.write(
+            "#!/usr/bin/env bash\n"
+            f'echo "$@" >> {_posix(calls)}\n'
+            'case "$1" in\n'
+            "  is-active) exit 0 ;;\n"   # 进程还活着
+            "  list-unit-files) exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        )
+        shim.close()
+        os.chmod(shim.name, 0o755)
+        shim_dir = Path(self._tmp.name) / "shim_bin"
+        shim_dir.mkdir(exist_ok=True)
+        (shim_dir / "systemctl").write_text(Path(shim.name).read_text(), encoding="utf-8")
+        os.chmod(shim_dir / "systemctl", 0o755)
+
+        unit = Path(self._tmp.name) / "quota.service"
+        unit.write_text("[Unit]\n", encoding="utf-8")
+        result = self._run(
+            'AFS_QUOTA_ENABLED=no\n'
+            f'_AFS_UNIT_QUOTA="{_posix(unit)}"\n'
+            # AFS_ROOT 必须落在临时目录：_afs_render_units 会写 ${AFS_ROOT}/bin 下的
+            # prepare-outlets 与 wait-ready。不设就是默认 /opt/agentos/afs——root 跑
+            # 会真写宿主，非 root 跑则 install 失败 → error → 用例红。
+            # _AFS_WAIT_READY 在 _afs_load_config 里按默认 AFS_ROOT 算出，改根须同步。
+            f'AFS_ROOT="{_posix(Path(self._tmp.name) / "afs-root")}"\n'
+            '_AFS_WAIT_READY="${AFS_ROOT}/bin/afs-wait-ready.sh"\n'
+            '_afs_unit_log_lines() { echo ""; }\n'
+            "_afs_render_units\n",
+            PATH=f"{_posix(shim_dir)}:" + os.environ.get("PATH", "/usr/bin:/bin"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        self.assertIn("disable --now agentos-afs-quota-watchdog.service", recorded,
+                      f"enabled=no 必须真的停止服务，实际调用：{recorded!r}")
+        self.assertFalse(unit.exists(), "unit 文件仍应被删除")
 
 
 class PrepareOutletsTest(unittest.TestCase):
@@ -2739,4 +2825,3 @@ exit 0
         )
         self.assertNotEqual(proc.returncode, 0, "清不掉死挂载时必须失败")
         self.assertIn("/run/afs/ownerfs", proc.stderr)
-

@@ -221,6 +221,12 @@ Gateway 服务环境保存 `ADX_TOKEN`，AgentServer 创建时使用应用专用
 工具沙箱不继承 API token 或 AgentServer 专属节点上下文挂载。
 共享 token 不构成逐用户资源授权，本方案收敛网络访问范围。
 
+配额监控（`deploy/afs/quota_watchdog.py`）不持有 ADX 凭据：部署以
+`unauthenticated_tenant`（可信单租户）运行，入口不校验 API Key，服务端把请求
+固定映射到部署租户并赋予 administrator，因此治理接口（带原因删除 / host-path
+黑名单 / 挂载反查）无需专用 key 即可调用。watchdog 的
+`AFS_QUOTA_ADX_TOKEN_FILE` 留空即不发送 `Authorization`。
+
 `configure.py` 和 `migration.py` 在本目录集中处理部署配置及历史兼容转换。
 `agentos.sh migrate` 先搬迁旧存储数据，再使用已准备的 ADX 部署参数迁移配置；
 若新运行时尚未准备，后续 `agentos.sh up` 自动完成配置迁移。
@@ -246,6 +252,23 @@ Gateway 服务环境保存 `ADX_TOKEN`，AgentServer 创建时使用应用专用
 
 - `sbox list` 查看 paused 环境；`du -sh /opt/adx/data/checkpoints` 查看快照占用；
 - 首个支持版本绑定的 release 之前的快照不含版本画像；这类快照会被显式拒绝恢复（fail closed），需先清理，或等 retention TTL 过期后由 ADX 回收。
+- **工作区配额会随这次升级开始执法**（`AFS_QUOTA_ENABLED/TERMINATE/DENYLIST` 默认均为 `yes`）。
+  `up` 之后第一轮巡检（默认 60s 内）就会终止超限工作区的全部存活沙箱，并把该工作区
+  拉进 host-path 黑名单（新建 403）。处置是**带原因**的：实例终态 `failed`、名字不释放、
+  主动 resume 返回 409，不是"重启就能恢复"。
+  升级前先确认现网没有长期超过默认上限（20 GiB）的工作区：
+
+  ```bash
+  # 逐个 owner 看用量与是否超限（只读，不写状态、不执法）
+  /opt/agentos/afs/bin/quota_watchdog.py scan-once \
+      --path /home/agentos/.users/<owner> --owner <owner>
+  # 或看巡检最近一轮的全量测量（需服务已跑过一轮）
+  /opt/agentos/afs/bin/quota_watchdog.py status
+  ```
+
+  首次上线建议先设 `AFS_QUOTA_TERMINATE="no"`、`AFS_QUOTA_DENYLIST="no"`（只观测、只告警），
+  观察 1~2 天确认无误报后再逐项打开；或只开 `DENYLIST` 走"只拦不杀"。
+  详见 `deploy/afs/afs.conf` 配额段开头的升级须知。
 
 **升级后**
 
