@@ -451,7 +451,7 @@ def migrate_adx_sandbox(local: dict | None, deployment: dict) -> dict:
     if result.get("runtime") == "runsc" and identity:
         result["runtime_identity"] = copy.deepcopy(identity)
         if "network" in result:
-            from jiuwenswarm.extensions.agentos.agentos_router.adx.network import managed_tool_policy
+            from agent_gateway.extensions.adx.network import managed_tool_policy
             result["network"] = managed_tool_policy(result["network"])
         for key in ("user", "group"):
             value = result.pop(key, None)
@@ -483,7 +483,7 @@ def migrate_adx_sandbox(local: dict | None, deployment: dict) -> dict:
     else:
         result.pop("url", None)
     if 'restart_policy' in result:
-        from jiuwenswarm.extensions.agentos.agentos_router.adx.config import normalize_restart_policy
+        from agent_gateway.extensions.adx.config import normalize_restart_policy
         result['restart_policy'] = normalize_restart_policy(result['restart_policy'], field_name='sandbox.restart_policy')
     if result.get("runtime") != "runsc":
         # Idle pause and failover are create-time ADX options for checkpoint-capable

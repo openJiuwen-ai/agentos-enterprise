@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenswarm.extensions.agentos.agentos_router.adx.network import tool_policy
+from agent_gateway.extensions.adx.network import tool_policy
 
 SPEC = importlib.util.spec_from_file_location(
     "agentos_migration", Path(__file__).resolve().parents[2] / "deploy/agent-runtime/migration.py"

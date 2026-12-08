@@ -573,7 +573,8 @@ whl 包来源：`install` 时从 agentos 根目录匹配 `a2x_registry-*-py3-non
 
 `install` 时统一从 agentos 根目录（`deploy` 的同级目录）获取 whl 包：
 
-- **jiuwenswarm**：匹配 `jiuwenswarm-*-py3-none-any.whl`（如 `jiuwenswarm-0.2.3-py3-none-any.whl`，已包含 gateway）
+- **jiuwenswarm**：匹配 `jiuwenswarm-*-py3-none-any.whl`
+- **gateway**：匹配 `openjiuwen_agent_gateway-*-py3-none-any.whl`（拆仓后的 `openjiuwen-agent-gateway`，随 jiuwenswarm 模块以 `--no-deps` 一并安装；兼容旧名 `agent_gateway-*-py3-none-any.whl`）
 - **a2x-registry**：匹配 `a2x_registry-*-py3-none-any.whl`（agent-gateway 模块）
 
 ADX SDK 从包内 `adx-release.tar.gz` 校验 manifest 后安装。

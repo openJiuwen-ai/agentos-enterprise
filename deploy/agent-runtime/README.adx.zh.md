@@ -35,8 +35,9 @@ workspace 根目录与运行账号沿用 Workspace 组件的 `WORKSPACE_ACCESS_R
 
 ## 发布包与安装
 
-Server 包交付 Core、Swarm wheel、ADX release 和统一部署脚本。Core 必须包含
-`adx-environment` provider，Swarm 必须支持 `agentos_router` 的 ADX 后端、`builtin_launch` 和受管配置合成。
+Server 包交付 Core、Swarm wheel、Gateway wheel、ADX release 和统一部署脚本。Core 必须包含
+`adx-environment` provider；Gateway（`openjiuwen-agent-gateway`）必须支持 `agentos_router` 的 ADX 后端、
+`builtin_launch` 和受管配置合成，Swarm 提供 `jiuwenswarm-gateway` 入口并声明该依赖。
 安装器验证实际导入和运行用户权限；SDK 从同一 ADX release 经 manifest 校验后安装。
 A4P 及其依赖由服务端包 `wheels/a4p/` 交付，其他依赖按发布包安装流程准备。
 

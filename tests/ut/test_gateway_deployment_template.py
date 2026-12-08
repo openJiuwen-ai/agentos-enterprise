@@ -437,7 +437,7 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
     monkeypatch.setattr(deploy, "gateway_config", gateway_config)
     monkeypatch.setattr(deploy, "write_user_template", write_seed)
     monkeypatch.setattr(deploy, "apply_deployment_tracing", lambda *args, **kwargs: None)
-    monkeypatch.setitem(sys.modules, "jiuwenswarm.extensions.agentos.agentos_router.adx.workspace",
+    monkeypatch.setitem(sys.modules, "agent_gateway.extensions.adx.config",
                         SimpleNamespace(MIGRATION_ERROR_FILE="adx-test-error.json"))
     deploy.configure(settings)
     assert observed == [model if profile == "agentos" else "your-model-name"]

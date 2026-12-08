@@ -1216,7 +1216,7 @@ def check_business(settings):
 def check_components():
     from adx_environment import Environment  # noqa: F401
     from openjiuwen.extensions.sys_operation.sandbox.providers.adx_environment import _AdxEnvironmentBackend  # noqa: F401
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.config import AdxRouterConfig
+    from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
 

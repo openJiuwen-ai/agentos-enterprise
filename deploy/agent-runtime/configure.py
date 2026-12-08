@@ -770,8 +770,8 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
         or (values.get("TOOL_SANDBOX_EXECUTOR") or "").strip().lower() == "conch"
     )
     network = settings.get("network", {})
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.network import network_profile
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.config import DEFAULT_RESTART_POLICY, normalize_restart_policy
+    from agent_gateway.extensions.adx.network import network_profile
+    from agent_gateway.extensions.adx.config import DEFAULT_RESTART_POLICY, normalize_restart_policy
     agent_profile = network_profile(network.get("agent_profile", "N2"))
     tool_profile = network_profile(network.get("tool_profile", "N2"))
     tool_runtimes = runtime.get("tool_runtimes", [runtime.get("tool_runtime", "runsc")])
@@ -888,7 +888,7 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
     runsc_defaults = None
     if "runsc" in tool_runtimes:
         mounts = [{"type": "bind", "host_path": settings["ca_file"], "target": settings["ca_file"], "options": ["ro"]}]
-        from jiuwenswarm.extensions.agentos.agentos_router.adx.network import tool_policy
+        from agent_gateway.extensions.adx.network import tool_policy
         runsc_defaults = {"runtime": "runsc", "mounts": mounts,
             "env": {"SSL_CERT_FILE": settings["ca_file"]},
             "runtime_identity": {"user": str(account.pw_uid), "group": str(account.pw_gid), "name": account.pw_name},
@@ -956,7 +956,7 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
 def check_components():
     from adx_environment import Environment  # noqa: F401
     from openjiuwen.extensions.sys_operation.sandbox.providers.adx_environment import _AdxEnvironmentBackend  # noqa: F401
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.config import AdxRouterConfig
+    from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
 
@@ -1118,7 +1118,7 @@ def validate_user_configs(settings, *, failures=None):
                     migration_module().migrate_adx_sandbox(seed, defaults))
                 updated['_adx_source_digest'] = hashlib.sha256(source).hexdigest()
                 if settings["runtime"].get("agent_runtime") == "runsc":
-                    from jiuwenswarm.extensions.agentos.agentos_router.adx.network import agent_policy, workspace_model_origins
+                    from agent_gateway.extensions.adx.network import agent_policy, workspace_model_origins
                     agent_policy({"ingress_url": settings["runtime"]["node_ingress_url"],
                         "ingress_policy_peer": settings.get("network", {}).get("ingress_policy_peer")},
                         workspace_model_origins(str(user)), settings.get("network", {}).get("allowed_internal_origins", []),
@@ -1245,7 +1245,7 @@ def configure(settings):
     owner = template.stat()
     os.chown(seed_env, owner.st_uid, owner.st_gid)
     # Existing users retain model/IAM/session configuration and all data files.
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.workspace import MIGRATION_ERROR_FILE
+    from agent_gateway.extensions.adx.config import MIGRATION_ERROR_FILE
     import portalocker
     for user_config, updated in user_updates:
         try:

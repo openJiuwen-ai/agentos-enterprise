@@ -1,7 +1,7 @@
 [submodule "jiuwenswarm"]
 	path = jiuwenswarm
 	url = https://gitcode.com/openJiuwen/jiuwenswarm.git
-	branch = releases/0.2.8
+	branch = releases/0.2.10
 [submodule "conch"]
 	path = conch
 	url = https://gitcode.com/openeuler/Conch.git

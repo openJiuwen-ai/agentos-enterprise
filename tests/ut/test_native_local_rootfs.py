@@ -125,8 +125,8 @@ def test_builtin_local_image_is_resolved_before_gateway_config_is_written(settin
 
 @pytest.mark.asyncio
 async def test_prepared_builtin_config_is_consumed_without_image_lookup(settings, monkeypatch):
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.config import load_router_config
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.control_client import AdxControlClient
+    from agent_gateway.extensions.adx.config import load_router_config
+    from agent_gateway.extensions.adx.control_client import AdxControlClient
 
     monkeypatch.setenv("ADX_TOKEN", "test-only-key")
     settings["runtime"].update(agent_runtime="runsc", agent_image="agent:v1",
@@ -340,7 +340,7 @@ def test_disabled_conch_warns_and_configures_runsc(settings, tmp_path, monkeypat
 
 
 def test_configuration_validates_workspace_after_its_own_tracing_sync(settings, tmp_path, monkeypatch):
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.workspace import MIGRATION_ERROR_FILE
+    from agent_gateway.extensions.adx.config import MIGRATION_ERROR_FILE
 
     monkeypatch.setattr(deploy, "check_business", lambda _: None)
     users = Path(settings["workspace_root"])
@@ -395,7 +395,7 @@ def test_workspace_write_still_preserves_a_real_external_change(tmp_path):
 def test_workspace_migration_respects_conch_module_selection(
     settings, tmp_path, monkeypatch, conch_module, dotenv_selector, kind,
 ):
-    from jiuwenswarm.extensions.agentos.agentos_router.adx.workspace import MIGRATION_ERROR_FILE
+    from agent_gateway.extensions.adx.config import MIGRATION_ERROR_FILE
 
     monkeypatch.setenv("AGENTOS_CONCH_MODULE", conch_module)
     monkeypatch.setattr(deploy, "check_business", lambda _: None)
