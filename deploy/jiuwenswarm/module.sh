@@ -112,6 +112,10 @@ jiuwenswarm_run_deploy() {
     export SWARM_PYTHON="${ADX_BUSINESS_PYTHON:-python3.11}"
     # Existing Swarm archives select the AgentOS handlers with this nonempty marker.
     export SWARM_SETTINGS=agentos
+    # configure/ready 直接调用 configure.py，不经 Swarm 的 agentos_handler.sh；
+    # 这里补上与 handler 相同的 profile 默认值，确保配置写入 AgentOS 的
+    # domain/infra 布局，避免与 personal 布局冲突。
+    export JIUWENSWARM_RUNTIME_PROFILE="${JIUWENSWARM_RUNTIME_PROFILE:-agentos}"
     export SWARM_BINDINGS="${ADX_CONFIG_DIR:-/opt/adx/config}/deployment.env"
     # Enterprise owns the default application service identity, even before up.
     export SWARM_HOME="${HOME:-/root}"
