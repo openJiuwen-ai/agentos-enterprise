@@ -136,7 +136,7 @@ nab-index==0.0.13
 nab-python==0.0.13
 nab-resolver==0.0.13
 numpy==2.4.6
-oauthlib==3.3.1
+oauthlib==4.0.0
 onnxruntime==1.27.0
 openai==2.54.0
 openai-codex==0.144.4
