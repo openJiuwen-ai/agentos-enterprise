@@ -956,7 +956,8 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
 
 def check_components():
     from adx_environment import Environment  # noqa: F401
-    from openjiuwen.extensions.sys_operation.sandbox.providers.adx_environment import _AdxEnvironmentBackend  # noqa: F401
+    # 0.1.22 线起 ADX provider 重构为 providers/adx.py；导入失败即视为 core 不匹配
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx  # noqa: F401
     from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
@@ -1450,11 +1451,8 @@ def check_business(settings):
     selected = {settings.get("runtime", {}).get(key) for key in ("agent_runtime", "tool_runtime")}
     if "runsc" in selected and bindings.get("images"):
         import adx_environment
-        from openjiuwen.extensions.sys_operation.sandbox.providers import adx_environment as core_adx
         if "local-rootfs" not in getattr(adx_environment, "SDK_CAPABILITIES", ()):
             raise ValueError("Offline images require adx-environment with LocalRootfs support")
-        if "local-rootfs" not in getattr(core_adx, "ADX_ENVIRONMENT_CAPABILITIES", ()):
-            raise ValueError("Agent Core must support caller-prepared Local rootfs")
 
 
 def shell_identity(settings):

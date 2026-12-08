@@ -1215,7 +1215,8 @@ def check_business(settings):
 
 def check_components():
     from adx_environment import Environment  # noqa: F401
-    from openjiuwen.extensions.sys_operation.sandbox.providers.adx_environment import _AdxEnvironmentBackend  # noqa: F401
+    # 0.1.22 线起 ADX provider 重构为 providers/adx.py；导入失败即视为 core 不匹配
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx  # noqa: F401
     from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
@@ -1238,8 +1239,8 @@ def check_runtime_imports(settings):
                        "PYTHONDONTWRITEBYTECODE": "1"}
         subprocess.run([settings["python"], "-c",
                         "from jiuwenswarm.server.app_agentserver import main; "
-                        "from openjiuwen.extensions.sys_operation.sandbox.providers.adx_environment "
-                        "import _AdxEnvironmentBackend; from adx_environment import Environment"],
+                        "from openjiuwen.extensions.sys_operation.sandbox.providers import adx; "
+                        "from adx_environment import Environment"],
                        cwd=home, env=environment, check=True, timeout=60, **identity)
 
 
