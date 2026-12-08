@@ -413,7 +413,7 @@ prepare_core_wheel() {
   core_base="${AGENT_CORE_BASE_URL:-https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-os/dependencies/agent-core}"
   mkdir -p "${DOWNLOAD_DIR}/agent-core"
   SELECTED_CORE_WHEEL="${DOWNLOAD_DIR}/agent-core/openjiuwen-${OPENJIUWEN_VERSION}-py3-none-any.whl"
-  download_file "${core_base%/}/${OPENJIUWEN_VERSION}/dist/$(basename "${SELECTED_CORE_WHEEL}")" "${SELECTED_CORE_WHEEL}"
+  download_file "${core_base%/}/${OPENJIUWEN_VERSION}/$(basename "${SELECTED_CORE_WHEEL}")" "${SELECTED_CORE_WHEEL}"
 }
 
 prepare_agent_gateway_wheel() {
