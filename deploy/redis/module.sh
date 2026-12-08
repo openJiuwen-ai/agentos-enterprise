@@ -22,6 +22,6 @@ redis_install() {
 }
 
 redis_uninstall() {
-    # Application uninstall intentionally leaves redis running and preserves its data/password.
+    # Application uninstall intentionally leaves redis running and preserves its data.
     info "Standalone redis retained; stop its service separately with agentos.sh deinit"
 }

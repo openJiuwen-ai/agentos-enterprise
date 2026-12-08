@@ -265,10 +265,11 @@ def deployment_context(document, variables):
     agentos = settings.get("profile", "agentos" if "ADX_CONFIG_DIR" in variables else "standalone") == "agentos"
     for key, value in {
         "profile": "agentos" if agentos else "standalone",
+        "unauthenticated_tenant": "agentos",
         "business_env_file": variables.get("ADX_BUSINESS_ENV_FILE", str(_default_business_env_file())),
         "python": variables.get("ADX_BUSINESS_PYTHON", "python" + variables.get("PYTHON_VERSION", "3.11")),
         "tenant": "agentos", "namespace": variables.get("ADX_NAMESPACE", "adx"),
-        "token_file": str(config_dir / "secrets/agentos-tenant-key"),
+        "token_file": str(config_dir / "secrets/agentos-client-placeholder"),
         "ca_file": variables.get("ADX_CA_BUNDLE_FILE", "/etc/agentos/adx-ca-bundle.pem"),
         "ingress_url": "http://127.0.0.1:8080",
         "workspace_root": variables.get("WORKSPACE_ACCESS_ROOT") or workspace.get("WORKSPACE_ACCESS_ROOT") or "/home/agentos/users",

@@ -21,15 +21,8 @@ services:
       private_key: "${ADX_TLS_KEY}"
       server_name: "${ADX_TLS_SERVER_NAME}"
       peers: {}
-    bootstrap_credentials:
-    - key_file: ${ADX_CONFIG_DIR}/secrets/admin-key
-      tenant_id: admin
-      administrator: true
-      expires_at_unix_seconds: 0
-    - key_file: ${ADX_CONFIG_DIR}/secrets/agentos-tenant-key
-      tenant_id: agentos
-      administrator: false
-      expires_at_unix_seconds: 0
+    unauthenticated_tenant: agentos
+    bootstrap_credentials: []
     advertised_address: ${ADX_COORDINATOR_SCHEME}://${ADX_NODE_IP}:19500
     heartbeat_timeout_seconds: 30
     discovery_ttl_seconds: 15

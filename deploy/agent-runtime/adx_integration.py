@@ -472,7 +472,9 @@ def write_ingress_config(output, environment_file):
 
 def write_coordinator_config(output, environment_file):
     node = read_yaml(DEFAULTS / "coordinator.yaml")
-    storage = load_settings(environment_file).get("runtime", {}).get("checkpoint_storage")
+    settings = load_settings(environment_file)
+    config = next(item["config"] for item in node["services"] if item["role"] == "coordinator")
+    storage = settings.get("runtime", {}).get("checkpoint_storage")
     if storage is not None:
         if not isinstance(storage, dict):
             raise ValueError("runtime.checkpoint_storage must be a native ADX storage mapping")
@@ -485,7 +487,6 @@ def write_coordinator_config(output, environment_file):
         if kind not in fields:
             raise ValueError("unsupported checkpoint storage kind")
         if fields[kind]:
-            config = next(item["config"] for item in node["services"] if item["role"] == "coordinator")
             config["checkpoint_reclaimers"] = [{key: copy.deepcopy(storage[key]) for key in fields[kind] if key in storage}]
     coordinator = next(
         item["config"] for item in node["services"] if item["role"] == "coordinator"
@@ -907,6 +908,44 @@ def _persist_redis_ca(config_dir, source, *, name="redis-ca.crt", mode=0o600):
     return str(destination)
 
 
+def configure_redis(values, config, config_dir, node_ip, redis_host):
+    # 外置 Redis（ADX_REDIS_URL）不依赖本机 common 档位/口令文件；直接使用
+    # 调用方提供的 URL。rediss:// 时要求显式提供 ADX_REDIS_TLS_CA/CERT/KEY。
+    security = config.get("security") or {}
+    strict_mode = bool(str(security.get("certificate_path") or "").strip())
+    external_redis = os.environ.get("ADX_REDIS_URL", "").strip()
+    if external_redis:
+        if not external_redis.startswith(("redis://", "rediss://")):
+            raise ValueError("ADX_REDIS_URL must use redis:// or rediss://")
+        # 严格模式不允许用外置地址绕开 TLS 强制：明文 redis:// 在链路上无加密。
+        if strict_mode and not external_redis.startswith("rediss://"):
+            raise ValueError(
+                "security.certificate_path is enabled; ADX_REDIS_URL must use rediss:// "
+                "(plaintext external Redis is not allowed)"
+            )
+        values["ADX_DEPLOY_REDIS_URL"] = external_redis
+        if external_redis.startswith("rediss://"):
+            for env_name in ("ADX_REDIS_TLS_CA", "ADX_REDIS_TLS_CERT", "ADX_REDIS_TLS_KEY"):
+                if not os.environ.get(env_name, "").strip():
+                    raise ValueError(f"external rediss:// requires {env_name}")
+            # 只有 CA（公钥）落持久目录；客户端证书/明文私钥保持在 tmpfs。
+            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(
+                config_dir, os.environ["ADX_REDIS_TLS_CA"].strip()
+            )
+            values["ADX_REDIS_TLS_CERT"] = os.environ["ADX_REDIS_TLS_CERT"].strip()
+            values["ADX_REDIS_TLS_KEY"] = os.environ["ADX_REDIS_TLS_KEY"].strip()
+    else:
+        master = config["cluster"]["master_nodes"][0]
+        host = "127.0.0.1" if node_ip in config["cluster"]["master_nodes"] or master in ("127.0.0.1", "0.0.0.0", "localhost") else master
+        # 严格模式下使用 rediss://，并把 CA 路径注入 ADX 进程环境；否则保持 redis://。
+        redis_tls_ca = _redis_tls_ca(config)
+        redis_scheme = "rediss" if redis_tls_ca else "redis"
+        port = int(os.environ.get("ADX_REDIS_PORT") or "6379")
+        values["ADX_DEPLOY_REDIS_URL"] = f"{redis_scheme}://{redis_host or host}:{port}/"
+        if redis_tls_ca:
+            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(config_dir, redis_tls_ca)
+
+
 def _certificate_material(config, profile):
     """Resolve one manager profile's CA/certificate/key from the deploy contract.
 
@@ -1052,7 +1091,7 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
     values["ADX_CLUSTER_CONFIG"] = str(Path(config_path).resolve())
     settings = application_settings(values)
     if not Path(settings["token_file"]).is_file():
-        raise ValueError("business credential is missing; run Master up and verify the deployment SSH connection")
+        raise ValueError("ADX client credential is missing; run the agent-runtime deployment for this node")
     context = deployment_node_context(Path(values["ADX_PACKAGE_DIR"]), settings.get("network", {}), node_id=values.get("ADX_NODE_ID"))
     listeners, node_url = node_ingress_bindings(context, sandbox_bridge=sandbox_bridge)
     # 对外入口 8443 本期仍不启用；仅在显式配置 HTTPS ingress_url 时准备证书。
@@ -1097,46 +1136,7 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
     else:
         with os.fdopen(fd, "w") as stream:
             stream.write(secrets.token_hex(32) + "\n")
-    from urllib.parse import quote
-    # 外置 Redis（ADX_REDIS_URL）不依赖本机 common 档位/口令文件；直接使用
-    # 调用方提供的 URL。rediss:// 时要求显式提供 ADX_REDIS_TLS_CA。
-    security = config.get("security") or {}
-    strict_mode = bool(str(security.get("certificate_path") or "").strip())
-    external_redis = os.environ.get("ADX_REDIS_URL", "").strip()
-    if external_redis:
-        if not external_redis.startswith(("redis://", "rediss://")):
-            raise ValueError("ADX_REDIS_URL must use redis:// or rediss://")
-        # 严格模式不允许用外置地址绕开 TLS 强制：明文 redis:// 在链路上无加密。
-        if strict_mode and not external_redis.startswith("rediss://"):
-            raise ValueError(
-                "security.certificate_path is enabled; ADX_REDIS_URL must use rediss:// "
-                "(plaintext external Redis is not allowed)"
-            )
-        values["ADX_DEPLOY_REDIS_URL"] = external_redis
-        if external_redis.startswith("rediss://"):
-            for env_name in ("ADX_REDIS_TLS_CA", "ADX_REDIS_TLS_CERT", "ADX_REDIS_TLS_KEY"):
-                if not os.environ.get(env_name, "").strip():
-                    raise ValueError(f"external rediss:// requires {env_name}")
-            # 只有 CA（公钥）落持久目录；客户端证书/明文私钥保持在 tmpfs。
-            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(
-                config_dir, os.environ["ADX_REDIS_TLS_CA"].strip()
-            )
-            values["ADX_REDIS_TLS_CERT"] = os.environ["ADX_REDIS_TLS_CERT"].strip()
-            values["ADX_REDIS_TLS_KEY"] = os.environ["ADX_REDIS_TLS_KEY"].strip()
-    else:
-        password = Path(os.environ.get("ADX_REDIS_PASSWORD_FILE", "/etc/agentos/redis-password")).read_text().strip()
-        if not password:
-            raise ValueError("Redis password is empty; run init first")
-        master = config["cluster"]["master_nodes"][0]
-        host = "127.0.0.1" if node_ip in config["cluster"]["master_nodes"] or master in ("127.0.0.1", "0.0.0.0", "localhost") else master
-        # 严格模式下使用 rediss://，并把 CA 路径注入 ADX 进程环境；否则保持 redis://。
-        redis_tls_ca = _redis_tls_ca(config)
-        redis_scheme = "rediss" if redis_tls_ca else "redis"
-        values["ADX_DEPLOY_REDIS_URL"] = (
-            f"{redis_scheme}://:" + quote(password, safe="") + "@" + (redis_host or host) + ":6379/"
-        )
-        if redis_tls_ca:
-            values["ADX_REDIS_TLS_CA"] = _persist_redis_ca(config_dir, redis_tls_ca)
+    configure_redis(values, config, config_dir, node_ip, redis_host)
     spec = importlib.util.spec_from_file_location("agentos_local_images", Path(__file__).with_name("local_images.py"))
     images = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(images)

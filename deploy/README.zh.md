@@ -498,28 +498,27 @@ Redis 从 ADX coordinator 部署（supervisor 托管服务）中拆出，单独�
 - `install`（`redis/module.sh:redis_install`）只做**可用性校验**（早失败）：
   依次尝试 `REDIS_BIN_PATH` → ADX release 内 `redis-server` → 系统 PATH；
   均不可用时 install 失败中止并提示（自备 redis 设 `REDIS_BIN_PATH`）。不安装任何文件。
-- `uninstall`（`redis_uninstall`）为 no-op（同 etcd）：保留数据、口令与运行中的服务，
+- `uninstall`（`redis_uninstall`）为 no-op（同 etcd）：保留数据与运行中的服务，
   仅打印提示「停服务请用 `agentos.sh deinit`」。
 
 - 二进制复用 ADX release 内的 `redis-server`（`agent-runtime install` 解压；`REDIS_BIN_PATH` 可覆盖）
 - 数据落 `/var/lib/agentos/redis`（AOF，`appendfsync everysec`），`down`/`deinit`/`uninstall` 均保留
-- 口令落 `/etc/agentos/redis-password`（0600，与 ADX 侧共用；旧托管部署的口令/数据在首次 `init` 时自动迁移）
+- 内置 Redis 在明文和 mTLS 下均免密码。部署网络须受信；明文模式下能连到 Redis 端口的客户端均可读写，mTLS 模式还要求有效的客户端证书。多机只绑定回环和本机 Master 地址，`cluster_nodes` 可省略。升级先在 Master 执行 `agentos.sh init` 应用 Redis 配置，再在各节点执行 `agentos.sh up` 更新连接。
 - `up` 前置检查 redis 可达性（`redis.sh check`；master 探测本机，非 master 探测 coordinator-ip；设置了 `ADX_REDIS_URL` 时跳过）
 
 独立脚本 `deploy/redis.sh` 管理 unit 生命周期，`agentos.sh` 的 `init`/`deinit` 委托给它。
 
 | 子命令 | 说明 |
 | --- | --- |
-| `up` | 生成并启动 `agentos-redis.service`（非 master 节点跳过；保留数据与口令） |
+| `up` | 生成并启动 `agentos-redis.service`（非 master 节点跳过；保留数据） |
 | `down` | 停止并删除 unit（保留 `/var/lib/agentos/redis` 数据） |
-| `status` | 报告 `agentos-redis.service` 的 systemd 状态 + AUTH PING 探测（非 master 节点显示 N/A） |
+| `status` | 报告 `agentos-redis.service` 的 systemd 状态 + PING 探测（非 master 节点显示 N/A） |
 | `check` | 探测 redis 是否可达（master 探测本机 127.0.0.1，非 master 探测 coordinator-ip） |
 | `clean` | 清理 redis 数据目录（交互确认，`-y/--yes` 跳过） |
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `ADX_REDIS_PORT` | redis 端口（与 agent-runtime 部署一致） | `6379` |
-| `ADX_REDIS_PASSWORD` | 显式指定口令（优先于已有/迁移/生成） | 空 |
 | `REDIS_BIN_PATH` | redis-server 显式路径 | ADX release 内 |
 
 **mTLS**：`security.certificate_path` 非空时，`redis.sh up` 使用 manager 的 common 证书
@@ -529,8 +528,9 @@ Redis 从 ADX coordinator 部署（supervisor 托管服务）中拆出，单独�
 redis-server 必须由 `BUILD_TLS=yes` 构建；ADX 侧 `redis_url` 使用 `rediss://`，
 CA 与客户端证书/私钥通过 `ADX_REDIS_TLS_CA/CERT/KEY` 注入各 ADX 进程（客户端使用 internal 档位，
 与服务端 common 私钥分离）。外置 Redis 设置 `ADX_REDIS_URL` 时直接使用该 URL（`rediss://` 必须同时
-提供 `ADX_REDIS_TLS_CA/CERT/KEY`），不依赖本机 common 档位/口令文件。
-明文数据切 mTLS 需先 `./redis.sh down` 再 `up`（或走 `deinit → init`）。
+提供 `ADX_REDIS_TLS_CA/CERT/KEY`），不依赖本机 common 档位/口令文件，外置服务所需的用户名和密码仍可写在该 URL 中。
+内置服务配置或证书变化时，重复运行 `init` 将重启 Redis 并复用原数据目录。
+Redis 不设置开机自启；主机重启后由 `init` 准备 tmpfs 中的证书再启动。
 
 #### agent-gateway
 

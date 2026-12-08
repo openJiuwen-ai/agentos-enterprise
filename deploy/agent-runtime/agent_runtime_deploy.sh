@@ -49,10 +49,6 @@ ADX_INGRESS_CONFIG_FILE="${ADX_INGRESS_CONFIG_FILE:-${ADX_CONFIG_DIR}/deployment
 
 ADX_SECRETS_DIR="${ADX_CONFIG_DIR}/secrets"
 ADX_TLS_DIR="${ADX_CONFIG_DIR}/tls"
-ADX_ADMIN_KEY_FILE="${ADX_SECRETS_DIR}/admin-key"
-# 外置 Redis 口令文件：由 redis.sh（init）生成维护，与本脚本共用
-# （口令一致性保证 coordinator redis_url 与独立部署的 agentos-redis 匹配）
-ADX_REDIS_PASSWORD_FILE="${ADX_REDIS_PASSWORD_FILE:-/etc/agentos/redis-password}"
 
 # ===== 集群公共参数 =====
 ADX_NAMESPACE="${ADX_NAMESPACE:-adx}"
@@ -90,17 +86,10 @@ _adx_load_environment() {
 _adx_prepare_environment() {
     local node_ip
     node_ip=$(get_local_ip) || error "Cannot determine this node's configured IP"
-    if [ "${IS_MASTER}" = "1" ]; then
-        _adx_ensure_admin_key
-    fi
-    local credential_args=()
-    [ "${IS_MASTER}" != "1" ] || credential_args+=(--master-local)
-    # 外置 Redis（ADX_REDIS_URL）不需要本机 Redis 口令文件；只取业务 token。
-    [ -n "${ADX_REDIS_URL:-}" ] || credential_args+=(--redis-file "${ADX_REDIS_PASSWORD_FILE}")
     "${ADX_BUSINESS_PYTHON}" "${SCRIPT_DIR}/adx_credentials.py" \
-        --master "$(_adx_cfg coordinator-ip)" "${credential_args[@]}" \
-        --token-file "${ADX_SECRETS_DIR}/agentos-tenant-key" \
-        || error "Failed to provision ADX credentials through deployment SSH"
+        --secrets-dir "${ADX_SECRETS_DIR}" \
+        --redis-password-file "${ADX_REDIS_PASSWORD_FILE:-/etc/agentos/redis-password}" \
+        || error "Failed to prepare the local ADX client placeholder"
     local redis_host="${ADX_MASTER_HOST}"
     [ "${IS_MASTER}" != "1" ] || redis_host="127.0.0.1"
     local sandbox_bridge=0
@@ -199,19 +188,6 @@ _adx_require_adxctl() {
     [ -n "${ADXCTL_BIN}" ] || error "adxctl not found. Install the ADX release package first (see 'install')."
 }
 # ===== 密钥 / 证书生成 =====
-_adx_ensure_secret() {
-    local path="$1" bytes="$2"
-    mkdir -p "$(dirname "${path}")"
-    if [ ! -s "${path}" ]; then
-        (umask 077; openssl rand -hex "${bytes}" > "${path}") || error "failed to generate secret: ${path}"
-        chmod 600 "${path}"
-    fi
-}
-
-_adx_ensure_admin_key() {
-    _adx_ensure_secret "${ADX_ADMIN_KEY_FILE}" 32
-}
-
 # Reuse the ingress certificate only when it still covers this deployment's IP.
 _adx_ensure_ingress_cert() {
     mkdir -p "${ADX_TLS_DIR}"
@@ -246,19 +222,24 @@ _adx_config_hash() {
 # Record the config a unit/supervisor was started with. Comparing against this
 # marker (not a hash taken earlier in the same up) keeps retries safe after a
 # partially failed up that rewrote the YAML but did not restart the process.
+_adx_runtime_config_hash() {
+    # adxctl expands the Redis endpoint when it starts, even if the YAML is unchanged.
+    { _adx_config_hash "$1"; printf '%s' "${ADX_DEPLOY_REDIS_URL:-}"; } | sha256sum | awk '{print $1}'
+}
+
 _adx_applied_config_file() {
     printf '%s/adx-applied-config.hash\n' "$1"
 }
 
 _adx_mark_applied_config() {
     local conf="$1" state_dir="$2"
-    _adx_config_hash "${conf}" > "$(_adx_applied_config_file "${state_dir}")"
+    _adx_runtime_config_hash "${conf}" > "$(_adx_applied_config_file "${state_dir}")"
 }
 
 _adx_restart_changed_unit() {
     local svc="$1" conf="$2" state_dir="$3"
     local current applied
-    current=$(_adx_config_hash "${conf}")
+    current=$(_adx_runtime_config_hash "${conf}")
     applied="$(_adx_applied_config_file "${state_dir}")"
     if [ -f "${applied}" ] && [ "$(cat "${applied}")" = "${current}" ]; then
         return 0
@@ -278,7 +259,7 @@ _adx_restart_changed_supervisor() {
     local pidfile="${state_dir}/adx-supervisor.pid"
     local current applied
     [ -f "${pidfile}" ] && kill -0 "$(cat "${pidfile}")" 2>/dev/null || return 0
-    current=$(_adx_config_hash "${conf}")
+    current=$(_adx_runtime_config_hash "${conf}")
     applied="$(_adx_applied_config_file "${state_dir}")"
     if [ -f "${applied}" ] && [ "$(cat "${applied}")" = "${current}" ]; then
         return 0
@@ -413,9 +394,6 @@ _adx_assert_effective_config() {
 _adx_prepare_coordinator() {
     _adx_require_adxctl
     [ "${IS_MASTER}" = "1" ] || error "coordinator deployment is only for master nodes"
-
-    # 密钥：管理员 key（redis 口令由 redis.sh 管理，不在本脚本生成）
-    _adx_ensure_admin_key
 
     # 生成并校验
     mkdir -p "${ADX_STATE_DIR}" "${ADX_DATA_DIR}"
@@ -1128,7 +1106,7 @@ Environment Variables:
 Note:
   - 集群链路使用 network 安全模式；业务 Ingress 仅绑定回环和所选 runsc 节点的网桥地址。
   - 每台主机各执行一次 up；先 master（coordinator）节点，再非 master（node + ingress-api）节点。
-  - Gateway 使用回环 HTTP；runsc AgentServer 使用目标节点网桥 HTTP，两者均要求部署 token。
+  - Gateway 使用回环 HTTP；runsc AgentServer 使用目标节点网桥 HTTP，两者统一使用 agentos 受信租户。
 EOF
     exit 0
 }

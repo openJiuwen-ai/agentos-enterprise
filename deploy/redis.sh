@@ -11,7 +11,7 @@ set -euo pipefail
 #   - ADX coordinator 经 redis_url 外置接入（agent_runtime_deploy.sh 不再生成 redis 服务）
 #   - 二进制复用 ADX release 内的 redis-server（agent-runtime install 解压）
 #   - 数据落 /var/lib/agentos/redis（AOF），down/deinit 保留数据
-#   - 口令落 /etc/agentos/redis-password（0600），与 ADX 侧 redis_url 共用
+#   - 内置 Redis 依赖可信网络，单机监听回环，多机同时监听 Master 节点地址
 #
 # 用法:
 #   ./redis.sh up      # 生成并启动 redis unit（非 master 节点跳过）
@@ -30,7 +30,6 @@ AGENT_RUNTIME_REDIS_UNIT="/etc/systemd/system/${AGENT_RUNTIME_REDIS_SVC}.service
 AGENT_RUNTIME_REDIS_DATA_DIR="/var/lib/agentos/redis"
 AGENT_RUNTIME_REDIS_ETC_DIR="/etc/agentos"
 AGENT_RUNTIME_REDIS_CONF="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis.conf"
-AGENT_RUNTIME_REDIS_PASSWORD_FILE="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-password"
 # 旧版本曾把 common 证书复制到这里供开机自启引用。现在 unit 不再开机自启，
 # 私钥只允许留在 tmpfs；保留该路径仅用于 down/clean 清理历史残留副本。
 AGENT_RUNTIME_REDIS_TLS_DIR="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-tls"
@@ -38,9 +37,8 @@ AGENT_RUNTIME_REDIS_TLS_DIR="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-tls"
 ADX_REDIS_PORT="${ADX_REDIS_PORT:-6379}"
 YR_HEALTH_CHECK_RETRIES="${YR_HEALTH_CHECK_RETRIES:-30}"
 
-# 旧托管 Redis（supervisor 内嵌）的数据/口令位置：up 时自动迁移到独立目录（一次性）
+# 旧托管 Redis（supervisor 内嵌）的数据位置：up 时自动迁移到独立目录（一次性）
 AGENT_RUNTIME_REDIS_LEGACY_DATA_DIR="${ADX_DATA_DIR:-/opt/adx/data}/redis"
-AGENT_RUNTIME_REDIS_LEGACY_PASSWORD_FILE="/opt/adx/config/secrets/redis-password"
 
 # ===== 日志函数 =====
 info()    { echo -e "\033[36m=== $@ ===\033[0m"; }
@@ -224,18 +222,6 @@ _redis_bind_ip() {
     export REDIS_BIND_IP REDIS_BIND_ADDRS
 }
 
-# Redis 二进制是否带 TLS 支持（BUILD_TLS=yes）。
-_redis_binary_tls_supported() {
-    local bin="$1"
-    if command -v ldd >/dev/null 2>&1 && ldd "${bin}" 2>/dev/null | grep -qiE 'libssl|libcrypto'; then
-        return 0
-    fi
-    if command -v strings >/dev/null 2>&1 && strings "${bin}" 2>/dev/null | grep -q 'tls-port'; then
-        return 0
-    fi
-    return 1
-}
-
 # ===== 定位 redis-server（显式路径 → ADX release → 系统 PATH） =====
 _redis_bin_path() {
     local bin_path
@@ -275,33 +261,6 @@ _redis_ensure_bin_label() {
         && chcon -t bin_t "${bin_path%/}/redis-cli" 2>/dev/null || true
 }
 
-# ===== 口令生成（48 位 hex：满足 ADX 侧 32..512 可见 ASCII 约束且 URL 安全） =====
-_redis_gen_password() {
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 24
-    else
-        head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
-    fi
-}
-
-# ===== 口令文件准备：显式指定 > 已有保留 > 旧托管迁移 > 全新生成 =====
-_redis_ensure_password() {
-    mkdir -p "${AGENT_RUNTIME_REDIS_ETC_DIR}"
-    if [ -n "${ADX_REDIS_PASSWORD:-}" ]; then
-        printf '%s' "${ADX_REDIS_PASSWORD}" > "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}"
-    elif [ -f "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ]; then
-        :  # 已有口令：保留（down/up 反复使用同一口令，worker 侧 ADX_REDIS_URL 不失效）
-    elif [ -f "${AGENT_RUNTIME_REDIS_LEGACY_PASSWORD_FILE}" ]; then
-        cp "${AGENT_RUNTIME_REDIS_LEGACY_PASSWORD_FILE}" "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}"
-        info "migrated redis password from legacy managed file: ${AGENT_RUNTIME_REDIS_LEGACY_PASSWORD_FILE}"
-    else
-        _redis_gen_password > "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}"
-    fi
-    chmod 600 "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}"
-    [ -s "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ] \
-        || error "redis password file is empty: ${AGENT_RUNTIME_REDIS_PASSWORD_FILE}"
-}
-
 # ===== 数据目录准备（含旧托管数据一次性迁移） =====
 _redis_ensure_data_dir() {
     if [ ! -e "${AGENT_RUNTIME_REDIS_DATA_DIR}" ] && [ -d "${AGENT_RUNTIME_REDIS_LEGACY_DATA_DIR}" ]; then
@@ -311,10 +270,10 @@ _redis_ensure_data_dir() {
     mkdir -p "${AGENT_RUNTIME_REDIS_DATA_DIR}"
 }
 
-# ===== 生成 redis.conf（口令内联，0600；日志走 journald） =====
+# ===== 生成 redis.conf（0600；日志走 journald） =====
 _redis_generate_conf() {
-    local pw port_lines="" tls_lines=""
-    pw=$(cat "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}")
+    local port_lines="" tls_lines="" protection=yes
+    [ "${REDIS_BIND_ADDRS}" = "127.0.0.1" ] || protection=no
     if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
         port_lines="port 0
 tls-port ${ADX_REDIS_PORT}"
@@ -332,7 +291,7 @@ tls-ciphersuites \"${REDIS_TLS_CIPHERSUITES}\""
 bind ${REDIS_BIND_ADDRS}
 ${port_lines}
 ${tls_lines}
-requirepass ${pw}
+protected-mode ${protection}
 dir ${AGENT_RUNTIME_REDIS_DATA_DIR}
 appendonly yes
 appendfsync everysec
@@ -370,35 +329,25 @@ WantedBy=multi-user.target
 EOF
 }
 
-# ===== 健康探测：redis-cli AUTH PING（优先，验证口令一致性）→ TCP 连通（兜底） =====
-# 端口连通探测（不校验口令/TLS）：worker 首次 up 时口令尚未从 master 下发，
-# 前置检查只需确认 master 侧 Redis 已监听。
-_redis_port_open() {
-    local host="${1:-${REDIS_BIND_IP}}"
-    timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${ADX_REDIS_PORT}" 2>/dev/null
+# Use PING for local and remote readiness, including the first Worker startup.
+_redis_cli() {
+    local host="$1" bin cli
+    shift
+    bin=$(_redis_bin_path 2>/dev/null) || bin=""
+    cli="${bin%/*}/redis-cli"
+    if [ -z "${bin}" ] || [ ! -x "${cli}" ]; then
+        cli=$(command -v redis-cli) || return 1
+    fi
+    local -a args=(--raw -h "${host}" -p "${ADX_REDIS_PORT}")
+    if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
+        args+=(--tls --cacert "${REDIS_TLS_CA}"
+            --cert "${REDIS_CLIENT_TLS_CERT}" --key "${REDIS_CLIENT_TLS_KEY}")
+    fi
+    timeout 3 "${cli}" "${args[@]}" "$@"
 }
 
 _redis_ping() {
-    local host="${1:-${REDIS_BIND_IP}}" bin pw
-    bin=$(_redis_bin_path 2>/dev/null) || bin=""
-    # worker 首次 up 时本机口令文件还不存在（由 agent-runtime 后续从 master 下发）。
-    [ -r "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ] || return 1
-    pw=$(cat "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}")
-    if [ -n "${bin}" ] && [ -x "${bin%/*}/redis-cli" ]; then
-        if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
-            timeout 5 "${bin%/*}/redis-cli" --tls --cacert "${REDIS_TLS_CA}" \
-                --cert "${REDIS_CLIENT_TLS_CERT}" --key "${REDIS_CLIENT_TLS_KEY}" \
-                -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
-                | grep -q PONG
-        else
-            timeout 5 "${bin%/*}/redis-cli" -h "${host}" -p "${ADX_REDIS_PORT}" -a "${pw}" --no-auth-warning ping 2>/dev/null \
-                | grep -q PONG
-        fi
-    elif [ "${REDIS_TLS_ENABLED}" = "1" ]; then
-        return 1
-    else
-        timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${ADX_REDIS_PORT}" 2>/dev/null
-    fi
+    [ "$(_redis_cli "${1:-${REDIS_BIND_IP}}" PING 2>/dev/null)" = PONG ]
 }
 
 _redis_wait_healthy() {
@@ -412,8 +361,8 @@ _redis_wait_healthy() {
     return 1
 }
 
-# ===== up: 角色推导 → 口令/数据/配置 → 生成 unit → 启动（不设置开机自启）→ 健康检查 =====
-# 平滑升级：up 保留已有数据与口令；旧托管 Redis（supervisor 内嵌）的数据/口令自动迁移。
+# ===== up: 角色推导 → 数据/配置 → 生成 unit → 启动（不设置开机自启） → 健康检查 =====
+# 平滑升级：up 保留已有数据；旧托管 Redis（supervisor 内嵌）的数据自动迁移。
 redis_up() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
     _yr_has_systemd || error "systemd not available; redis.sh requires systemd"
@@ -427,38 +376,41 @@ redis_up() {
     _redis_tls_material
     _redis_bind_ip
     _redis_stage_tls_material
-    if [ "${REDIS_TLS_ENABLED}" = "1" ]; then
-        local redis_bin
-        redis_bin=$(_redis_bin_path) || error "Cannot locate redis-server; run './agentos.sh install' first or set REDIS_BIN_PATH"
-        _redis_binary_tls_supported "${redis_bin}" \
-            || error "redis-server does not support TLS; rebuild with BUILD_TLS=yes (${redis_bin})"
-    fi
-    _redis_ensure_password
+    mkdir -p "${AGENT_RUNTIME_REDIS_ETC_DIR}"
     _redis_ensure_data_dir
-    local conf_before unit_before
-    conf_before="$(cat "${AGENT_RUNTIME_REDIS_CONF}" 2>/dev/null || true)"
-    unit_before="$(cat "${AGENT_RUNTIME_REDIS_UNIT}" 2>/dev/null || true)"
     _redis_generate_conf
     _redis_generate_unit
     _redis_ensure_bin_label
     systemctl daemon-reload
-    # 证书只存在于 tmpfs：不设置开机自启，重启后必须由 init 先准备证书再启动。
+    local marker="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-applied.sha256" fingerprint
+    local -a files=("${AGENT_RUNTIME_REDIS_CONF}" "${AGENT_RUNTIME_REDIS_UNIT}")
+    if [ "${REDIS_TLS_ENABLED}" = 1 ]; then
+        files+=("${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}")
+    fi
+    fingerprint=$(sha256sum "${files[@]}" | sha256sum | awk '{print $1}')
+    # 证书只存在于 tmpfs，重启后由 init 准备证书再启动。
     systemctl disable "${AGENT_RUNTIME_REDIS_SVC}" >/dev/null 2>&1 || true
-    # systemctl start 对已 active 的 unit 是空操作；配置变化（例如
-    # tls-auth-clients no -> yes）必须 restart 才会生效。
-    if systemctl is-active --quiet "${AGENT_RUNTIME_REDIS_SVC}" \
-        && { [ "${conf_before}" != "$(cat "${AGENT_RUNTIME_REDIS_CONF}" 2>/dev/null || true)" ] \
-            || [ "${unit_before}" != "$(cat "${AGENT_RUNTIME_REDIS_UNIT}" 2>/dev/null || true)" ]; }; then
-        info "Redis configuration changed; restarting ${AGENT_RUNTIME_REDIS_SVC}"
-        systemctl restart "${AGENT_RUNTIME_REDIS_SVC}" \
-            || error "Failed to restart ${AGENT_RUNTIME_REDIS_SVC}"
+    if [ -f "${marker}" ] && [ "$(cat "${marker}")" = "${fingerprint}" ]; then
+        systemctl start "${AGENT_RUNTIME_REDIS_SVC}"
     else
-        systemctl start "${AGENT_RUNTIME_REDIS_SVC}" \
-            || error "Failed to start ${AGENT_RUNTIME_REDIS_SVC}"
+        systemctl restart "${AGENT_RUNTIME_REDIS_SVC}"
     fi
 
     _redis_wait_healthy \
         || error "${AGENT_RUNTIME_REDIS_SVC} not healthy, see: journalctl -u ${AGENT_RUNTIME_REDIS_SVC}"
+    # Older PR builds published the tenant token to Redis and installed a dedicated nft table.
+    # Their marker stored sha256sum output with filenames. Retire only those managed artifacts.
+    if [ -f "${marker}" ] && grep -Fq "  ${AGENT_RUNTIME_REDIS_CONF}" "${marker}"; then
+        local deleted rules="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-access.nft"
+        deleted=$(_redis_cli "${REDIS_BIND_IP}" DEL "agentos:${ADX_NAMESPACE:-adx}:bootstrap:tenant-key")
+        [[ "${deleted}" =~ ^[01]$ ]] || error "Failed to retire the legacy Redis bootstrap key"
+        if [ -f "${rules}" ] && grep -Fxq 'add table ip agentos_redis' "${rules}"; then
+            command -v nft >/dev/null || error "nft is needed to remove the previous agentos_redis table"
+            if nft list table ip agentos_redis >/dev/null 2>&1; then nft delete table ip agentos_redis; fi
+            rm -f "${rules}"
+        fi
+    fi
+    printf '%s\n' "${fingerprint}" > "${marker}"
     success "${AGENT_RUNTIME_REDIS_SVC} up (data at ${AGENT_RUNTIME_REDIS_DATA_DIR})"
 }
 
@@ -487,9 +439,8 @@ redis_check() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
     _redis_tls_material
 
-    local host is_master=0
+    local host
     if _yr_cfg is-master-node 2>/dev/null; then
-        is_master=1
         _redis_bind_ip
         host="${REDIS_BIND_IP}"
     else
@@ -497,20 +448,8 @@ redis_check() {
         [ -n "${host}" ] || error "Cannot determine master IP (master_nodes) from config.yaml"
     fi
 
-    if [ -r "${AGENT_RUNTIME_REDIS_PASSWORD_FILE}" ]; then
-        if _redis_ping "${host}"; then
-            info "redis reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED})"
-            return 0
-        fi
-        # 口令文件已存在说明凭据已下发，此时 PING 失败是真实的口令/TLS 问题，
-        # 不能再退化为端口探测把它误判为可达。
-        warning "redis ping failed at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED}); check password/certificate material"
-        return 1
-    fi
-    # worker 首次 up 时 /etc/agentos/redis-password 尚未由 agent-runtime 从 master
-    # 下发；只有这种“口令尚未就绪”的情况才退化为端口连通探测。
-    if [ "${is_master}" = "0" ] && _redis_port_open "${host}"; then
-        info "redis reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED}, credentials not provisioned yet)"
+    if _redis_ping "${host}"; then
+        info "redis reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED})"
         return 0
     fi
     warning "redis not reachable at ${host}:${ADX_REDIS_PORT} (tls=${REDIS_TLS_ENABLED})"
@@ -635,11 +574,11 @@ Redis 从 ADX coordinator 部署（supervisor 托管）中拆出：
 角色推导读取 ~/.agentos/deploy/config.yaml：
   - 仅 master 节点生成并启动 agentos-redis.service（非 master 节点跳过）
   - redis-server 二进制复用 ADX release（/opt/adx/current/bin），可用 REDIS_BIN_PATH 覆盖
-  - 数据 /var/lib/agentos/redis（AOF）、口令 /etc/agentos/redis-password（0600）
+  - 数据 /var/lib/agentos/redis（AOF）
 
 Commands:
   up              生成并启动 agentos-redis.service（非 master 节点跳过）
-                  保留已有数据与口令；旧托管 Redis（supervisor 内嵌）的数据/口令自动迁移
+                  保留已有数据；旧托管 Redis（supervisor 内嵌）的数据自动迁移
   down            停止并删除 agentos-redis.service（保留 /var/lib/agentos/redis 数据）
                   便于 restart 反复使用；清数据仅由显式 clean 完成
   check           探测 redis 是否可达（master 探测本机，非 master 探测 coordinator-ip）
@@ -651,7 +590,6 @@ Commands:
 
 Environment:
   ADX_REDIS_PORT            redis 端口（默认 6379，与 agent-runtime 部署一致）
-  ADX_REDIS_PASSWORD        显式指定口令（优先于已有/迁移/生成）
   REDIS_BIN_PATH            redis-server 显式路径（默认 ADX release 内）
   PYTHON_VERSION         Python 版本（默认 3.11）
   YR_HEALTH_CHECK_RETRIES   up 健康检查重试次数（默认 30，每次 1s）

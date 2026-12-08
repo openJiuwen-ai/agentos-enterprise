@@ -70,6 +70,11 @@ rm -f "$TRACE"
 _adx_restart_changed_supervisor "$CONF" "$STATE"
 [ ! -s "$TRACE" ] || { echo 'case5: unexpected stop'; exit 1; }
 
+# The same YAML must be reapplied when its Redis connection changes.
+ADX_DEPLOY_REDIS_URL=redis://127.0.0.1:6379/
+_adx_restart_changed_unit adx-node "$CONF" "$STATE"
+grep -Fqx 'restart:adx-node' "$TRACE" || { echo 'Redis endpoint change missed'; exit 1; }
+
 # 6. no supervisor pidfile: nothing to do
 rm -f "$STATE/adx-supervisor.pid" "$TRACE"
 _adx_restart_changed_supervisor "$CONF" "$STATE"

@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 schema_version: 1
 profile: ingress-api
+unauthenticated_tenant: agentos
 internal_security: ${ADX_INTERNAL_SECURITY}
 package_dir: ${ADX_PACKAGE_DIR}
 state_dir: ${ADX_INGRESS_STATE_DIR}

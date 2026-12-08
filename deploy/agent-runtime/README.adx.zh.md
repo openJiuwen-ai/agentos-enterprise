@@ -126,7 +126,7 @@ ADX 内部服务默认使用 `19500–19503`，避开 AgentOS Gateway 为三方 
 首次安装沿用 ADX 发布包 `etc/examples/sandboxd/sandboxd.toml` 中的地址池；已有安装保留
 `/etc/agentos/sandboxd/sandboxd.toml` 的 `plugin.network.ip_range`。自定义网段在该配置文件中设置，
 后续 `up` 会据此生成网桥服务地址。
-网桥 ingress 只允许工具生命周期、执行、文件及必要查询路由；HTTP 仍校验 API token。
+网桥 ingress 只允许工具生命周期、执行、文件及必要查询路由；HTTP 使用下文所选的 ADX 鉴权模式。
 显式 HTTP-only 部署不生成入口证书；可选 HTTPS 路径继续使用匹配地址的证书及 CA 校验。
 
 AgentOS 启用 sandboxd iptables ACL、关闭 local OUTPUT DNAT，不下发宿主端口映射，
@@ -213,17 +213,30 @@ adxlet 的 `execd_env`，覆盖沙箱内 Execd。
 - 修改开关后执行 `agentos.sh up`：systemd 模式下配置变化的 unit 会重启；
   进程模式（`--no-systemd`）下配置变化的 supervisor 也会重启。
 
-## 凭据与配置兼容
+## 凭据与配置
 
-Master 生成部署级 API token，Worker 经部署账号的密钥 SSH、严格主机校验获取。
-Gateway 和 AgentServer 共用该 token；runtime-control 使用另一套执行实例凭据。
-Gateway 服务环境保存 `ADX_TOKEN`，AgentServer 创建时使用应用专用
-`JIUWENSWARM_ADX_API_TOKEN`，入口在读取用户 dotenv 前将其提供给 SDK。
-工具沙箱不继承 API token 或 AgentServer 专属节点上下文挂载。
-共享 token 不构成逐用户资源授权，本方案收敛网络访问范围。
+AgentOS 统一使用 `agentos` 受信单租户。Coordinator、API Server 和 Ingress
+采用同一配置，能访问 ADX API 的调用方均归入 `agentos` 租户并具备管理权限。
+业务登录由 AgentOS 自身处理，ADX API 的可达范围由部署网络限制。
 
-配额监控（`deploy/afs/quota_watchdog.py`）不持有 ADX 凭据：部署以
-`unauthenticated_tenant`（可信单租户）运行，入口不校验 API Key，服务端把请求
+每个节点在本地准备固定的 `agentos-client-placeholder`，供现有 Gateway 和
+AgentServer SDK 使用；它不具有鉴权作用。执行 `agentos.sh up` 时会删除部署
+`secrets` 目录内遗留的 `agentos-tenant-key` 和 `admin-key`。
+托管 Redis 的可达性检查通过后，还会清理该目录内的旧 `redis-password` 和
+`/etc/agentos/redis-password`（可由原 `ADX_REDIS_PASSWORD_FILE` 指定）；
+外置 Redis 的配置和密码文件保持原样。
+Gateway 服务环境使用 `ADX_TOKEN`，AgentServer 使用应用专用
+`JIUWENSWARM_ADX_API_TOKEN` 传递该占位值。工具沙箱不继承这些环境变量。
+
+`runtime-control-key` 是 adxlet 的节点主密钥，用于派生各沙箱的执行凭证。
+它以 0600 权限保存在节点，保证 adxlet 重启后已有 Execd 可以重连；
+沙箱只获得自身的派生凭证，主密钥不进入沙箱。
+
+启用 Redis mTLS 时使用本仓库钉版的 ADX 发布包，支持 `rediss://` 和
+`ADX_REDIS_TLS_CA/CERT/KEY`；客户端使用 internal 证书，服务端使用 common 证书。
+
+配额监控（`deploy/afs/quota_watchdog.py`）使用受信单租户模式，不持有 ADX 凭据：
+入口不校验 API Key，服务端把请求
 固定映射到部署租户并赋予 administrator，因此治理接口（带原因删除 / host-path
 黑名单 / 挂载反查）无需专用 key 即可调用。watchdog 的
 `AFS_QUOTA_ADX_TOKEN_FILE` 留空即不发送 `Authorization`。
