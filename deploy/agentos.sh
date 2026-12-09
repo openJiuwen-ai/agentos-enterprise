@@ -225,8 +225,8 @@ _validate_bind_ip() {
 # 证书路径解析、校验、解密与分发全部收敛在 scripts/security_certs.py：
 #   - 本脚本只读取开关；AFS install 以及 init/up 前准备 0600 明文副本，在 deinit/uninstall 后清理；
 #   - 证书档位按最终 MODULES 推导：agent-runtime/afs -> internal，etcd/redis/
-#     workspace-storage/agent-gateway -> common，jiuwenswarm -> public+common；
-#     Execd/Runtime Control/jiuwenbox 无证书。
+#     workspace-storage/agent-gateway/jiuwenbox -> common，jiuwenswarm -> public+common；
+#     Execd/Runtime Control 无证书。jiuwenbox 的 common 档只作 etcd 客户端。
 #   - 组件的消费契约是 ${AGENTOS_CERT_RUNTIME_DIR}/material.env（prepare 生成并导出）。
 _security_config_path() {
     local source="${SCRIPT_DIR}/config.yaml"
@@ -274,13 +274,13 @@ _prepare_security_certs() {
         unset AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY
         return 0
     fi
-    # jiuwenbox/jiuwenswarm 的 etcd 客户端目前只支持明文 endpoint，不具备
-    # client-cert-auth 能力；严格模式下其 etcd 同步会失败，显式告警避免静默。
+    # jiuwenswarm 的 etcd 客户端由 configure.py 按严格模式改写 endpoint。
+    # jiuwenbox 部署脚本在 certificate_path 非空时使用 https:// 和 common 客户端证书。
     # agent-gateway 的 agent-registry 支持 A2X_REGISTRY_ETCD_TLS_*，已配齐时不误报。
     local module
     for module in "${MODULES[@]}"; do
         case "${module}" in
-            jiuwenbox|jiuwenswarm)
+            jiuwenswarm)
                 warning "${module} still uses plaintext etcd endpoints by default; its etcd-backed sync will fail against mTLS etcd until ${module} is configured with client certificates"
                 ;;
             agent-gateway)

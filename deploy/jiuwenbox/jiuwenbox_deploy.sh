@@ -76,6 +76,9 @@ Environment:
   JIUWENBOX_WORKERS (default 16) / JIUWENBOX_WARM_POOL (default 128)
   JIUWENBOX_WARM_POOL_WORKERS (default 32)
   JIUWENBOX_ETCD_ENDPOINTS  (empty = fill from ~/.agentos/deploy/config.yaml etcd_nodes)
+  JIUWENBOX_ETCD_TLS_CA / JIUWENBOX_ETCD_TLS_CERT / JIUWENBOX_ETCD_TLS_KEY
+                         HTTPS etcd client certificate. Empty in strict mode is
+                         filled from AGENTOS_CERT_CA and AGENTOS_CERT_COMMON_CERT/KEY.
 
 Notes:
   install 按操作系统安装系统依赖：openEuler 用 yum（iproute），Ubuntu 用 apt（iproute2）。
@@ -383,36 +386,156 @@ _jiuwenbox_has_systemd() {
   command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
 }
 
-# Fill JIUWENBOX_ETCD_ENDPOINTS the same way jiuwenswarm check_handler fills
-# ETCD_ENDPOINTS: join cluster.etcd_nodes as http://ip:32379. An explicit
-# env value wins. Missing config / nodes -> empty (watcher stays off).
-_jiuwenbox_etcd_endpoints() {
-  if [ -n "${JIUWENBOX_ETCD_ENDPOINTS:-}" ]; then
-    printf '%s' "${JIUWENBOX_ETCD_ENDPOINTS}"
-    return 0
-  fi
-  local config_file="${HOME:-/root}/.agentos/deploy/config.yaml"
+# Strict mode is security.certificate_path. Empty means plaintext http.
+_jiuwenbox_certificate_path() {
+  local config_file="${HOME:-/root}/.agentos/deploy/config.yaml" py
   [ -f "${config_file}" ] || return 0
-  local py etcd_port="${YR_ETCD_CLIENT_PORT:-32379}" endpoints="" nodes="" node
   py="$(python_bin)"
-  if command -v "${py}" >/dev/null 2>&1 && "${py}" -c 'import yaml' >/dev/null 2>&1; then
-    nodes=$("${py}" -c '
+  command -v "${py}" >/dev/null 2>&1 || return 0
+  "${py}" -c 'import yaml' >/dev/null 2>&1 || return 0
+  "${py}" -c '
 import sys, yaml
 try:
     with open(sys.argv[1]) as f:
-        cfg = yaml.safe_load(f)
-    nodes = (cfg or {}).get("cluster", {}).get("etcd_nodes", []) or []
+        cfg = yaml.safe_load(f) or {}
+    security = cfg.get("security") or {}
+    if not isinstance(security, dict):
+        security = {}
+    print(str(security.get("certificate_path") or "").strip(), end="")
+except Exception:
+    print("", end="")
+' "${config_file}" 2>/dev/null || true
+}
+
+_jiuwenbox_etcd_scheme() {
+  if [ -n "$(_jiuwenbox_certificate_path)" ]; then
+    printf 'https'
+  else
+    printf 'http'
+  fi
+}
+
+# Prefix bare host:port entries. An explicit scheme must match strict mode.
+_jiuwenbox_normalize_etcd_endpoints() {
+  local raw="$1" scheme="$2" endpoints="" ep _ifs_old
+  _ifs_old="${IFS}"
+  IFS=','
+  for ep in ${raw}; do
+    ep="${ep#"${ep%%[![:space:]]*}"}"
+    ep="${ep%"${ep##*[![:space:]]}"}"
+    [ -n "${ep}" ] || continue
+    case "${ep}" in
+      http://*)
+        [ "${scheme}" = "http" ] \
+          || error "JIUWENBOX_ETCD_ENDPOINTS scheme does not match ${scheme} mode: ${ep}" ;;
+      https://*)
+        [ "${scheme}" = "https" ] \
+          || error "JIUWENBOX_ETCD_ENDPOINTS scheme does not match ${scheme} mode: ${ep}" ;;
+      *://*)
+        error "JIUWENBOX_ETCD_ENDPOINTS has an unsupported scheme: ${ep}" ;;
+      *)
+        ep="${scheme}://${ep}" ;;
+    esac
+    [ -n "${endpoints}" ] && endpoints="${endpoints},"
+    endpoints="${endpoints}${ep}"
+  done
+  IFS="${_ifs_old}"
+  printf '%s' "${endpoints}"
+}
+
+_jiuwenbox_etcd_nodes() {
+  local config_file="${HOME:-/root}/.agentos/deploy/config.yaml" py
+  [ -f "${config_file}" ] || return 0
+  py="$(python_bin)"
+  command -v "${py}" >/dev/null 2>&1 || return 0
+  "${py}" -c 'import yaml' >/dev/null 2>&1 || return 0
+  "${py}" -c '
+import sys, yaml
+try:
+    with open(sys.argv[1]) as f:
+        cfg = yaml.safe_load(f) or {}
+    nodes = (cfg.get("cluster") or {}).get("etcd_nodes", []) or []
     print(" ".join(str(n).strip() for n in nodes if str(n).strip()), end="")
 except Exception:
     print("", end="")
-' "${config_file}" 2>/dev/null) || true
+' "${config_file}" 2>/dev/null || true
+}
+
+# Same source as etcd.sh: exported AGENTOS_CERT_* when already complete,
+# otherwise material.env. The result is written only into JIUWENBOX_ETCD_TLS_*.
+_jiuwenbox_load_cert_material() {
+  if [ -n "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+    && [ -n "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+    && [ -n "${AGENTOS_CERT_CA:-}" ]; then
+    return 0
   fi
-  for node in ${nodes}; do
-    echo "${node}" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
-    [ -n "${endpoints}" ] && endpoints="${endpoints},"
-    endpoints="${endpoints}http://${node}:${etcd_port}"
-  done
-  printf '%s' "${endpoints}"
+  local runtime envfile
+  runtime="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+  envfile="${runtime}/material.env"
+  if [ -f "${envfile}" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "${envfile}"
+    set +a
+  fi
+}
+
+# Fill JIUWENBOX_ETCD_ENDPOINTS from cluster.etcd_nodes. Strict mode uses
+# https:// and the common client certificate, the same switch as etcd itself.
+# An explicit env value wins after scheme normalization. Missing nodes -> empty.
+_jiuwenbox_prepare_etcd() {
+  local scheme nodes node port endpoints=""
+  scheme="$(_jiuwenbox_etcd_scheme)"
+  if [ -n "${JIUWENBOX_ETCD_ENDPOINTS:-}" ]; then
+    JIUWENBOX_ETCD_ENDPOINTS="$(_jiuwenbox_normalize_etcd_endpoints "${JIUWENBOX_ETCD_ENDPOINTS}" "${scheme}")"
+  else
+    port="${YR_ETCD_CLIENT_PORT:-32379}"
+    nodes="$(_jiuwenbox_etcd_nodes)"
+    for node in ${nodes}; do
+      echo "${node}" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+      [ -n "${endpoints}" ] && endpoints="${endpoints},"
+      endpoints="${endpoints}${scheme}://${node}:${port}"
+    done
+    JIUWENBOX_ETCD_ENDPOINTS="${endpoints}"
+  fi
+  if [ -z "${JIUWENBOX_ETCD_ENDPOINTS}" ]; then
+    warning "JIUWENBOX_ETCD_ENDPOINTS unset and no etcd_nodes in config.yaml; policy sync disabled"
+    return 0
+  fi
+  info "JIUWENBOX_ETCD_ENDPOINTS=${JIUWENBOX_ETCD_ENDPOINTS}"
+  if [ "${scheme}" != "https" ]; then
+    return 0
+  fi
+  if [ -n "${JIUWENBOX_ETCD_TLS_CA:-}" ] \
+    || [ -n "${JIUWENBOX_ETCD_TLS_CERT:-}" ] \
+    || [ -n "${JIUWENBOX_ETCD_TLS_KEY:-}" ]; then
+    if [ -z "${JIUWENBOX_ETCD_TLS_CA:-}" ] \
+      || [ -z "${JIUWENBOX_ETCD_TLS_CERT:-}" ] \
+      || [ -z "${JIUWENBOX_ETCD_TLS_KEY:-}" ]; then
+      error "etcd TLS certs partially set; provide all of JIUWENBOX_ETCD_TLS_CA/CERT/KEY or none"
+    fi
+  else
+    _jiuwenbox_load_cert_material
+    JIUWENBOX_ETCD_TLS_CA="${AGENTOS_CERT_CA:-}"
+    JIUWENBOX_ETCD_TLS_CERT="${AGENTOS_CERT_COMMON_CERT:-}"
+    JIUWENBOX_ETCD_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
+  fi
+  if [ -z "${JIUWENBOX_ETCD_TLS_CA:-}" ] || [ ! -r "${JIUWENBOX_ETCD_TLS_CA}" ] \
+    || [ -z "${JIUWENBOX_ETCD_TLS_CERT:-}" ] || [ ! -r "${JIUWENBOX_ETCD_TLS_CERT}" ] \
+    || [ -z "${JIUWENBOX_ETCD_TLS_KEY:-}" ] || [ ! -r "${JIUWENBOX_ETCD_TLS_KEY}" ]; then
+    error "strict mode enabled but common certificate material is missing (ca/cert/key); run './agentos.sh init' first"
+  fi
+}
+
+_jiuwenbox_write_etcd_env() {
+  if [[ -n "${JIUWENBOX_ETCD_ENDPOINTS:-}" ]]; then
+    echo "Environment=JIUWENBOX_ETCD_ENDPOINTS=${JIUWENBOX_ETCD_ENDPOINTS}" >> "${JIUWENBOX_DROPIN}"
+  fi
+  if [[ -n "${JIUWENBOX_ETCD_TLS_CA:-}" ]]; then
+    echo "Environment=JIUWENBOX_ETCD_TLS_CA=${JIUWENBOX_ETCD_TLS_CA}" >> "${JIUWENBOX_DROPIN}"
+    echo "Environment=JIUWENBOX_ETCD_TLS_CERT=${JIUWENBOX_ETCD_TLS_CERT}" >> "${JIUWENBOX_DROPIN}"
+    echo "Environment=JIUWENBOX_ETCD_TLS_KEY=${JIUWENBOX_ETCD_TLS_KEY}" >> "${JIUWENBOX_DROPIN}"
+  fi
 }
 
 # 生成 unit + drop-in 并 enable --now。调用方已完成 policy / 目录 / 前置检查。
@@ -517,9 +640,7 @@ EOF
   if [[ -n "${SAVE_LOGS_DIR:-}" ]]; then
     echo "Environment=JIUWENBOX_SAVE_LOGS_DIR=${SAVE_LOGS_DIR}" >> "${JIUWENBOX_DROPIN}"
   fi
-  if [[ -n "${JIUWENBOX_ETCD_ENDPOINTS:-}" ]]; then
-    echo "Environment=JIUWENBOX_ETCD_ENDPOINTS=${JIUWENBOX_ETCD_ENDPOINTS}" >> "${JIUWENBOX_DROPIN}"
-  fi
+  _jiuwenbox_write_etcd_env
 
   systemctl daemon-reload
   systemctl reset-failed "${JIUWENBOX_SVC}" 2>/dev/null || true
@@ -612,14 +733,7 @@ start_on_this_host() {
   info "generated jiuwenbox policy: ${policy_file}"
   POLICY_ABS="${policy_file}"
 
-  local etcd_endpoints
-  etcd_endpoints="$(_jiuwenbox_etcd_endpoints)"
-  if [ -n "${etcd_endpoints}" ]; then
-    JIUWENBOX_ETCD_ENDPOINTS="${etcd_endpoints}"
-    info "JIUWENBOX_ETCD_ENDPOINTS=${JIUWENBOX_ETCD_ENDPOINTS}"
-  else
-    warning "JIUWENBOX_ETCD_ENDPOINTS unset and no etcd_nodes in config.yaml; policy sync disabled"
-  fi
+  _jiuwenbox_prepare_etcd
 
   # systemd 托管含开机自启动，而 RUN_DIR 默认在 /tmp（重启即清空），
   # policy 留在那里会导致重启后服务起不来，故另存一份到持久目录。
@@ -664,6 +778,13 @@ start_on_this_host() {
   [[ -n "${UDS_MODE:-}" ]] && start_env+=("JIUWENBOX_UDS_MODE=$UDS_MODE")
   [[ -n "${SAVE_LOGS_DIR:-}" ]] && start_env+=("JIUWENBOX_SAVE_LOGS_DIR=$SAVE_LOGS_DIR")
   [[ -n "${JIUWENBOX_ETCD_ENDPOINTS:-}" ]] && start_env+=("JIUWENBOX_ETCD_ENDPOINTS=$JIUWENBOX_ETCD_ENDPOINTS")
+  if [[ -n "${JIUWENBOX_ETCD_TLS_CA:-}" ]]; then
+    start_env+=(
+      "JIUWENBOX_ETCD_TLS_CA=$JIUWENBOX_ETCD_TLS_CA"
+      "JIUWENBOX_ETCD_TLS_CERT=$JIUWENBOX_ETCD_TLS_CERT"
+      "JIUWENBOX_ETCD_TLS_KEY=$JIUWENBOX_ETCD_TLS_KEY"
+    )
+  fi
   server_args=(--log-level "$log_level")
   [[ -n "${SAVE_LOGS_DIR:-}" ]] && server_args+=(--save-logs "$SAVE_LOGS_DIR")
 

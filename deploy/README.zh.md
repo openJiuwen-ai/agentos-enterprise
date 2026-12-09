@@ -343,7 +343,7 @@ security:
 
 - **开关语义**：`certificate_path` 非空即严格模式。`init`/`up` 在启动任何组件前执行证书校验与部署侧解密；证书缺失、不可读、过期、SAN 不匹配、EKU 缺失、私钥不匹配、证书链不通或解密不可用都会 **fail-closed**，不会回退明文。当前 ADX/etcd/Redis 等组件的 TLS 消费改造尚未全部完成，模板先留空（默认关闭）；各组件改造完成后改回推荐值 `/opt/agentos/deploy/external/`。若启用 AFS，该路径为空时 AFS 使用无证书 Plain，非空时使用全程加密 mTLS。
 - **证书来源**：manager 统一签发的 `/opt/agentos/deploy/external/`，目录结构 `ca.crt` + `public/`、`internal/`、`common/`（每个档位含 `server.crt`、`server.key`、`cert.json`）。本工具不生成/续签证书，只消费路径。
-- **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。`public` 用于 jiuwenswarm（Gateway 19000 服务端）；19001 的 TUI/ACP 入口不在 TLS 管理范围内。`jiuwenswarm` 还需要 `common` 作为 etcd/Registry/auth 客户端身份，因此 Gateway 同时消费 `public`+`common`。Execd / Runtime Control 无证书，不参与校验；`jiuwenbox` 无证书；`agent-gateway` 模块是 A2X Registry，服务端与 etcd 客户端都使用 `common`。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
+- **档位与消费方**：`internal` 用于 ADX（agent-runtime）、AFS，以及 Redis 客户端（ADX/`redis-cli`）；`common` 用于 etcd、Redis 服务端、workspace-storage 的 etcd 客户端。`redis` 模块因此同时需要 `common` 与 `internal` 两档。`public` 用于 jiuwenswarm（Gateway 19000 服务端）；19001 的 TUI/ACP 入口不在 TLS 管理范围内。`jiuwenswarm` 还需要 `common` 作为 etcd/Registry/auth 客户端身份，因此 Gateway 同时消费 `public`+`common`。Execd / Runtime Control 无证书，不参与校验；`jiuwenbox` 使用 `common` 作为 etcd 客户端；`agent-gateway` 模块是 A2X Registry，服务端与 etcd 客户端都使用 `common`。档位按最终 `MODULES` 自动推导，也可用 `security_certs.py check --profiles ...` 显式指定；最终 `MODULES` 中没有证书消费模块（或显式 `--profiles` 为空）时，只校验 `ca.crt` 并显式告警，不会静默跳过。
 - **升级须知**：本版本起严格模式下 `jiuwenswarm` 默认要求 `public`+`common` 两档；旧部署若只准备了 `common`，`init`/`up` 会在证书预检阶段 fail-closed。升级前必须由 manager 重新签发/分发包含 `public/` 的证书目录，或在 `security.certificate_path` 为空时保持关闭。
 - **部署侧解密**：三档私钥均为口令加密 PEM；`public`/`internal` 的 `cert.json` 存 CBB 密文口令（需 `agentos_certs`/CBB UDS），`common` 的 `cert.json` 存明文口令（manager 约定，供无工具链消费方，不依赖 CBB）。`prepare` 通过 `agentos_certs`（`AGENTOS_CERTS_PY` 或 `${AGENTOS_DEPLOY_DIR:-/root/.agentos/.agent-manager}/cbb/agentos_certs.py`）取口令，把 **0600 明文私钥** 原子写入受保护运行目录（默认 `/run/agentos/certs`，tmpfs），同时复制 `ca.crt`（0444）与 `server.crt`（0644）。明文不经过系统 `/tmp`，不记录口令。**明文私钥（无 `cert.json`）在严格模式下判失败**，不会静默放行。
 - **运行权限**：运行目录默认 `/run/agentos/certs`（tmpfs，`root:root 0700`）、私钥 `0600`。`prepare` 拒绝 symlink、非当前用户所有、group/world-writable 或非空但无本工具 manifest 的目录；`AGENTOS_CERT_RUNTIME_DIR` 指到 `/run`、`/dev/shm` 之外或实际文件系统不是 tmpfs 时会 **fail-closed** 拒绝写入（不回退 0600 磁盘目录）。当前 ADX/AFS/etcd/redis 原生进程均以 root 运行；若后续组件以非 root 运行，需部署侧调整 owner/专用组，不得放宽为 world-readable。
@@ -479,9 +479,11 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
   **多节点 existing 数据**的 member peer URL 已固化为 `http://`，切到 `https://`（或把通配 advertise IP 解析为具体 IP）
   后不能直接复用，必须全停后 `./etcd.sh clean -y` 或使用 `--force-new-cluster` 重新 bootstrap；`etcd.sh up`
   会检测这类不一致并显式报错。
-  **限制**：`jiuwenbox`/`jiuwenswarm` 当前 etcd 客户端只支持明文 endpoint；`agent-gateway` 的
-  agent-registry 虽支持 `A2X_REGISTRY_ETCD_TLS_CA/CERT/KEY`，但部署脚本尚未自动接线。严格模式下这些
-  组件会收到显式 warning，其 etcd-backed policy/cron/registry 同步需在组件支持客户端证书并完成接线后才能使用。
+  **限制**：`jiuwenswarm` 的 etcd 地址由 `configure.py` 在严格模式下渲染为 `https://`。
+  `jiuwenbox` 在 `security.certificate_path` 非空时使用 `https://`。进程只读公共参数
+  `JIUWENBOX_ETCD_TLS_CA/CERT/KEY`；部署脚本在三者都为空时，按 etcd 的方式从已导出的
+  `AGENTOS_CERT_*` 或 `material.env` 填入 common 客户端证书。`agent-gateway` 的
+  agent-registry 在 Registry TLS 打开时映射 `A2X_REGISTRY_ETCD_TLS_*` 并使用 `https://`。
 
 #### redis（外置）
 

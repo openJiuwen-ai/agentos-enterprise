@@ -66,7 +66,8 @@ REQUIRED_EKU = {
 }
 # 模块 -> 所需证书档位（可多档）。Execd/Runtime Control 无证书；
 # jiuwenswarm(Gateway) 需要 public 服务端证书 + common 客户端证书；
-# jiuwenbox 无证书；agent-gateway 模块是 A2X Registry，服务端与 etcd 客户端都用 common。
+# jiuwenbox 用 common 作为 etcd 客户端；agent-gateway 模块是 A2X Registry，
+# 服务端与 etcd 客户端都用 common。
 PROFILE_BY_MODULE = {
     "agent-runtime": ("internal",),
     "afs": ("internal",),
@@ -75,6 +76,7 @@ PROFILE_BY_MODULE = {
     "redis": ("common", "internal"),
     "workspace-storage": ("common",),
     "agent-gateway": ("common",),
+    "jiuwenbox": ("common",),
     "jiuwenswarm": ("public", "common"),
 }
 _ALLOWED_EC_CURVES = {
