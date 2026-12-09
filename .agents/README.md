@@ -6,6 +6,7 @@
 |---|---|
 | [依赖与边界](rules/dependency-boundaries.md) | 子模块、源码与交付制品的责任边界 |
 | [代码与错误](rules/code-and-errors.md) | Shell/Python、失败、清理和日志 |
+| [密码与后量子迁移](rules/security.md) | 密码库、TLS、密钥、遗留算法与迁移约束 |
 | [测试](rules/testing.md) | 隔离、回归层次、证据与现有入口限制 |
 | [文档](rules/documentation.md) | 当前事实、契约、设计与用户操作的维护位置 |
 | [Git](rules/git-workflow.md) | 改动保护、版本更新和提交授权 |

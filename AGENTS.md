@@ -11,6 +11,7 @@
 | 集群配置、安装、启停、迁移 | `deploy/` | [deploy/AGENTS.md](deploy/AGENTS.md) |
 | daily/release 制品聚合 | `build/`、`images/` | [build/AGENTS.md](build/AGENTS.md) |
 | 平台回归 | `tests/`、`ci/` | [tests/AGENTS.md](tests/AGENTS.md) |
+| 密码、TLS、证书、密钥与后量子迁移 | 涉及上述配置的模块 | [密码使用规则](.agents/rules/security.md) |
 | 用户文档 | `docs/zh/`、`docs/en/` | [docs/AGENTS.md](docs/AGENTS.md) |
 | 设计、契约、开发决策 | `docs/design/`、`docs/specs/`、`docs/features/` | [工程文档约定](docs/engineering.md) |
 | Agent、网关、ADX、协议、内核、Conch | 对应 submodule | 先读取该子仓自己的规范和测试 |
