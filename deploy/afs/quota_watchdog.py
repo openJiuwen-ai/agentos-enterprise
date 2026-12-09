@@ -791,12 +791,19 @@ def _item_matches_query(item, query_path, match, also_ok=()):
     also_ok 是这个 workspace 的**其它合法拼写**：同一个 workspace 对外有两个
     名字（egress 门牌与数据目录），服务端按哪个拼写记进 matching_mounts 都算
     命中。只认当前查询的拼写会把合法目标一起挡掉——那是漏执法，同样危险。
+
+    matching_mounts 的元素是挂载描述对象（{host_path, target, options,
+    create_if_missing}），路径在 host_path 里；只有 target 是容器内视角，
+    拿它比较会把所有实例都判成不匹配。字符串元素一并接受，兼容只回路径的
+    服务端实现。
     """
     mounts = item.get("matching_mounts")
     if not isinstance(mounts, list):
         return False
     accepted = [query_path] + [p for p in also_ok if p != query_path]
     for mount in mounts:
+        if isinstance(mount, dict):
+            mount = mount.get("host_path")
         if not isinstance(mount, str):
             continue
         if any(_mount_matches(query, mount, match) for query in accepted):

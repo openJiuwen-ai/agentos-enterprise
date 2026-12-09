@@ -39,16 +39,24 @@ def workspace_path(owner=OWNER):
     return os.path.join("/data", owner)
 
 
+def mount_obj(host_path):
+    """ADX 的 matching_mounts 元素：挂载描述对象，路径在 host_path。"""
+    return {"host_path": host_path, "target": "/home/agentos",
+            "options": ["rbind", "rw"], "create_if_missing": False}
+
+
 def make_instance(adx, instance_id, owner=OWNER, status="running", failure=None,
                   mounts=None):
     """构造一条 ADX 实例记录，matching_mounts 默认指向该 owner 的数据目录。
 
     客户端对删除有边界复核（_item_matches_query），实例记录必须带上真实的
     挂载拼写，否则反查会把它当成"对端没按 host_path 过滤"而丢弃——那样用例
-    看起来"杀了 0 个"，掩盖真正要断言的行为。
+    看起来"杀了 0 个"，掩盖真正要断言的行为。形状与 ADX 一致：元素是挂载
+    描述对象，不是裸路径字符串。
     """
+    paths = list(mounts) if mounts is not None else [workspace_path(owner)]
     item = {"id": instance_id, "status": status,
-            "matching_mounts": list(mounts) if mounts is not None else [workspace_path(owner)]}
+            "matching_mounts": [p if isinstance(p, dict) else mount_obj(p) for p in paths]}
     if failure is not None:
         item["failure"] = failure
     return item
