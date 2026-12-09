@@ -4,15 +4,16 @@ AgentOS 的配置分两层：`deploy/config.yaml` 声明集群拓扑；各模块
 
 ## 集群拓扑：deploy/config.yaml
 
-`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`，角色推导（etcd 节点、master 节点、VIP 持有）由 `deploy/scripts/config.py` 解析。修改持久化文件后重启对应服务即可生效。
+`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`，角色推导（etcd 节点、master 节点、VIP 持有）由 `deploy/scripts/config.py` 解析。修改后通过对应生命周期命令重新渲染配置并启动；仅 systemctl restart 不保证配置重建。etcd/Redis 由 init 管理，应用由 up 管理，拓扑变化还需核对迁移与数据兼容。
 
 | 字段 | 说明 |
 |------|------|
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段 |
+| `cluster_nodes` | 所有部署节点的具体 IPv4 名单；默认 AFS 后端必填、非空且不得重复，本机 IP 必须在名单中 |
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway / registry 只在持有 VIP 的节点启动 |
-| `ingress_virtual_ip` | 统一入口虚拟 IP，gateway / registry / web 等对外服务绑定该地址。单机填本机局域网 IP；多机填专用 VIP |
+| `ingress_virtual_ip` | 统一入口及入口角色判定使用的 IP；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。单机填本机局域网 IP；多机填专用 VIP |
 
-三个字段均须为可达的真实 IP。**填 `127.0.0.1` 会导致 web / gateway 只能本机访问**，填 `0.0.0.0` 不被允许。
+地址字段均须为可达的真实 IP。回环与通配地址不能作为节点清单或外部入口地址，默认 AFS 会拒绝无效节点地址；Gateway 监听地址由下表单独配置。
 
 单机示例：
 
@@ -21,6 +22,8 @@ cluster:
   etcd_nodes:
     - "192.168.100.1"
   master_nodes:
+    - "192.168.100.1"
+  cluster_nodes:
     - "192.168.100.1"
   ingress_virtual_ip: "192.168.100.1"
 ```
@@ -41,8 +44,9 @@ cluster:
 |------|------|
 | `MODEL_PROVIDER` / `MODEL_NAME` / `API_BASE` / `API_KEY` | 大模型接口配置（`API_KEY` 请替换为你的密钥） |
 | `EMBED_MODEL` / `EMBED_API_BASE` / `EMBED_API_KEY` | 向量模型接口配置 |
-| `GATEWAY_HOST` / `GATEWAY_PORT` | gateway 进程监听地址 / 端口（默认端口 19001；host 留空时自动绑定 ingress VIP） |
-| `WEB_PORT` / `WEB_ENABLED` | web 前端端口（默认 19000）/ 是否随 `up` 启动 |
+| `GATEWAY_HOST` / `GATEWAY_PORT` | Gateway TUI/ACP 监听地址 / 端口；无已安装值和显式覆盖时为 `0.0.0.0:19001` |
+| `WEB_HOST` / `WEB_PORT` | Gateway HTTP/WebSocket 监听地址 / 端口；无已安装值和显式覆盖时为 `0.0.0.0:19000` |
+| `WEB_STATIC_HOST` / `WEB_STATIC_PORT` | 可选静态 Web 的监听配置，默认端口 5173；仅显式执行 Swarm `deploy.sh up web` 时启动 |
 | `ETCD_ENDPOINTS` | Cron etcd 地址，留空时自动从 `config.yaml` 拼接 |
 | `TOOL_SANDBOX_ENABLE` / `TOOL_SANDBOX_EXECUTOR` | 工具开关及运行时，默认 `true`、`runsc`；历史 `docker` 映射为 runsc |
 | `TOOL_SANDBOX_IMAGE` | 部署默认工具镜像，由 `agentos.sh up` 准备，见下文 |
@@ -79,21 +83,10 @@ docker save -o tool-sandbox_latest.tar \
 docker load -i tool-sandbox_latest.tar
 ```
 
-## agent SSH 直连密钥
+## 可选业务 SSH
 
-`up` 默认启用 SSH 直连（frontend bastion `:2222` + function_proxy tcp tunnel + 平台公钥挂载），密钥由用户自行生成，部署脚本只做校验。简便模式 host / backend / client 三处共用同一套密钥：
+ADX 生命周期与工具执行无需 SSH 密钥。仅当所用业务组件另行提供 SSH 入口时，按该组件说明配置密钥、挂载与权限；生成密钥本身不会启用平台 SSH 入口。私钥仅分发给明确需要它的节点，`authorized_keys` 与其目录不能被 group/other 写入。
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `AGENTOS_SSH_KEY` | `/root/.ssh/agent_key` | 私钥路径 |
-| `AGENTOS_SSH_BACKEND_PUBLIC_DIR` | `/root/.ssh/agent_pub` | 公钥目录（须含 `authorized_keys`，不能放 `/etc` 下） |
+## 安装制品来源
 
-注意事项：
-
-- `authorized_keys` 与公钥目录不能被 group / other 可写（实例 sshd 的 `StrictModes` 校验会拒绝）
-- docker-in-docker 部署时密钥需放在 docker daemon 可见的 bind mount 路径
-- 生产环境建议 host / backend / client 改用三套独立密钥
-
-## whl 包来源
-
-`install` 统一从 agentos 根目录（`deploy` 的同级目录）获取 whl / rpm 包；可用 `YR_PKG_BASE=/other/path bash agentos.sh install` 覆盖 agent-runtime 的 whl 目录。
+`install` 从安装包根目录（`deploy/` 的同级目录）获取 wheel 与二进制资产，A4P 离线依赖位于 `wheels/a4p/`。ADX 使用同层 `adx-release.tar.gz`，可通过 `ADX_RELEASE_TARBALL=/other/path/adx-release.tar.gz bash deploy/agentos.sh install` 覆盖。

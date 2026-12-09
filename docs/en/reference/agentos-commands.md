@@ -7,8 +7,8 @@
 Three pairs of inverse operations, nested like brackets:
 
 ```
-install  ↔  uninstall     install/uninstall wheels (outermost)
-  init   ↔  deinit        bootstrap / tear down etcd (middle, one-time)
+install  ↔  uninstall     install/uninstall wheels and binaries (outermost)
+  init   ↔  deinit        bootstrap / stop etcd + Redis (middle, preserves data)
     up   ↔  down          start/stop application services (innermost, repeatable)
 ```
 
@@ -23,19 +23,22 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | Command | Description |
 |---------|-------------|
 | `install` | Install all component wheels on this machine (no services started; deploy dir persisted to `~/.agentos/`) |
-| `init` | Start etcd (delegates to `etcd.sh up`, skipped automatically on non-etcd nodes). Existing etcd data is preserved for smooth upgrades; to wipe data completely, run `./etcd.sh clean` explicitly |
-| `up` | Deploy all application components in declaration order (checks etcd reachability first; prompts to run `init` if unreachable) |
-| `down` | Stop all application components in reverse order (etcd untouched) |
+| `init` | Start etcd + Redis through their independent scripts (skipped on nodes without the corresponding role). Existing etcd data is preserved for smooth upgrades; to wipe data completely, run `./etcd.sh clean` explicitly |
+| `up` | Deploy all application components in declaration order (checks etcd / Redis reachability first; prompts to run `init` if unreachable) |
+| `down` | Stop all application components in reverse order (etcd / Redis untouched) |
 | `restart` | Restart all application components (down then up; no init / deinit) |
-| `status` | Query the running state of all components (read-only probe, includes etcd; exit code 0 = all running/stopped, 1 = any failed) |
-| `deinit` | Stop etcd + remove the unit (delegates to `etcd.sh down`, data preserved) |
-| `uninstall` | Uninstall all component wheels on this machine. **Must use the same Python environment as install (default python3.11, must be in PATH)**; no fallback to another interpreter — failures are summarized as warnings at the end |
+| `status` | Query the running state of all components (read-only probe, includes etcd / Redis; exit code 0 = all running/stopped, 1 = any failed) |
+| `deinit` | Stop Redis + etcd and remove their units through the independent scripts, preserving data |
+| `check` / `preflight` | Read-only certificate deployment checks; currently not full security or functional acceptance |
+| `migrate` | Run from a fresh package: autofs-nfs migrates data before down; AFS adopts in place and only runtime configuration is migrated |
+| `create-user <username>` | Create user home and template; --force deletes and recreates, requiring a separate data-impact decision |
+| `uninstall` | Remove installed component assets according to their hooks, retaining documented data/binary directories. **Must use the same Python environment as install (default python3.11, must be in PATH)**; failed hooks are summarized and return nonzero |
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
-| `--ip IP` | Non-loopback local IPv4 address used by all sub-components. When `cluster.cluster_nodes` is configured, the address must also belong to that list. Otherwise it only needs to be a locally owned, non-loopback, non-unspecified address. May be placed before or after the command |
+| `--ip IP` | Local non-loopback node IPv4 address for role selection and node configuration; listener and advertise addresses still follow their component settings. When `cluster.cluster_nodes` is configured, it must belong to that list. Otherwise it must be locally owned and non-unspecified. May be placed before or after the command |
 | `-h`, `--help` | Show help |
 
 `cluster.cluster_nodes` is optional, but an AFS deployment requires a non-empty list of unique concrete non-loopback IPv4 addresses, and the local IP must belong to it; `--ip` cannot replace this field. When it is omitted and `--ip` is unset, query IPv4 routes to `master_nodes` followed by `etcd_nodes` and select the first locally owned, non-loopback, non-unspecified `src` address. These control-node lists provide route destinations; a worker's source address need not appear in them. If no suitable route source exists, check the peer routes or specify `--ip`. With `cluster_nodes` configured, automatic selection remains restricted to the intersection of that list and local interface addresses.
@@ -45,10 +48,26 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `AGENTOS_STORAGE_BACKEND` | Workspace storage backend: `afs` / `autofs-nfs` | `afs` |
-| `YR_PYTHON_VERSION` | Python version | `3.11` |
-| `YR_PKG_BASE` | yuanrong whl source (URL base or local directory) | agentos root |
-| `AGENTOS_SSH_KEY` | agent SSH private key path | `/root/.ssh/agent_key` |
-| `AGENTOS_SSH_BACKEND_PUBLIC_DIR` | Public key directory mounted into instances (must contain `authorized_keys`) | `/root/.ssh/agent_pub` |
+| `PYTHON_VERSION` | Python version | `3.11` |
+| `ADX_RELEASE_TARBALL` | Offline ADX archive | adx-release.tar.gz beside deploy |
+| `AGENTOS_MODULES` | Explicit install/up modules and phase order | Derived from storage backend |
+
+## Tracing configuration
+
+The shared input is top-level trace_otlp_endpoints in the persisted ~/.agentos/deploy/config.yaml. Run up to regenerate configuration and start affected services. Editing package templates and editing the persisted copy are different operations; inspect preservation rules before reinstalling.
+
+```yaml
+trace_otlp_endpoints: ["10.0.0.1:4317"]
+# trace_otlp_endpoints: []  # disable
+```
+
+```bash
+bash deploy/agentos.sh up
+```
+
+Use host:port. Current deployment injects the first address; additional entries do not provide automatic failover. Python components use OTLP/gRPC. ADX converts to OTLP/HTTP and maps 4317 to 4318. Enable the corresponding Collector protocols and ensure reachability from sandbox Execd; host-only localhost is unsuitable.
+
+up synchronizes relevant templates and existing-user trace fields; running Agents need restarting. With ADX shutdown_mode=preserve, existing Environments/sandboxes need recreation to change sandbox tracing. Collector reachability and actual span reception require separate validation.
 
 ## etcd.sh subcommands
 
@@ -60,7 +79,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | `down` | Stop and remove the unit (data in `/var/lib/agentos/etcd` preserved) |
 | `status` | Report systemd state + client port connectivity (N/A on non-etcd nodes) |
 | `check` | Probe etcd cluster reachability (passes if TCP connects to any etcd_node's client port) |
-| `clean` | Wipe the etcd data directory completely (no interactive confirmation by default) |
+| `clean` | Wipe the etcd data directory after interactive confirmation; -y / --yes skips confirmation |
 
 | Env variable | Description | Default |
 |--------------|-------------|---------|

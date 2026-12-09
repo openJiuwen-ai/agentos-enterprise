@@ -16,7 +16,7 @@ Python Gateway + Supervisor AgentServer + gVisor（runsc）工具沙箱接线、
 | `afs` | workspace 存储（默认后端） | Agent DX AFS 集群（afs-meta + afs-node，systemd 托管；二进制随 `--with-afs` ADX release 分发） |
 | `agent-runtime` | Agent 分布式运行时（具体选型: Agent DX 集群） | adxctl 安装/启停（systemd 托管；install 支持 adx-release 本地目录兜底） |
 | `agent-gateway` | A2X 注册中心 | a2x-registry 后端（sqlite 存储），优先 systemd 托管，抢占 ingress VIP 的节点启动 |
-| `jiuwenswarm` | jiuwenswarm gateway + web | gateway 进程 + web 前端（拆仓后 gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 一并安装；旧版 whl 内嵌 gateway，无独立 wheel 时兼容跳过） |
+| `jiuwenswarm` | Python Gateway 与应用配置 | Gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 安装；静态 Web 默认不启动 |
 
 ## 目录结构
 
@@ -102,7 +102,7 @@ install  ↔  uninstall     装/卸 whl（最外层）
 - **systemd**：etcd 和 agent-gateway 强依赖 systemd（`systemctl` 可用且 `/run/systemd/system` 存在）；jiuwenswarm 自动检测
 - **多网卡环境**：多网卡服务器需通过 `--ip` 显式指定本机使用的 IP 地址，避免自动探测不准导致 down/up 的 IP 对不上
 - **系统命令**：目标主机需预装 jiuwenbox 所需的命令：`bwrap`、`ip`、`iptables`（或 `iptables-nft` / `iptables-legacy`）；agent-gateway 需 `curl`
-- **集群配置**：`deploy/config.yaml` 需按实际拓扑配置 `cluster_nodes`、`etcd_nodes`、`master_nodes`、`ingress_virtual_ip`。各字段均须为可达的真实 IP（单机也填本机局域网 IP），`cluster_nodes` 为集群全部节点列表（workspace 归属 HRW 候选集），`ingress_virtual_ip` 作为统一外部入口，**不要用 `127.0.0.1`**（会导致 web/gateway 只能本机访问），详见下文「集群配置」
+- **集群配置**：`deploy/config.yaml` 需按实际拓扑配置 `cluster_nodes`、`etcd_nodes`、`master_nodes`、`ingress_virtual_ip`。各字段均须为可达的真实 IP（单机也填本机局域网 IP），`cluster_nodes` 为集群全部节点列表（workspace 归属 HRW 候选集），`ingress_virtual_ip` 作为统一外部入口，**不要用 `127.0.0.1`**（不能作为外部入口，默认 AFS 也会拒绝回环节点地址），详见下文「集群配置」
 - **Docker API**：运行 Docker 类型沙箱要求 Docker API 支持 `v1.45`。API 1.45 由 Docker Engine 26.0 引入，因此目标主机 Docker Engine 需 **≥ 26.0**；建议直装 **27.x ~ 28.x 稳定版**（如 27.5.1），最新 29.x 仍兼容（其最低支持 API 为 1.44），但 1.45 已处兼容窗口下沿。版本对照见 [Docker Engine API 文档](https://docs.docker.com/reference/api/engine/)
 
 ### runsc 网络配置
@@ -128,9 +128,9 @@ ipset 和 bridge netfilter 仍保留。这些配置不宣称提供 IPv6 或完�
 
 ### 集群配置
 
-安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口（gateway/registry/web 等对外服务的监听地址），配成回环地址会导致 web/gateway 只能本机访问、外部无法连接。
+安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。回环地址不能作为外部入口。
 
-**示例一：单机部署**（各字段均填本机局域网 IP，外部通过该 IP 访问 web/gateway）：
+**示例一：单机部署**（各字段均填本机局域网 IP，外部通过该 IP 访问 Gateway）：
 
 ```yaml
 cluster:
@@ -177,9 +177,9 @@ cluster:
 | `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）；启用 AFS 时必填。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段，填 `127.0.0.1` 会让其他节点无法连接 |
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway/registry 实际只在持有 VIP 的节点启动 |
-| `ingress_virtual_ip` | 统一入口虚拟 IP，gateway/registry/web 等对外服务绑定该地址。单机填本机局域网 IP；多机填专用 VIP。**填 `127.0.0.1` 会导致 web/gateway 只能本机访问** |
+| `ingress_virtual_ip` | 统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
 
-角色判定：本机是否持有 `ingress_virtual_ip`（绑定在本机网卡）决定是否为 ingress master——持有者启动 gateway/registry/web；master_nodes 内但不持 VIP 的备节点跳过这些服务（systemd `ExecStartPre` 门控，属正常待命，`status` 显示 `n/a`）。
+角色判定：本机是否持有 `ingress_virtual_ip`（绑定在本机网卡）决定是否为 ingress master——持有者启动 Gateway/Registry（静态 Web 仅显式启用时参与）；master_nodes 内但不持 VIP 的备节点跳过这些服务（systemd `ExecStartPre` 门控，属正常待命，`status` 显示 `n/a`）。
 
 `config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`，角色推导（etcd 节点、master 节点、VIP 持有）由 `scripts/config.py` 解析。修改持久化文件后重启对应服务即可生效（`ExecStartPre` 每次启动时重新判定）。
 
@@ -189,9 +189,9 @@ cluster:
 
 新用户模板保持 `<目录>/config/config.yaml`、`<目录>/config/.env` 布局。create-user 和 Workspace API 使用同一个初始化入口；已有文件和值、所有者与权限保留。没有应用描述文件时，默认模板目录为 `~/.jiuwenswarm`。
 
-`.env.custom` 的监听与会话字段留空表示未显式覆盖，先使用已安装 `.env` 的有效值，再使用运行时默认值。默认仍为 Gateway 19001、WebSocket 19000、Python 3.11，静态 Web 配置端口为 5173。这样升级不会用包内默认端口覆盖已安装的非默认端口。静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
+`.env.custom` 的监听与会话字段留空表示未显式覆盖，先使用已安装 `.env` 的有效值，再使用运行时默认值。无已安装值和显式覆盖时，Gateway 客户端入口监听 `0.0.0.0:19001`，HTTP/WebSocket 入口监听 `0.0.0.0:19000`，Python 为 3.11，静态 Web 配置端口为 5173。这样升级不会用包内默认端口覆盖已安装的非默认端口。静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
 
-`FRONTEND_HOST` 是原静态 Web 监听地址，不是 YuanRong 专属字段；静态 Web 端口使用 `WEB_STATIC_PORT`。这些配置项仍会保留在生成的 `.env` 中，供显式启动静态 Web 时使用。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 保留原配置入口。运行脚本统一使用 `PYTHON_VERSION`，旧键仅在升级迁移时转换；旧函数注册和调用参数不再使用。
+静态 Web 使用 `WEB_STATIC_HOST` / `WEB_STATIC_PORT` 配置，生成的 `.env` 中也保留其前端监听映射，供显式启动时使用。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 使用各自配置入口。运行脚本统一使用 `PYTHON_VERSION`。
 
 Gateway 和新用户模板沿用主干的 `config.yaml` 顶层 `trace_otlp_endpoints` 开关：取第一个 collector 的 OTLP gRPC 地址，空列表关闭。配置准备继续使用 `scripts/agentos_trace.py`，保持 `trace_enabled`、telemetry 和 Agent/Team observability 同步。AgentServer 的 Front/Worker 生命周期轨迹由顶层 `runtime_observability` 块控制：`scripts/agentos_trace.py` 与另外两个 observability 块一样改写它的 `enabled`/`exporter`/`endpoint`，导出到同一个 collector。AgentOS 运行期跳过包内模板迁移，因此存量网关和用户配置缺少该块时，会在 `telemetry` 块后自动补入块头再写入三个键。
 
@@ -274,8 +274,7 @@ bash agentos.sh uninstall
 > 升级工作流：`migrate`（数据迁移）→ `down` → `uninstall` → `install` → `init` → `up`。
 > `migrate` 必须在旧集群仍在运行、旧存储可读、etcd 可用时执行，且**先于 `down`**。
 
-数据迁移完成后，`agent-runtime` 使用已准备的 ADX 部署参数迁移应用配置。
-首次替换 YuanRong、尚无 ADX 部署参数时，后续 `up` 会自动完成配置迁移，原升级顺序不变。
+autofs-nfs 的数据搬迁在 down 前完成；AFS 由 afs-node 启动扫描并原地认领，不搬迁数据。`agent-runtime` 使用已准备的 ADX 部署参数迁移应用配置。
 配置迁移脚本集中在 `deploy/agent-runtime/configure.py` 和 `migration.py`；
 保留业务配置、会话及文件，单个用户配置不兼容仅阻止该用户沙箱启动。
 
@@ -295,9 +294,9 @@ bash agentos.sh --ip 192.168.100.1 migrate
 ```
 
 > **重要**：`migrate` 必须在**新解压的安装包目录**中执行，**不可在持久化目录 `~/.agentos/deploy` 中执行**。
-> 迁移按新安装包 `deploy/config.yaml` 的 `cluster_nodes` 计算 HRW 归属，须使用新包里的脚本与配置。
+> autofs-nfs 数据迁移按新安装包 `deploy/config.yaml` 的 `cluster_nodes` 计算 HRW 归属，须使用新包里的脚本与配置。
 > `install` 流程会把 `deploy` 目录持久化到 `~/.agentos/deploy`（实现为「先删除目标目录，再从脚本所在目录拷贝过去」）；脚本已内置自保护——从 `~/.agentos/deploy` 执行 `install` 会被直接拒绝（不会清空部署树）。
-> `up` / `down` / `status` / `uninstall` 等命令不受影响，仍应（也只能）从 `~/.agentos/deploy` 执行。
+> install 后可在 `~/.agentos/deploy` 执行运行期命令。若从安装包目录执行 init/up/restart，入口会校验并同步包内配置到持久化副本，操作前须核对其内容。
 
 #### etcd / redis 数据清理（独立操作）
 
@@ -308,9 +307,6 @@ bash etcd.sh clean
 # 彻底删除 /var/lib/agentos/redis 数据（交互确认，-y/--yes 跳过确认）
 bash redis.sh clean
 
-# 清理旧 openyuanrong 遗留的业务数据前缀（迁移到 ADX 后使用；交互确认）
-# 默认删 /datasystem/ /scheduler/ /yr/；/sn/（jiuwenswarm 函数路由在用）需 --include-sn 显式纳入
-bash etcd.sh clean-yr-data
 ```
 
 ### 参数说明
@@ -476,8 +472,8 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
 - `down` 保留数据，便于 `restart`；彻底清数据用独立 `./etcd.sh clean`
 - `up` 前置检查 etcd 可达性（`etcd.sh check`），不可达则报错引导先 `init`
 - **TLS**：`security.certificate_path` 非空时，`etcd.sh up` 使用 manager 的 common 证书/私钥/CA 启动
-  `https://` client/peer URL，并启用 `client-cert-auth` / `peer-client-cert-auth`；`check`/`status`/
-  `clean-yr-data` 使用 etcdctl + 客户端证书。监听只绑回环或节点 IP，不再使用 `0.0.0.0`；
+  `https://` client/peer URL，并启用 `client-cert-auth` / `peer-client-cert-auth`；`check`/`status`
+  使用 etcdctl + 客户端证书。监听只绑回环或节点 IP，不使用 `0.0.0.0`；
   `etcd_nodes: ["0.0.0.0"]` 的单机调试配置会在 `up` 时解析为本机具体地址。
   明文数据切 TLS 需先 `./etcd.sh down` 再 `up`（或走 `deinit → init`）；**单机** existing 数据可直接以 TLS 恢复。
   **多节点 existing 数据**的 member peer URL 已固化为 `http://`，切到 `https://`（或把通配 advertise IP 解析为具体 IP）
@@ -583,105 +579,13 @@ ADX SDK 从包内 `adx-release.tar.gz` 校验 manifest 后安装。
 
 ## 开发者指南：新增模块
 
-新增一个组件模块只需**两步**，无需修改 `agentos.sh` 中的任何调度逻辑。
-
-### 第 1 步：创建模块目录和 `module.sh`
-
-在 `deploy/` 下新建 `<module>/` 目录，放入 `module.sh`，实现 4 个钩子函数：
-
-```bash
-# deploy/mymodule/module.sh
-
-# 部署/启动（远程或本机）
-mymodule_up() {
-    # 调用你的部署脚本，调度器透传额外参数
-    bash "${SCRIPT_DIR}/mymodule/deploy_mymodule.sh" up "$@"
-}
-
-# 停止/卸载（远程或本机）
-mymodule_down() {
-    bash "${SCRIPT_DIR}/mymodule/deploy_mymodule.sh" down "$@"
-}
-
-# 安装 whl 包（本机）
-mymodule_install() {
-    local found_whl
-    found_whl=$(ls "${AGENTOS_ROOT}"/mymodule-*.whl 2>/dev/null || true)
-    if [ -n "${found_whl}" ]; then
-        bash -c "python${PYTHON_VERSION} -m pip install '${found_whl}' --quiet"
-        success "mymodule installed"
-    else
-        warning "mymodule whl not found, skipping"
-    fi
-}
-
-# 卸载 whl 包（本机）
-mymodule_uninstall() {
-    bash -c "python${PYTHON_VERSION} -m pip uninstall -y mymodule 2>/dev/null" \
-        && success "mymodule uninstalled" \
-        || warning "mymodule not installed or failed to uninstall"
-}
-
-# 只读状态探测（可选；输出格式: mymodule|<service>|<state>|<detail>）
-mymodule_status() {
-    # state ∈ running / stopped / failed / disabled / N/A
-    echo "mymodule|mymodule.service|running|active"
-}
-```
-
-### 第 2 步：注册到 `MODULES` 数组
-
-编辑 `agentos.sh` 顶部的 `MODULES` 数组，按部署顺序添加模块名：
-
-```bash
-MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "mymodule")
-```
-
-### 完成
-
-此后 `bash agentos.sh up` 会自动按声明顺序部署，`bash agentos.sh down` 会逆序卸载，`install` / `uninstall` 同理。
-
-### 钩子函数说明
-
-| 钩子 | 调用时机 | 参数 | 典型实现 |
-| --- | --- | --- | --- |
-| `<module>_up` | `up` / `restart` 时，按声明顺序调用 | 透传额外参数 | 调用模块部署脚本启动服务 |
-| `<module>_down` | `down` / `restart` 时，逆序调用 | 透传额外参数 | 调用模块部署脚本停止服务 |
-| `<module>_install` | `install` 时，按声明顺序调用 | 透传额外参数（通常 install 不需要） | 本机 pip 安装 whl 包 |
-| `<module>_uninstall` | `uninstall` 时，逆序调用 | 透传额外参数（通常 uninstall 不需要） | 本机 pip 卸载 whl 包 |
-| `<module>_status` | `status` 时，按声明顺序调用 | 无 | 只读探测本组件运行状态，输出 `Component\|Service\|State\|Detail` 行 |
-
-### 可用的全局变量
-
-`module.sh` 中可直接引用以下变量（由 `agentos.sh` 在 `source` 前定义）：
-
-| 变量 | 说明 |
-| --- | --- |
-| `SCRIPT_DIR` | `deploy/` 目录的绝对路径 |
-| `AGENTOS_ROOT` | agentos 根目录（`deploy` 的同级目录）的绝对路径 |
-| `MODULES` | 已注册模块数组 |
-| `PYTHON_VERSION` | Python 版本（默认 `3.11`） |
-| `BIND_IP` | `--ip` 指定的本机 IP（多网卡环境），为空时各组件自动探测 |
-| `info` / `success` / `warning` / `error` | 日志函数 |
-
-### 可选钩子
-
-钩子函数是可选的。若某模块未实现某个钩子（如纯部署型模块不需要 `install`），调度引擎会打印 warning 并跳过，不会报错中断。
-
-> **`status` 钩子例外**：`status` 命令不复用 `run_hooks`（需占位而非跳过）。若模块未实现 `_status` 钩子，状态表会为该组件占位一行显示 "not supported"，继续探测其余组件。
-
-### 命名规范
-
-- 模块名使用小写字母 + 数字 + 连字符（如 `mymodule`、`agent-gateway`、`skill-store`）
-- 钩子函数名必须为 `<module名>_<hook>`，其中 `<hook>` 为 `up` / `down` / `install` / `uninstall` / `status`
-- `module.sh` 中定义的内部函数建议加 `_` 前缀（如 `_mymodule_helper`）避免命名冲突
-
+模块通过 `deploy/<module>/module.sh` 提供钩子。安装与启动使用不同顺序，失败处理与只读状态输出也有独立约定；完整示例和注册说明见[新增部署模块](../docs/zh/how-to/add-deploy-module.md)。
 
 ## Python Gateway + ADX 发布包部署
 
 统一入口默认采用 ADX Gateway，参数、包内 Core/Swarm/SDK 安装、Supervisor/gVisor（runsc）
 接线与服务生命周期见 [ADX 部署接线](agent-runtime/README.adx.zh.md#发布包统一部署入口)。
-启动等待实际 ADX API 就绪；不再等待 YuanRong frontend 的默认 8888 端口。
+启动等待实际 ADX API 就绪。
 
 ### Supervisor cgroup 后端
 

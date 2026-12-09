@@ -1,65 +1,54 @@
 # Deployment Architecture Explained
 
-This page explains the composition of AgentOS and the design decisions behind its deployment architecture: why submodules are used for aggregation, why the deploy script uses module hooks, and why the lifecycle has three layers.
+This page describes the current ADX integration, artifact sources and deployment phase boundaries.
 
 ## Where AgentOS sits in the openJiuwen ecosystem
 
-AgentOS is an **integration and delivery repository** — it implements no functional components itself. Instead it pins, builds, and deploys four openJiuwen components together:
+AgentOS Enterprise owns platform assembly, artifact aggregation and deployment. Component internals are maintained in their respective repositories.
 
-| Component | Source | Role |
-|-----------|--------|------|
-| agent-runtime | Git submodule | distributed agent runtime (faas / sdk / runtime / datasystem / functionsystem) |
-| jiuwenswarm | submodule [jiuwenswarm/](../../../jiuwenswarm/) | agent gateway + web frontend + TUI client |
-| agent-protocol | submodule [agent-protocol/](../../../agent-protocol/) | A2X protocol and registry (a2x-registry) |
+| Component | Source location | Current responsibility |
+|---|---|---|
+| ADX | `agent-runtime/agent-dx/` | Distributed execution: Coordinator, API/Ingress, node adxlet/Relay and sandbox control |
+| agent-gateway | `agent-gateway/` | Standalone gateway: channel/protocol ingress, authentication and Agent routing |
+| jiuwenswarm | `jiuwenswarm/` | AgentServer, agents, Web/TUI and application deployment assets |
+| agent-protocol | `agent-protocol/` | Agent protocols and A2X registry |
+| agent-core | `agent-core/` | Agent SDK and kernel capabilities |
+| Conch | `conch/` | Explicitly enabled optional tool sandbox backend; current Server packages omit its runtime artifacts |
 
-Submodules rather than bare package references keep "source traceability" and "reproducible delivery" together: the main repository records each component's exact commit, while the build scripts pull the corresponding prebuilt artifacts from OBS.
+`.gitmodules` describes source locations and origins; gitlinks pin exact source commits. OBS `last_successful_build` is a moving artifact entry point. Check component Buildinfo and package metadata separately: source gitlinks alone do not establish the build revision of delivered artifacts.
 
 ## Build and distribution model
 
-The build does not compile source code; it **aggregates** each component's prebuilt OBS artifacts (wheels / rpms) together with the `deploy/` directory into two tarballs:
+The current b050 line uses `build/build-v2.sh` to aggregate Swarm, ADX, registry and other archives, download explicitly versioned Core and standalone Gateway wheels, and add deployment scripts and architecture-specific etcd/EROFS assets. It produces `AgentOS-Client.tgz` with all-platform TUI wheels, `AgentOS-Server-<arch>.tgz` and `AgentOS-Buildinfo.tgz`.
 
-```
-OBS (per-component CI archives last_successful_build)
-        │  build/build.sh (or build-v2.sh)
-        ▼
-AgentOS-Client.tgz          # all-platform TUI wheels, distributed to end users
-AgentOS-Server-<arch>.tgz   # server wheels/rpms + deploy/ scripts, distributed to deployers
-```
+See the [build guide](../how-to/build-package.md) for required version inputs and the [v2 guide](../../../build/README-v2.zh.md) for package structure.
 
-The v2 build line (b050) further decouples "solution packaging" from "component builds" via the `last_successful_build` directory: component CIs archive builds on schedule, and solution packaging just pulls the latest successful archive — eliminating hardcoded versions and timestamps. The full design is in [build/README-v2.zh.md](../../../build/README-v2.zh.md).
+## Module registration and phase order
 
-## Deployment architecture: module registration + hooks + scheduling engine
+`agentos.sh` owns global preflight, persistence, migration and lifecycle orchestration, delegating most component operations to `deploy/<module>/module.sh` hooks.
 
-`deploy/agentos.sh` only schedules; it contains no component-specific logic:
+- Default AFS up order follows `etcd afs jiuwenbox agent-runtime redis agent-gateway jiuwenswarm`, excluding etcd/redis from application scheduling. Install order is `etcd jiuwenbox agent-runtime afs redis agent-gateway jiuwenswarm`.
+- AFS installation needs templates/binaries unpacked by ADX first, while startup needs AFS workspace access before ADX consumers. `INSTALL_MODULES` and `MODULES` are deliberately separate.
+- `autofs-nfs` must be selected explicitly; workspace-storage remains its active backend. MooseFS is retained only for legacy cleanup.
+- down reverses MODULES; uninstall reverses INSTALL_MODULES. Explicit AGENTOS_MODULES overrides both, leaving phase dependencies to the caller.
+- etcd/redis modules participate only in install/uninstall; init/deinit manage their services independently. Conch is excluded by default and requires separately prepared runtime artifacts when enabled.
 
-1. **Module registration**: the `MODULES` array at the top declares all modules and their deployment order.
-2. **Hook contract**: each module implements `<module>_up / _down / _install / _uninstall / _status` in `deploy/<module>/module.sh`.
-3. **Scheduling engine**: `run_hooks` iterates modules and invokes hooks — `up` / `install` in declaration order, `down` / `uninstall` in automatic reverse order.
+See [adding a module](../how-to/add-deploy-module.md) for hooks and extension rules.
 
-Why it is designed this way:
+## Lifecycle and failure semantics
 
-- **Pluggable**: adding a component is zero-intrusive (a directory + an array entry); components remain unaware of each other.
-- **Reverse teardown**: dependencies naturally flow "later starters depend on earlier ones"; reverse `down` stops dependents before their dependencies.
-- **Directory as contract**: `module.sh` is the module's only external interface; the engine does not care about internals.
+install installs wheels/binaries and persists deployment assets. init starts etcd/Redis while preserving data. up checks prerequisites and starts applications. down stops applications while retaining etcd/Redis; deinit stops Redis/etcd in reverse order and preserves data. Data deletion is a separate clean operation.
 
-## Why the lifecycle has three layers
+Hook failures abort install/up with a visible error. down/uninstall continue remaining teardown hooks and summarize failures. check/status are read-only probes, not functional acceptance. Strict certificate mode refuses invalid material without a plaintext fallback; see the [deployment guide](../../../deploy/README.zh.md).
 
-```
-install  ↔  uninstall     install/uninstall wheels (outermost)
-  init   ↔  deinit        bootstrap / tear down etcd (middle, one-time)
-    up   ↔  down          start/stop application services (innermost, repeatable)
-```
+## ingress VIP and role determination
 
-The layers map to three change frequencies: wheels barely change (install once); etcd is a one-time cluster bootstrap and persistent infrastructure (init once, data survives up/down); application services restart repeatedly across releases (up / down at will). Hence `down` leaves etcd alone, `init` keeps existing data for smooth upgrades, and a full rebuild requires `etcd.sh clean`.
+Cluster configuration determines ADX control-plane and node roles. Gateway/registry/Web ingress assembly uses VIP ownership. Operators or external mechanisms must provide VIP binding, reachability and failover; this script does not elect a VIP owner.
 
-## Ingress VIP and role determination
+Node selection, listen and advertise addresses serve different purposes and do not share one universal fallback. Local addresses are checked against `--ip`, cluster_nodes and routes/interfaces; default AFS requires a complete cluster_nodes list. See the [configuration reference](../reference/cluster-config.md).
 
-In a multi-node deployment, gateway / registry / web should start on exactly one entry point. AgentOS adds no extra election component; it reuses the network-layer VIP:
+## Deployment configuration persistence
 
-- `config.yaml` declares `ingress_virtual_ip`; a node whose NIC holds that VIP is the ingress master.
-- agent-gateway gates on a systemd `ExecStartPre` (`check-ingress-master.sh`): a node not holding the VIP fails its start outright (fail-closed) rather than silently skipping — making "who is serving" observable at the network layer.
-- Listen address resolution priority: `ingress_virtual_ip` > `--ip` > `hostname -I` detection > `127.0.0.1`.
+install copies deploy from a freshly extracted package into `~/.agentos/deploy/` for subsequent lifecycle operations. Use the relevant lifecycle command to regenerate affected configuration after editing the persisted copy; systemctl restart does not apply every field. Reinstall synchronizes deployment assets again, so inspect preservation rules before changing existing settings.
 
-## Global state persistence
-
-`install` persists `deploy/` to `~/.agentos/`: subsequent `init` / `up` read the persisted copy (`config.py` derives roles from it), so the deployment stays controllable and reversible even after the extracted directory is deleted.
+`trace_otlp_endpoints` is the shared tracing input. ADX uses OTLP/HTTP and maps 4317 to 4318; see the [command reference](../reference/agentos-commands.md) for existing-sandbox behavior.

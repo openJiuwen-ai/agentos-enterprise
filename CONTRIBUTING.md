@@ -11,29 +11,26 @@
 
 ## 测试要求
 
-- 提交前运行仓库自测脚本，UT / ST 全部通过：
-
-  ```bash
-  ./ci/run_ci.sh                 # 全部（UT + ST）
-  ./ci/run_ci.sh --type=ut       # 仅 UT
-  ./ci/run_ci.sh --type=st       # 仅 ST
-  ```
-
-- 涉及 `deploy/` 的变更，建议在干净的 openEuler / Ubuntu 环境实际走一遍单机部署（见 [快速开始教程](docs/zh/tutorial/01-quick-start.md)）。
+- 使用 Linux/WSL 独立 Python 环境，按影响选择 `python3 -m pytest tests/ut/<目标用例>.py -q`；条件满足后运行 `python3 -m pytest tests/ut -q`。依赖与隔离要求见 [tests/AGENTS.md](tests/AGENTS.md)。
+- `ci/run_ci.sh` 的 Shell UT/ST 仍引用已退役的 v1 构建入口，且不收集 Python 测试；CI 迁移由 CIE 负责。本次不修改 CI 或用例。
+- 工程资料变更执行 `python3 .agents/scripts/manage_docs.py --check`；工具自身测试执行 `python3 -m unittest discover -s .agents/tests -v`。
+- 涉及部署行为的变更，按风险在独立 openEuler / Ubuntu 环境验收正常、失败、重复、升级与恢复。PR 分别列实际命令、前提、结果及未执行项，不将 UT 替代真实部署。
 
 ## 代码规范
 
 - Shell 脚本使用 `#!/usr/bin/env bash`，启用 `set -euo pipefail`（参考 `deploy/agentos.sh`）。
 - 文件与目录命名使用 kebab-case（全小写，单词间中划线）。
-- 新增部署组件遵循[模块钩子约定](docs/zh/how-to/add-deploy-module.md)：`deploy/<module>/module.sh` 实现 `up / down / install / uninstall / status` 钩子，并注册到 `MODULES` 数组。
+- 新增部署组件遵循[模块钩子约定](docs/zh/how-to/add-deploy-module.md)：在适用后端分别核对并注册 `MODULES`（启动/停止）与 `INSTALL_MODULES`（安装/卸载）；按组件能力实现钩子，`status` 为可选只读探测。
 
 ## 文档要求
 
 - **文档随 PR**：功能变更的 PR 必须同步更新相关文档（README、docs、脚本帮助文本）。
 - **双语主从**：中文为权威源（`README.zh.md`、`docs/zh/`），英文跟随（`README.md`、`docs/en/`），两份参数一致、结构对称。
 - docs 按 Diátaxis 四类归位：教程（tutorial，数字前缀编号）、操作指南（how-to）、参考（reference）、解释（explanation），一文件一主题；详见 [docs/README.zh.md](docs/README.zh.md)。
-- 临时文件（如 `.tmp`、`.bak`）不得提交到仓库。
+- AI 开发从 [AGENTS.md](AGENTS.md) 开始；工程方案、当前契约和实施决策遵循 [docs/engineering.md](docs/engineering.md)，更新后运行索引同步及只读检查。
+- 安全漏洞通过 [SECURITY.md](SECURITY.md) 的私密渠道报告，公开 PR/Issue 不包含未披露细节。
+- 临时文件（如 `.tmp`、`.bak`）、planning/progress、个人路径与凭据不得提交到仓库。
 
 ## 版本发布
 
-本仓无独立 CHANGELOG.md，版本更新信息通过 GitCode [Release](https://gitcode.com/openJiuwen/agent-os/releases) 管理。
+本仓无独立 CHANGELOG.md，版本更新信息通过 GitCode [Release](https://gitcode.com/openJiuwen/agentos-enterprise/releases) 管理。

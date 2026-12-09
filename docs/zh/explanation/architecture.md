@@ -1,65 +1,54 @@
 # 部署架构解析
 
-本文解释 AgentOS 的组件构成与部署架构的设计决策：为什么用 submodule 聚合、为什么部署脚本采用模块钩子、生命周期为什么分三层。
+本文解释当前 ADX 集成链路、制品来源及部署阶段边界。
 
 ## AgentOS 在 openJiuwen 体系中的位置
 
-AgentOS 是**集成交付仓**，不实现具体功能组件，而是把 openJiuwen 体系的四个组件固定版本、统一构建、统一部署：
+AgentOS Enterprise 负责平台装配、构建聚合与部署；组件内部业务分别维护在子仓。
 
-| 组件 | 来源 | 角色 |
-|------|------|------|
-| agent-runtime | Git submodule | 分布式 Agent 运行时（faas / sdk / runtime / datasystem / functionsystem） |
-| jiuwenswarm | submodule [jiuwenswarm/](../../../jiuwenswarm/) | Agent 网关 + Web 前端 + TUI 客户端 |
-| agent-protocol | submodule [agent-protocol/](../../../agent-protocol/) | A2X 协议与注册中心（a2x-registry） |
+| 组件 | 源码位置 | 当前职责 |
+|---|---|---|
+| ADX | `agent-runtime/agent-dx/` | 分布式执行，Coordinator、API/Ingress、节点 adxlet/Relay 与沙箱控制 |
+| agent-gateway | `agent-gateway/` | 独立网关，渠道/协议接入、认证与 Agent 路由 |
+| jiuwenswarm | `jiuwenswarm/` | AgentServer、智能体、Web/TUI 与应用部署资产 |
+| agent-protocol | `agent-protocol/` | Agent 协议与 A2X registry |
+| agent-core | `agent-core/` | Agent SDK 与内核能力 |
+| Conch | `conch/` | 显式启用的可选工具沙箱后端；当前 Server 包不附带其运行时产物 |
 
-用 submodule 而非直接引用发布包，是为了让"源码可追溯"与"交付可复现"共存：主仓库记录每个组件的精确 commit，构建脚本再从 OBS 拉取对应的预编译产物。
+源码路径和来源由 `.gitmodules` 描述，精确源码版本由主仓 gitlink 固定。OBS `last_successful_build` 是可移动制品入口，必须另查组件 Buildinfo 和包元数据，不能将主仓源码指针等同于实际交付制品的构建版本。
 
 ## 构建分发模型
 
-构建不编译源码，而是**聚合**各组件在 OBS 上的预编译产物（wheel / rpm），与 `deploy/` 目录一起打成两个 tar 包：
+当前 b050 线使用 `build/build-v2.sh` 聚合 Swarm、ADX、registry 等 archive，并按指定版本取得 Core 与独立 Gateway wheel，加入部署脚本、etcd、EROFS 等目标架构资产。它产出全平台 TUI 的 `AgentOS-Client.tgz`、`AgentOS-Server-<arch>.tgz` 和 `AgentOS-Buildinfo.tgz`。
 
-```
-OBS（各组件 CI 归档 last_successful_build）
-        │  build/build.sh（或 build-v2.sh）
-        ▼
-AgentOS-Client.tgz          # 全平台 TUI wheel，分发给最终用户
-AgentOS-Server-<arch>.tgz   # 服务端 whl/rpm + deploy/ 脚本，分发给部署者
-```
+必填版本输入见[构建指南](../how-to/build-package.md)，制品结构见 [v2 说明](../../../build/README-v2.zh.md)。
 
-v2 构建线（b050）进一步用 `last_successful_build` 目录解耦"总体打包"与"组件构建"：组件 CI 定时出包归档，总体打包只拉最新成功归档，消除版本号 / 时间戳硬编码。设计全文见 [build/README-v2.zh.md](../../../build/README-v2.zh.md)。
+## 模块注册与阶段顺序
 
-## 部署架构：模块注册 + 钩子函数 + 调度引擎
+`agentos.sh` 同时处理全局预检、持久化、迁移和生命周期编排；组件逻辑主要通过 `deploy/<module>/module.sh` 钩子委托。
 
-`deploy/agentos.sh` 只做调度，不含任何组件特有逻辑：
+- 默认 AFS：up 使用 `etcd afs jiuwenbox agent-runtime redis agent-gateway jiuwenswarm` 的模块顺序，etcd/redis 从应用调度剔除；install 使用 `etcd jiuwenbox agent-runtime afs redis agent-gateway jiuwenswarm`。
+- AFS 安装需要 ADX 先解包模板/二进制；启动则需要 AFS 先提供工作空间，再启动消费它的 ADX。因此 `INSTALL_MODULES` 与 `MODULES` 有意分开。
+- `autofs-nfs` 必须显式选择，此时 workspace-storage 是有效后端；moosefs 只用于历史清理。
+- down 逆 MODULES，uninstall 逆 INSTALL_MODULES；显式 AGENTOS_MODULES 同时覆盖两者，调用者负责阶段依赖。
+- etcd/redis 模块仅参与 install/uninstall，其服务由 init/deinit 独立管理。Conch 默认不调度，显式启用时还须准备独立运行时产物。
 
-1. **模块注册**：顶部 `MODULES` 数组声明全部模块及部署顺序。
-2. **钩子约定**：每个模块在 `deploy/<module>/module.sh` 实现 `<module>_up / _down / _install / _uninstall / _status` 五个钩子。
-3. **调度引擎**：`run_hooks` 遍历模块调用钩子——`up` / `install` 按声明顺序，`down` / `uninstall` 自动逆序。
+扩展与钩子语义见[新增模块指南](../how-to/add-deploy-module.md)。
 
-这样设计的原因：
+## 生命周期与失败语义
 
-- **可插拔**：新增组件零侵入（加目录 + 加数组项），组件间互不感知。
-- **逆序拆除**：依赖关系天然是"后启动的依赖先启动的"，逆序 down 保证先停依赖方再停被依赖方。
-- **目录即契约**：`module.sh` 是模块唯一对外接口，调度引擎不关心模块内部实现。
+install 安装 wheel/二进制并持久化部署资产；init 启动 etcd/Redis 且保留数据；up 检查前置服务并启动应用。down 停应用、保留 etcd/Redis；deinit 按逆序停止 Redis/etcd、保留数据；删除数据是独立 clean 操作。
 
-## 生命周期为什么分三层
-
-```
-install  ↔  uninstall     装/卸 whl（最外层）
-  init   ↔  deinit        bootstrap / 拆 etcd（中层，一次性）
-    up   ↔  down          起/停应用服务（最内层，可反复）
-```
-
-分层对应三类变更频率：whl 包几乎不变（install 一次）；etcd 是全集群一次性 bootstrap 的持久基础设施（init 一次，数据跨 up/down 存活）；应用服务随版本迭代反复起停（up / down 任意次）。因此 `down` 不动 etcd，`init` 保留已有数据实现平滑升级，彻底重建才需要 `etcd.sh clean`。
+install/up 的钩子失败中止并报告；down/uninstall 继续其余拆除项，最终汇总失败。check/status 是只读检查，不代表业务已验收。严格证书模式在材料非法时拒绝启动，不自动降级；详细范围见[部署指南](../../../deploy/README.zh.md)。
 
 ## ingress VIP 与角色判定
 
-多机部署时，gateway / registry / web 只应在一个入口点启动。AgentOS 不引入额外的选举组件，而是复用网络层的 VIP：
+ADX 控制面与节点角色由集群配置推导；gateway/registry/Web 的入口装配使用 VIP 持有关系。VIP 绑定、外部网络可达与切换由运维或外部机制负责，本脚本不提供 VIP 选举。
 
-- `config.yaml` 声明 `ingress_virtual_ip`，本机网卡持有该 VIP 即 ingress master。
-- agent-gateway 以 systemd `ExecStartPre` 门控（`check-ingress-master.sh`）：未持有 VIP 的节点启动直接失败（fail-closed），而不是静默跳过——让"谁在提供服务"在网络层面即可观察。
-- 监听地址推导优先级：`ingress_virtual_ip` > `--ip` 指定 > `hostname -I` 探测 > `127.0.0.1`。
+节点地址选择、监听和 advertise 地址有不同用途，不能用一个统一 fallback 描述；本机地址受 `--ip`、cluster_nodes 和路由/接口校验约束，默认 AFS 还要求完整 cluster_nodes。配置字段见[配置参考](../reference/cluster-config.md)。
 
-## 全局状态持久化
+## 部署配置持久化
 
-`install` 把 `deploy/` 持久化到 `~/.agentos/`：后续 `init` / `up` 读取持久化副本（`config.py` 从中推导角色），保证删除解压目录后部署仍可控、可逆。
+install 从新解压目录将 deploy 持久化到 `~/.agentos/deploy/`，供后续生命周期使用。修改持久化配置后需通过相应命令重新渲染，不是所有字段都能靠 systemctl restart 生效；重新 install 会重新同步部署资产，操作前须核对现有配置保存规则。
+
+全局 tracing 输入统一为 `trace_otlp_endpoints`；ADX 使用 OTLP/HTTP 并映射 4317→4318，既有沙箱的生效条件见[命令参考](../reference/agentos-commands.md)。

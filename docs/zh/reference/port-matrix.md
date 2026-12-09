@@ -4,17 +4,16 @@
 
 | 组件 | systemd 单元 | 端口 | 绑定地址 | 协议 | 接口语义 |
 |---|---|---|---|---|---|
-| JiuwenSwarm Gateway | jiuwenswarm-gateway | **19001** | 主机ip | HTTP/REST | 网关 API |
-| JiuwenSwarm Web/WS | jiuwenswarm-gateway | **19000** | 主机ip | HTTP/WebSocket | WebSocket 通道 |
+| Gateway | jiuwenswarm-gateway | **19001** | 0.0.0.0（默认，可配置） | 以交付 Gateway 协议为准 | Gateway 客户端入口 |
+| Gateway Web/WS | jiuwenswarm-gateway | **19000** | 0.0.0.0（默认，可配置） | HTTP/WebSocket（证书模式下 HTTPS/WSS） | Gateway WebChannel；不是静态前端 |
 | JiuwenSwarm 静态 Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | 仅显式 `up web` 调试时启动；AgentOS 默认不部署（前端由管理面提供） |
-| JiuwenSwarm 业务 SSH | jiuwenswarm-gateway | **2223** | 主机ip | SSH | 业务 SSH 入口 |
+| 业务 SSH（按需） | 由业务组件决定 | **2223** | 由业务组件决定 | SSH | 部署配置提供 SSH_PORT 默认值；实际入口与启用状态以交付组件为准 |
 | A2X 注册中心 | agent-gateway 模块 | **4003** | 主机ip | HTTP/REST | agent-registry |
 | ADX 数据面 Ingress | agentos-adx-ingress | **8080** | 沙箱网桥ip | HTTP | 沙箱侧入口 |
 | ADX 数据面 Ingress（本机） | agentos-adx-ingress | **8080** | 127.0.0.1 | HTTP | 本机全路由入口 |
 | Workspace API | agentos-workspace | **18889** | 127.0.0.1 | HTTP | 对外 API |
 | 三方 Agent 实例（预留） | — | **19101–19200** | 主机ip | — | 预留段：为三方 Agent 实例分配北向监听口；其它服务占用会冲突 |
 | JiuwenSwarm A2A 服务 | jiuwenswarm-gateway | **19100** | 127.0.0.1 | HTTP | A2A 协议服务（默认关闭；固定避让口） |
-| Agent SSH 直连 relay | jiuwenswarm-gateway | **2222** | 主机ip | SSH | Agent SSH 直连堡垒（本部署未监听；固定避让口） |
 | a2x-registry（独立运行） | — | **8000** | 0.0.0.0 | HTTP/REST | 独立运行默认口；AgentOS 集成部署固定为 4003 |
 
 ## 2. 平台内部接口

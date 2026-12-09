@@ -7,8 +7,8 @@
 三对互逆操作，嵌套如括号：
 
 ```
-install  ↔  uninstall     装/卸 whl（最外层）
-  init   ↔  deinit        bootstrap / 拆 etcd（中层，一次性）
+install  ↔  uninstall     装/卸 wheel 与二进制（最外层）
+  init   ↔  deinit        bootstrap / 停 etcd + Redis（中层，保留数据）
     up   ↔  down          起/停应用服务（最内层，可反复）
 ```
 
@@ -23,19 +23,22 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | 命令 | 说明 |
 |------|------|
 | `install` | 在本机安装全部组件的 whl 包（不启动服务；deploy 目录持久化到 `~/.agentos/`） |
-| `init` | 启动 etcd（委托 `etcd.sh up`，非 etcd 节点自动跳过）。保留已有 etcd 数据实现平滑升级；彻底清理数据需显式执行 `./etcd.sh clean` |
-| `up` | 按声明顺序部署全部应用组件（前置检查 etcd 可达，不可达则提示先 `init`） |
-| `down` | 逆序停止全部应用组件（不动 etcd） |
+| `init` | 启动 etcd + Redis（委托独立脚本，非对应角色节点跳过）。保留已有 etcd 数据实现平滑升级；彻底清理数据需显式执行 `./etcd.sh clean` |
+| `up` | 按声明顺序部署全部应用组件（前置检查 etcd / Redis 可达，不可达则提示先 `init`） |
+| `down` | 逆序停止全部应用组件（不动 etcd / Redis） |
 | `restart` | 重启全部应用组件（先 down 再 up；不含 init / deinit） |
-| `status` | 查询全部组件运行状态（只读探测，含 etcd；退出码 0 = 全部 running/stopped，1 = 存在 failed） |
-| `deinit` | 停止 etcd + 删除 unit（委托 `etcd.sh down`，保留数据） |
-| `uninstall` | 在本机卸载全部组件的 whl 包。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**；缺失时不回退其他解释器，卸载失败在结尾汇总告警 |
+| `status` | 查询全部组件运行状态（只读探测，含 etcd / Redis；退出码 0 = 全部 running/stopped，1 = 存在 failed） |
+| `deinit` | 停止 Redis + etcd 并删除对应 unit（委托独立脚本，保留数据） |
+| `check` / `preflight` | 只读证书部署校验，当前不代表全部安全/业务检查 |
+| `migrate` | 在新安装包目录执行迁移；autofs-nfs 路径在 down 前搬迁数据，AFS 原地认领，只运行时配置迁移 |
+| `create-user <username>` | 创建用户家目录和模板；--force 会删除重建，需独立确认数据影响 |
+| `uninstall` | 按组件钩子移除安装资产，保留各模块约定的数据/二进制目录。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**；失败钩子在结尾汇总并返回非零 |
 
 ## 选项
 
 | 选项 | 说明 |
 |------|------|
-| `--ip IP` | 指定本机使用的非回环 IPv4，所有子组件统一使用该地址。配置了 `cluster.cluster_nodes` 时须属于该名单；字段缺省时只校验为本机持有的非回环、非通配地址。可置于命令前或命令后 |
+| `--ip IP` | 指定角色判定与节点配置使用的本机非回环 IPv4；监听和通告地址仍遵循各组件配置。配置了 `cluster.cluster_nodes` 时须属于该名单；字段缺省时须为本机持有的非通配地址。可置于命令前或命令后 |
 | `-h`, `--help` | 显示帮助信息 |
 
 `cluster.cluster_nodes` 为可选字段，但启用 AFS 时必须配置非空节点名单，名单须由具体、非回环且不重复的 IPv4 地址组成，且本机 IP 必须包含在名单中，指定 `--ip` 不能替代该字段。未配置该字段且未指定 `--ip` 时，按 `master_nodes`、`etcd_nodes` 的顺序查询 IPv4 路由，选取其中属于本机接口的非回环、非通配 `src` 地址；先尝试 Master，再尝试 etcd。列表中的控制节点是路由目标，Agent 的源地址无需出现在这些列表中。若均无法选出地址，会提示检查路由或显式指定 `--ip`。配置了 `cluster_nodes` 时，自动选址仍限定在该名单与本机接口地址的交集中。
@@ -45,27 +48,26 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `AGENTOS_STORAGE_BACKEND` | workspace 存储后端：`afs` / `autofs-nfs` | `afs` |
-| `YR_PYTHON_VERSION` | Python 版本 | `3.11` |
-| `YR_PKG_BASE` | yuanrong whl 来源（URL 基址或本地目录） | agentos 根目录 |
-| `AGENTOS_SSH_KEY` | agent SSH 直连私钥路径 | `/root/.ssh/agent_key` |
-| `AGENTOS_SSH_BACKEND_PUBLIC_DIR` | 挂进实例的公钥目录（须含 `authorized_keys`） | `/root/.ssh/agent_pub` |
+| `PYTHON_VERSION` | Python 版本 | `3.11` |
+| `ADX_RELEASE_TARBALL` | ADX 离线安装包路径 | deploy 同层 adx-release.tar.gz |
+| `AGENTOS_MODULES` | 显式覆盖 install/up 模块及顺序 | 按存储后端推导 |
 
-> tracing 开关用法（由 `~/.agentos/deploy/config.yaml` 顶层 `trace_otlp_endpoints` 控制，部署时一键配置，重启 agentos-executor 后生效；Gateway 侧重启 jiuwenswarm-gateway 后生效）：
->
-> ```yaml
-> # 编辑 ~/.agentos/deploy/config.yaml（install 持久化的副本，up 直接读它）
-> trace_otlp_endpoints: ["10.0.0.1:4317"]        # 开启：取第一个地址注入全部组件
-> # trace_otlp_endpoints: ["10.0.0.1:4317", "10.0.0.2:4317"]   # 主备（备用项为配置储备）
-> # trace_otlp_endpoints: []                     # 关闭（默认）
-> ```
-> ```bash
-> ./agentos.sh up
-> ```
->
-> 配置文件生效规则：`up` 读取的是 `install` 时持久化到 `~/.agentos/deploy/config.yaml` 的副本——直接修改该副本后 `up` 立即生效；修改仓库/安装包内的 `deploy/config.yaml` 则需重新执行 `install` 同步（`install` 会用安装包 deploy 目录整体覆盖 `~/.agentos/deploy`，注意此前对副本的修改会被覆盖）。
-> 地址为 **host:port 形式，不要带 `http://` 前缀**（otel-go v1.24.0 限制；带前缀会被部署脚本剥离并告警）；参考栈 `jiuwenswarm/deploy/observability`（collector 4317，需先拉起）。主备语义：**取第一个地址注入**（部署级主备），主地址不可达时修改列表后重新 `up` 切换。关闭时不注入任何 tracing 管道（等价现状默认）；collector 不可达不影响业务，仅 span 丢失。
->
-> AgentRuntime（ADX）复用同一开关：`up` 将地址写入 coordinator / node / ingress-api 三份部署 YAML 的 `tracing.endpoints`。ADX 只支持 OTLP/HTTP，列表中的 `4317` 会自动映射为同地址的 `4318`；Collector 需同时开放 `4317`（gRPC）与 `4318`（HTTP），且地址必须从沙箱内 Execd 可达（不能写 `127.0.0.1`/`localhost`）。默认 `shutdown_mode=preserve` 下，开关只对之后新建的 Environment/沙箱生效，既有沙箱需重建才能切换。
+## Tracing 配置
+
+统一输入为持久化 `~/.agentos/deploy/config.yaml` 顶层的 `trace_otlp_endpoints`。通过 up 重新渲染并启动对应服务；修改安装包模板与修改持久化副本不是同一操作，重新 install 前须核对配置保存规则。
+
+```yaml
+trace_otlp_endpoints: ["10.0.0.1:4317"]
+# trace_otlp_endpoints: []  # 关闭
+```
+
+```bash
+bash deploy/agentos.sh up
+```
+
+使用 `host:port`；当前部署向组件注入第一个地址，其余地址不表示自动故障切换。Python 组件使用 OTLP/gRPC，ADX 将其转换为 OTLP/HTTP，4317 映射为 4318；Collector 需开放对应协议且从沙箱 Execd 可达，不能填写仅宿主可见的 localhost。
+
+up 会同步相关模板和存量用户 trace 字段；运行中 Agent 需要重启。ADX 默认 shutdown_mode=preserve 下，既有 Environment/沙箱需要重建才能切换沙箱侧 tracing。Collector 可达性和实际 span 接收仍需单独验证。
 
 ## etcd.sh 子命令
 
@@ -77,7 +79,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | `down` | 停止并删除 unit（保留 `/var/lib/agentos/etcd` 数据） |
 | `status` | 报告 systemd 状态 + client 端口连通性（非 etcd 节点显示 N/A） |
 | `check` | 探测 etcd 集群是否可达（TCP 连通任一 etcd_node 的 client port 即通过） |
-| `clean` | 彻底清理 etcd 数据目录（默认无交互确认） |
+| `clean` | 彻底清理 etcd 数据目录（交互确认；-y / --yes 跳过确认） |
 
 | 环境变量 | 说明 | 默认值 |
 |----------|------|--------|

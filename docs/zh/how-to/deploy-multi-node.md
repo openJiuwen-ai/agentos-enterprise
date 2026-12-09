@@ -1,16 +1,16 @@
 # 如何部署多机 AgentOS 集群
 
-本指南以双机 HA 为例，说明多机部署与单机的差异：拓扑规划、密钥分发、逐节点执行顺序。单机部署见[快速开始](../tutorial/01-quick-start.md)。
+本指南以双机 HA 为例，说明多机部署与单机的差异：拓扑规划、节点角色与逐节点执行顺序。单机部署见[快速开始](../tutorial/01-quick-start.md)。
 
 ## 拓扑规划
 
 | 角色 | 数量建议 | 说明 |
 |------|----------|------|
-| etcd 节点 | 3（奇数，保证 raft 共识） | 在 `etcd_nodes` 声明；**全集群 etcd 就绪后才能 `up`** |
-| master 节点 | 2（主备） | 在 `master_nodes` 声明；只有持有 ingress VIP 的节点启动 gateway / registry / web |
+| etcd 节点 | 3（奇数，保证 raft 共识） | 在 `etcd_nodes` 声明；应用 `up` 前先在对应角色节点执行 `init` 启动 etcd / Redis |
+| master 节点 | 2（主备） | 在 `master_nodes` 声明；只有持有 ingress VIP 的节点启动 Gateway / Registry |
 | ingress VIP | 1 | 统一外部入口，需预先绑定到 master 网卡 |
 
-其余组件（jiuwenbox、agent-runtime 等）在每个节点对等部署，无主备差异。
+jiuwenbox 和工作空间后端按节点部署；ADX 根据 master_nodes 装配控制面与节点运行时，不能把各节点视为完全相同角色。VIP 绑定和故障切换由外部网络/运维机制负责，本脚本不提供 VIP 选举。
 
 ## 第 1 步：各节点准备环境
 
@@ -19,23 +19,9 @@
 ```bash
 # 安装系统依赖（同单机）
 bash deploy/install_deps.sh
-
-# 生成 agent SSH 直连密钥（已存在则跳过）
-ssh-keygen -t ed25519 -N '' -f /root/.ssh/agent_key
-mkdir -p /root/.ssh/agent_pub
-cp /root/.ssh/agent_key.pub /root/.ssh/agent_pub/authorized_keys
-chmod 644 /root/.ssh/agent_pub/authorized_keys && chmod 755 /root/.ssh/agent_pub
 ```
 
-> **多机必须全集群使用同一套密钥**：在任一节点生成后分发到其余所有节点。
-
-```bash
-# 在生成密钥的节点上分发（请替换为目标节点 IP）
-for node in 192.168.100.2 192.168.100.3; do
-  scp /root/.ssh/agent_key root@${node}:/root/.ssh/agent_key
-  scp -r /root/.ssh/agent_pub root@${node}:/root/.ssh/agent_pub
-done
-```
+ADX 生命周期与工具执行无需分发 SSH 密钥。仅当所用业务组件另行提供 SSH 入口时，按其说明配置，并将私钥限定分发给需要它的节点。
 
 ## 第 2 步：绑定 ingress VIP
 
@@ -45,7 +31,7 @@ done
 ip addr add 192.168.100.200/24 dev eth0
 ```
 
-角色判定：本机网卡持有 VIP 即 ingress master——持有者启动 gateway / registry / web；`master_nodes` 内但不持 VIP 的备节点跳过这些服务（`status` 显示 `n/a` 属正常待命）。
+角色判定：本机网卡持有 VIP 即 ingress master——持有者启动 Gateway / Registry；`master_nodes` 内但不持 VIP 的备节点跳过这些服务（`status` 显示 `n/a` 属正常待命）。
 
 ## 第 3 步：配置 config.yaml
 
@@ -57,11 +43,15 @@ cluster:
     - "192.168.100.1"
     - "192.168.100.2"
   master_nodes:
-    - "192.168.100.1"    # 主（持有 VIP）
+    - "192.168.100.1"    # 当前持有 VIP
+    - "192.168.100.2"    # 备用 Master
+  cluster_nodes:
+    - "192.168.100.1"
+    - "192.168.100.2"
   ingress_virtual_ip: "192.168.100.200"
 ```
 
-三个字段都必须是节点间可达的真实 IP，不能填 `127.0.0.1` / `0.0.0.0`。
+地址字段必须是节点间可达的真实 IP，默认 AFS 还要求完整非空 cluster_nodes，不能填 `127.0.0.1` / `0.0.0.0`。
 
 ## 第 4 步：逐节点安装与启动
 
@@ -70,25 +60,25 @@ cluster:
 ```bash
 bash deploy/agentos.sh install
 
-# 所有 etcd 节点先完成 init，全集群 etcd 就绪后再继续下一步
+# 对应角色节点先完成 init，etcd / Redis 就绪后再继续下一步
 bash deploy/agentos.sh init
 
 # 先 master 节点 up，再 agent 节点 up
 bash deploy/agentos.sh up --ip 192.168.100.1   # 请替换为本机 IP；单网卡可省略 --ip
 ```
 
-`up` 前置检查 etcd 可达性，不可达会提示先 `init`。
+`up` 检查 etcd / Redis 可达性，不可达会提示先 init；它不会替代 init 启动这两个服务。
 
 ## 第 5 步：验证
 
-各节点执行 `bash deploy/agentos.sh status`；外部统一通过 `http://<ingress VIP>:19000` 访问 Web。
+各节点执行 `bash deploy/agentos.sh status`，核对预期角色状态；19000 为统一 Gateway HTTP/WebSocket 入口。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
 
 ## 拆除（逆序）
 
 ```bash
 # 先 agent 节点、后 master 节点
 bash deploy/agentos.sh down
-bash deploy/agentos.sh deinit      # 各 etcd 节点执行
+bash deploy/agentos.sh deinit      # 对应 etcd / Redis 角色节点执行
 bash deploy/agentos.sh uninstall   # 各节点执行；须与 install 同一 python3.11 环境
 ```
 

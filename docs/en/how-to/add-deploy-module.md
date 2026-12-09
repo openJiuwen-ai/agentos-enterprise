@@ -1,6 +1,6 @@
 # How to Add a Deployment Module
 
-`deploy/agentos.sh` follows a "module registration + hook functions + scheduling engine" architecture (background in [Deployment Architecture Explained](../explanation/architecture.md)). Adding a component module takes two steps and touches no scheduling logic.
+`deploy/agentos.sh` follows a "module registration + hook functions + scheduling engine" architecture (background in [Deployment Architecture Explained](../explanation/architecture.md)). Add hooks and register each phase order; changes introducing new phases or global prerequisites must also inspect the scheduler.
 
 ## Step 1: Create the module directory and module.sh
 
@@ -21,45 +21,57 @@ mymodule_down() {
 
 # install the whl package (called on install)
 mymodule_install() {
-    local found_whl
-    found_whl=$(ls "${AGENTOS_ROOT}"/mymodule-*.whl 2>/dev/null || true)
-    if [ -n "${found_whl}" ]; then
-        bash -c "python${YR_PYTHON_VERSION} -m pip install '${found_whl}' --quiet"
+    local -a wheels=()
+    local wheel
+    for wheel in "${AGENTOS_ROOT}"/mymodule-*.whl; do
+        [ -f "${wheel}" ] && wheels+=("${wheel}")
+    done
+    if [ "${#wheels[@]}" -ne 1 ]; then
+        echo "Expected exactly one mymodule wheel, found ${#wheels[@]}" >&2
+        return 1
     fi
+    "python${PYTHON_VERSION}" -m pip install "${wheels[0]}" --quiet
 }
 
 # uninstall the whl package (called in reverse order on uninstall)
 mymodule_uninstall() {
-    bash -c "python${YR_PYTHON_VERSION} -m pip uninstall -y mymodule 2>/dev/null" || true
+    "python${PYTHON_VERSION}" -m pip uninstall -y mymodule
 }
 
 # read-only status probe (optional; output format: mymodule|<service>|<state>|<detail>)
 mymodule_status() {
-    echo "mymodule|mymodule.service|running|active"
+    local state=stopped
+    if systemctl is-active --quiet mymodule.service; then
+        state=running
+    elif systemctl is-failed --quiet mymodule.service; then
+        state=failed
+    fi
+    echo "mymodule|mymodule.service|${state}|systemd"
 }
 ```
 
 ## Step 2: Register in the MODULES array
 
-Edit the array at the top of `deploy/agentos.sh` and append the module name in deployment order:
+Edit the arrays in the selected storage-backend branch of `deploy/agentos.sh`, checking startup and installation separately. Default AFS example:
 
 ```bash
-MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "mymodule")
+MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "mymodule")
+INSTALL_MODULES=("etcd" "jiuwenbox" "agent-runtime" "afs" "redis" "agent-gateway" "jiuwenswarm" "mymodule")
 ```
 
-From then on, `up` / `install` run in declaration order and `down` / `uninstall` automatically run in reverse.
+`up` uses MODULES and `install` uses INSTALL_MODULES; down and uninstall reverse their respective arrays. AFS installation requires ADX templates already unpacked, but startup must precede ADX, so the arrays deliberately differ. autofs-nfs still uses workspace-storage. Explicit AGENTOS_MODULES overrides both arrays, making phase dependencies the caller's responsibility. etcd/redis participate only in install/uninstall; init/deinit manage their services.
 
 ## Hook function reference
 
 | Hook | When called | Args | Purpose |
 |-------|-------------|------|---------|
-| `<module>_up` | `up` / `restart`, in order | extra args passed through | start the service |
+| `<module>_up` | `up` / `restart`, MODULES order | extra args passed through | start the service |
 | `<module>_down` | `down` / `restart`, in reverse | extra args passed through | stop the service |
-| `<module>_install` | `install`, in order | passed through | pip-install the whl locally |
-| `<module>_uninstall` | `uninstall`, in reverse | passed through | pip-uninstall the whl locally |
+| `<module>_install` | `install`, INSTALL_MODULES order | passed through | pip-install the whl locally |
+| `<module>_uninstall` | `uninstall`, reverse INSTALL_MODULES | passed through | pip-uninstall the whl locally |
 | `<module>_status` | `status`, in order | none | read-only probe; state ∈ running / stopped / failed / disabled / N/A |
 
-Hooks are optional: an unimplemented hook is skipped with a warning and does not abort. The one exception is `status` — if unimplemented, the status table prints a "not supported" placeholder row for that component.
+Missing hooks warn and skip; missing status hooks produce a placeholder. A skipped required capability is not acceptance: failed install/up hooks abort, whereas down/uninstall continue teardown and summarize failures. restart is an overall down/up; the main entry does not directly dispatch module restart hooks.
 
 ## Available global variables
 
@@ -69,10 +81,8 @@ Usable directly in `module.sh` (defined by `agentos.sh` before sourcing):
 |----------|-------------|
 | `SCRIPT_DIR` | Absolute path of `deploy/` |
 | `AGENTOS_ROOT` | Absolute path of the agentos root (where whl packages are looked up) |
-| `YR_PYTHON_VERSION` | Python version (default 3.11) |
+| `PYTHON_VERSION` | Selected Python version (default 3.11) |
 | `BIND_IP` | Local IP given via `--ip` (multi-NIC); empty means each component auto-detects |
-| `AGENTOS_SSH_KEY` | agent SSH private key path (default `/root/.ssh/agent_key`) |
-| `AGENTOS_SSH_BACKEND_PUBLIC_DIR` | agent SSH public key directory (default `/root/.ssh/agent_pub`) |
 | `info` / `success` / `warning` / `error` | logging functions |
 
 ## Naming conventions
