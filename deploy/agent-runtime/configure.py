@@ -390,29 +390,19 @@ def _endpoint_scheme(endpoint):
         return ""
 
 
-def gateway_template(settings):
-    """Render the managed Gateway YAML from the AgentOS deployment template.
-
-    Prefer the template shipped with agent-gateway so Gateway-owned keys have
-    one source of truth; the Server package template remains a fallback. The
-    wheel's personal-workspace config.yaml is never used. Existing user
-    workspaces are migrated separately and keep their business settings.
-    """
-    options = settings.get("gateway", {})
-    deploy = Path(__file__).resolve().parents[1]
-    if options.get("base_config"):
-        # Explicit base_config is already YAML, including any literal <<text>>.
-        return validate_gateway_cron(read_yaml(options["base_config"]))
-    template = _installed_gateway_template(settings["python"])
-    if template is None:
-        template = deploy / "jiuwenswarm/conf/gateway-config.template.yaml"
+def _server_template_path(deploy):
+    """Locate the Server package's full appliance template (AgentServer + Gateway)."""
+    template = deploy / "jiuwenswarm/conf/gateway-config.template.yaml"
     if not template.is_file():
         # Source checkout layout; packaged installs use deploy/jiuwenswarm/conf.
         template = deploy.parent / "jiuwenswarm/deploy/adx/conf/gateway-config.template.yaml"
-    if not template.is_file():
-        raise ValueError(f"Gateway deployment template is missing: {template}; "
-                         "install agent-gateway with its AgentOS template, use the Server deployment package, "
-                         "or initialize the Swarm submodule")
+    return template
+
+
+def _render_deployment_template(template, settings):
+    """Render ``<<VAR>>`` placeholders of *template* into a configuration document."""
+    options = settings.get("gateway", {})
+    deploy = Path(__file__).resolve().parents[1]
     values = business_environment(settings)
     runtime = settings["runtime"]
     application = options.get("agentos", {})
@@ -523,6 +513,70 @@ def gateway_template(settings):
                 "value, or set an explicit https:// override"
             )
     return rendered
+
+
+def gateway_template(settings):
+    """Render the managed Gateway YAML from the AgentOS deployment template.
+
+    Prefer the template shipped with agent-gateway so Gateway-owned keys have
+    one source of truth; the Server package template remains a fallback. The
+    wheel's personal-workspace config.yaml is never used. Existing user
+    workspaces are migrated separately and keep their business settings.
+    """
+    options = settings.get("gateway", {})
+    deploy = Path(__file__).resolve().parents[1]
+    if options.get("base_config"):
+        # Explicit base_config is already YAML, including any literal <<text>>.
+        return validate_gateway_cron(read_yaml(options["base_config"]))
+    template = _installed_gateway_template(settings["python"])
+    if template is None:
+        template = _server_template_path(deploy)
+    if not template.is_file():
+        raise ValueError(f"Gateway deployment template is missing: {template}; "
+                         "install agent-gateway with its AgentOS template, use the Server deployment package, "
+                         "or initialize the Swarm submodule")
+    return _render_deployment_template(template, settings)
+
+
+def _overlay_gateway_template(document, overlay):
+    """Apply Gateway-owned keys to the Server's full appliance document.
+
+    Recurse into mappings so Gateway can extend a shared section without
+    replacing its AgentServer-owned siblings. Scalar and list values from the
+    Gateway template replace their full-template counterparts.
+    """
+    for key, value in overlay.items():
+        current = document.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            _overlay_gateway_template(current, value)
+        else:
+            document[key] = value
+    return document
+
+
+def as_full_template(settings):
+    """Render the shared appliance document from both component templates.
+
+    The Server full template supplies AgentServer sections. The installed
+    agent-gateway template is overlaid afterward so Gateway owns its settings
+    without losing AgentServer sections or duplicating them in both templates.
+    """
+    options = settings.get("gateway", {})
+    if options.get("base_config"):
+        # Explicit base_config is already YAML, including any literal <<text>>.
+        return validate_gateway_cron(read_yaml(options["base_config"]))
+    template = _server_template_path(Path(__file__).resolve().parents[1])
+    if not template.is_file():
+        raise ValueError(f"AgentServer deployment template is missing: {template}; "
+                         "use the Server deployment package, or initialize the Swarm submodule")
+    document = _render_deployment_template(template, settings)
+    installed = _installed_gateway_template(settings["python"])
+    if installed is not None:
+        # If a legacy package falls back to the full Server template for
+        # gateway_template(), reapplying that same document is unnecessary.
+        if installed != template:
+            _overlay_gateway_template(document, _render_deployment_template(installed, settings))
+    return document
 
 
 def validate_gateway_cron(config):
@@ -1151,7 +1205,7 @@ def preflight(settings):
     validate_user_configs(settings)
     config = data_directory(settings) / "config/config.yaml"
     if settings.get("profile", "standalone") == "agentos":
-        gateway_config(gateway_template(settings), settings, deployment_owned=True)
+        gateway_config(as_full_template(settings), settings, deployment_owned=True)
     elif config.is_file():
         env_file = config.with_name(".env")
         migrate_tool_environment(gateway_config(read_yaml(config), settings, env_file, deployment_owned=True), env_file)
@@ -1206,7 +1260,9 @@ def configure(settings):
         # init_workspace seeds the wheel's personal defaults. Replace that seed
         # before rendering so sample values cannot become deployment inputs.
         write_private(env_file, custom.read_text() if custom.exists() else "")
-    source = gateway_template(settings) if agentos_profile else read_yaml(config)
+    # AgentServer and Gateway share the appliance file. Render it from the full
+    # Server template; the Gateway-only template is not a replacement source.
+    source = as_full_template(settings) if agentos_profile else read_yaml(config)
     value = gateway_config(source, settings, env_file if env_file.exists() else custom,
                            deployment_owned=True)
     agentos = value["gateway"].setdefault("agentos", {})
@@ -1224,7 +1280,8 @@ def configure(settings):
     value["gateway"]["adx"].pop("workspace_config_template", None)
     write_yaml(config, value)
     if settings.get("profile", "standalone") == "agentos":
-        apply_deployment_tracing(config, Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml"),
+        cluster_config = Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml")
+        apply_deployment_tracing(config, cluster_config,
                                  users_root=Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users")))
         value = read_yaml(config)
     user_updates = validate_user_configs(settings, failures=failures)

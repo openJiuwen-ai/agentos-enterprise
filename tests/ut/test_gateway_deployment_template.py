@@ -107,6 +107,57 @@ def test_template_honors_deployment_inputs(deployment):
     assert actual["sandbox"]["enabled"] is False
 
 
+def test_shared_template_overlays_gateway_without_losing_agentserver(deployment, tmp_path, monkeypatch):
+    settings, template = deployment
+    installed = tmp_path / "agent_gateway/resources/config.agentos.yaml"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("""gateway:
+  agent_client: {type: agentos_router, agent_namespace: gateway-owned}
+  cron:
+    store_backend: <<CRON_STORE_BACKEND>>
+    etcd_endpoints: <<ETCD_ENDPOINTS>>
+  agentos:
+    max_instances_per_node: 0
+channels:
+  web_proxy: {enabled: false}
+extensions:
+  extension_dirs: ${EXTENSION_DIRS:-agent_gateway/extensions}
+""")
+    monkeypatch.setattr(deploy, "_installed_gateway_template", lambda python: installed)
+
+    actual = deploy.as_full_template(settings)
+    # AgentServer sections and siblings survive; Gateway settings and new keys apply.
+    assert actual["models"]["api_key"] == "${API_KEY}"
+    assert actual["channels"]["web_proxy"] == {
+        "enabled": False, "auth_enabled": True,
+        "listen_host": "gateway.example.test", "advertise_host": "gateway.example.test",
+    }
+    assert actual["channels"]["ssh"]["listen_port"] == 2223
+    assert actual["gateway"]["agent_client"] == {
+        "type": "agentos_router", "agent_namespace": "gateway-owned",
+    }
+    assert actual["gateway"]["agentos"]["max_instances_per_node"] == 0
+    assert actual["gateway"]["agentos"]["auth_service_url"] == "http://gateway.example.test:8090"
+    assert actual["extensions"]["extension_dirs"] == "${EXTENSION_DIRS:-agent_gateway/extensions}"
+
+
+def test_shared_template_explicit_base_config_is_not_overlaid(deployment, tmp_path):
+    settings, _ = deployment
+    custom = tmp_path / "custom.yaml"
+    custom.write_text('gateway: {}\nchannels: {web_proxy: {enabled: false}}\nprompt: "Keep <<USER_TEXT>>"\n')
+    settings["gateway"]["base_config"] = str(custom)
+    actual = deploy.as_full_template(settings)
+    assert actual["prompt"] == "Keep <<USER_TEXT>>"
+    assert actual["channels"]["web_proxy"]["enabled"] is False
+
+
+def test_shared_template_uses_server_gateway_when_package_is_unavailable(deployment):
+    settings, _ = deployment
+    actual = deploy.as_full_template(settings)
+    assert actual["models"]["api_key"] == "${API_KEY}"
+    assert actual["gateway"]["agentos"]["registry"]["node"] == "worker.example.test"
+
+
 def test_installed_agent_gateway_template_is_preferred(deployment, tmp_path, monkeypatch):
     settings, template = deployment
     installed = tmp_path / "agent_gateway/resources/config.agentos.yaml"
@@ -431,6 +482,14 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
         return path
 
     monkeypatch.setattr(deploy.subprocess, "run", init_workspace)
+    sources = []
+    original_full_template = deploy.as_full_template
+
+    def full_template(settings):
+        sources.append("shared")
+        return original_full_template(settings)
+
+    monkeypatch.setattr(deploy, "as_full_template", full_template)
     monkeypatch.setattr(deploy, "normalize_tool_inputs", lambda settings: settings)
     monkeypatch.setattr(deploy, "check_business", lambda settings: None)
     monkeypatch.setattr(deploy, "validate_user_configs", lambda *args, **kwargs: [])
@@ -444,3 +503,4 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
     assert dotenv_values(env, interpolate=False)["MODEL_NAME"] == model
     assert dotenv_values(config.with_name("agentos-user-template.env"), interpolate=False)["MODEL_NAME"] == model
     assert deploy.read_yaml(config)["channels"]["web_proxy"]["enabled"] is (profile == "agentos")
+    assert sources == (["shared"] if profile == "agentos" else [])
