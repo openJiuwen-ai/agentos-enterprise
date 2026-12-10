@@ -57,3 +57,14 @@ security:
 # 内的 Execd 保持启动时环境，需重建 Environment 才能切换。
 # 示例：trace_otlp_endpoints: ["10.0.0.1:4317", "10.0.0.2:4317"]
 trace_otlp_endpoints: []
+
+# 可选共享 Agent Memory HTTP 服务配置（默认关闭，缺省或 remote_url 为空时不修改 Swarm 记忆配置）。
+# - 接入外部/独立集群部署的 Agent Memory 服务时，只需配置 remote_url：
+#     非回环地址必须使用 https://，单机回环调试允许 http://127.0.0.1:<port>；
+#     禁止在 URL 中内嵌凭据、查询参数或片段（与 JiuwenSwarm 企业版记忆连接契约一致）。
+# - 非空 remote_url 会在 up 时同步写入 Gateway 模板与存量用户配置中的 memory.plugin.remote_url，
+#   并把非回环 origin 自动加入 AgentServer 沙箱的 allowed_internal_origins（仅放行目标 origin）。
+# - 如需本节点托管部署 agent-memory 服务，可在 AGENTOS_MODULES 中显式加入 agent-memory
+#   （置于 jiuwenswarm 之前；参见 deploy/agent-memory/module.sh）。
+agent_memory:
+  remote_url: ""

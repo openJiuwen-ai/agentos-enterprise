@@ -53,6 +53,10 @@ EROFS_SH="${SCRIPT_DIR}/erofs.sh"
 # 下面根据最终 MODULES 自动派生 AGENTOS_CONCH_MODULE（内部变量，不是用户开关）：
 #   - 不含 conch：ADX 生成配置时裁掉 conch class/socket，启动不连接 conchd；
 #   - 含 conch：恢复原有 Conch 接线与部署。
+# agent-memory 为可选共享记忆服务模块（deploy/agent-memory/）：默认不加入 MODULES，
+# 外部独立集群部署只需在 deploy/config.yaml 配置 agent_memory.remote_url 即可自动联动 Swarm；
+# 如需本节点托管部署 agent-memory，在 AGENTOS_MODULES 中置于 jiuwenswarm 之前显式加入：
+#   AGENTOS_MODULES="etcd afs jiuwenbox agent-runtime redis agent-gateway agent-memory jiuwenswarm" ./agentos.sh up
 case "${AGENTOS_STORAGE_BACKEND:-afs}" in
     afs)        MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
     autofs-nfs) MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
@@ -237,6 +241,10 @@ _security_config_path() {
 
 _security_certificate_path() {
     python3 -B "${SCRIPT_DIR}/scripts/config.py" --config "$1" security-certificate-path
+}
+
+_agent_memory_remote_url() {
+    python3 -B "${SCRIPT_DIR}/scripts/config.py" --config "$1" agent-memory-url
 }
 
 # check 的 --ip 必须按"本次实际会消费的配置"校验；不能用 install 时持久化的旧配置，
@@ -912,11 +920,16 @@ deploy_restart() {
 # 等项待对应组件开发完成后再接入。校验入口不修改系统状态。
 deploy_check() {
     echo ""
-    info "Checking request-authentication certificates (read-only)"
-    local config cert_path modules_arg
+    info "Checking request-authentication certificates and deployment settings (read-only)"
+    local config cert_path memory_url modules_arg
     local -a node_args=() local_args=()
     config=$(_security_config_path) \
         || error "Cannot resolve the effective deployment config for check"
+    memory_url=$(_agent_memory_remote_url "${config}") \
+        || error "Invalid agent_memory.remote_url in ${config}"
+    if [ -n "${memory_url}" ]; then
+        success "agent_memory.remote_url validated: ${memory_url}"
+    fi
     cert_path=$(_security_certificate_path "${config}") \
         || error "Cannot read security.certificate_path from ${config}"
     if [ -z "${cert_path}" ]; then
@@ -1380,6 +1393,10 @@ Config:
               ADX 配置按 MODULES 是否包含 conch 自动裁剪/保留 conch class/socket；
               不含 conch 时启动不连接 conchd。默认 down/uninstall 也不处理已存在的
               conch；需停止/卸载时用 AGENTOS_MODULES 显式包含 conch，或使用旧包。
+  agent-memory 可选共享 Agent Memory HTTP 服务模块：默认不在 MODULES 中。
+              外部独立部署只需在 deploy/config.yaml 配置 agent_memory.remote_url
+              （非回环必须 https://），up 自动同步 Swarm memory.plugin.remote_url
+              并放行 AgentServer 沙箱 origin；本节点托管部署可通过 AGENTOS_MODULES 加入 agent-memory。
   jiuwenswarm 配置文件: deploy/jiuwenswarm/.env.custom (基于 .env.example)
   whl 包来源  install 时从 agentos 根目录（deploy 的同级目录）读取
 
