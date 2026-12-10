@@ -16,6 +16,7 @@ services:
     rpc_timeout_seconds: 30
     tls:
       mode: ${ADX_TLS_MODE}
+      peer_mode: ca_only
       ca: "${ADX_TLS_CA}"
       certificate: "${ADX_TLS_CERT}"
       private_key: "${ADX_TLS_KEY}"

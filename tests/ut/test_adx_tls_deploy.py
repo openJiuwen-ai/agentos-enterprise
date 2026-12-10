@@ -106,7 +106,7 @@ class AdxTlsDeployTests(unittest.TestCase):
         self.assertEqual(values["ADX_TLS_PEERS"], "{}")
         self.assertEqual(values["ADX_COORDINATOR_SCHEME"], "http")
 
-    def test_strict_renders_node_level_peers_and_private_key(self):
+    def test_strict_renders_ca_only_tls_material(self):
         values = {"ADX_NODE_ID": "node-1"}
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
             os.environ, self.material_env(), clear=False
@@ -117,11 +117,7 @@ class AdxTlsDeployTests(unittest.TestCase):
             self.assertEqual(manager_ca, values["ADX_TLS_CA"])
             self.assertEqual(values["ADX_INTERNAL_SECURITY"], "mtls")
             self.assertEqual(values["ADX_TLS_SERVER_NAME"], "auto")
-            peers = json.loads(values["ADX_TLS_PEERS"])
-            self.assertIn("node:node-1", peers)
-            der = Path(peers["node:node-1"])
-            self.assertTrue(der.is_file())
-            self.assertEqual(der.read_bytes()[0], 0x30)
+            self.assertEqual(values["ADX_TLS_PEERS"], "{}")
             key = Path(values["ADX_TLS_KEY"])
             self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
             self.assertTrue(Path(values["ADX_TLS_CERT"]).is_file())
@@ -138,6 +134,36 @@ class AdxTlsDeployTests(unittest.TestCase):
                 self.module.configure_control_plane_tls(
                     self.config(True), values, directory, NODE_IP
                 )
+
+    def test_strict_fails_closed_with_missing_internal_certificate(self):
+        values = {"ADX_NODE_ID": "node-1"}
+        environment = dict(self.material_env())
+        environment["AGENTOS_CERT_INTERNAL_CERT"] = str(
+            Path(self.directory.name) / "missing.crt"
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, environment, clear=False
+        ):
+            with self.assertRaises(ValueError) as raised:
+                self.module.configure_control_plane_tls(
+                    self.config(True), values, directory, NODE_IP
+                )
+        self.assertIn("internal certificate is not readable", str(raised.exception))
+
+    def test_strict_fails_closed_with_invalid_internal_certificate(self):
+        values = {"ADX_NODE_ID": "node-1"}
+        invalid = Path(self.directory.name) / "invalid.crt"
+        invalid.write_text("not a certificate\n", encoding="utf-8")
+        environment = dict(self.material_env())
+        environment["AGENTOS_CERT_INTERNAL_CERT"] = str(invalid)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, environment, clear=False
+        ):
+            with self.assertRaises(ValueError) as raised:
+                self.module.configure_control_plane_tls(
+                    self.config(True), values, directory, NODE_IP
+                )
+        self.assertIn("no PEM certificate", str(raised.exception))
 
     def _env_file(self, mode, peers=None):
         suffix = "mtls" if mode == "mtls" else "network"

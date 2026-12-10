@@ -47,8 +47,6 @@ cluster:
 # 当前 ADX/etcd/Redis 等组件的 TLS 消费改造尚未全部完成，模板先留空（默认关闭）；
 # 各组件改造完成后改回推荐值 /opt/agentos/deploy/external/。
 # AFS 启用时，空值选择无证书 Plain 模式，非空值选择加密 mTLS。
-# 严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
-# （从 /etc/agentos/sandboxd/sandboxd.toml 或运行中的 sandbox0 推导）。
 security:
   certificate_path: ""
 

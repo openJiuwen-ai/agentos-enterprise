@@ -992,43 +992,13 @@ def _certificate_material(config, profile):
     return ca, cert, key
 
 
-def _certificate_der(config_dir, certificate):
-    """Persist the leaf certificate as DER for node-level peer fingerprints."""
-    text = Path(certificate).read_text(encoding="utf-8")
-    leaf = re.search(
-        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.DOTALL
-    )
-    if not leaf:
-        raise ValueError(f"no PEM certificate in {certificate}")
-    try:
-        der = ssl.PEM_cert_to_DER_cert(leaf.group(0))
-    except ValueError as exc:
-        raise ValueError(f"invalid ADX internal certificate {certificate}: {exc}") from exc
-    # The node certificate is shared by every ADX component. Legacy profile
-    # defaults still name component DER files, so provide the same DER under
-    # those aliases; agent-dx resolves one DER to the node identity.
-    destination = Path(config_dir) / "tls" / "internal-peer.der"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    for name in ("internal-peer.der", "apiserver.der", "coordinator.der", "ingress.der"):
-        path = Path(config_dir) / "tls" / name
-        fd, temporary = tempfile.mkstemp(prefix=f".{name}-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(der)
-            os.chmod(temporary, 0o644)
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-    return destination
-
-
 def configure_control_plane_tls(config, values, config_dir, node_ip):
     """Render ADX control-plane TLS values for strict mode.
 
-    Node-level peers map one shared internal certificate to the node id. The
-    outbound ``server_name`` is ``auto`` so every connection validates the
+    The outbound ``server_name`` is ``auto`` so every connection validates the
     target node IP against its IP SAN instead of a deployment-wide hostname.
+    ADX keeps no static peer map: the TLS layer verifies the client certificate
+    chain and the authenticated RPC metadata declares the node identity.
     """
     security = config.get("security") or {}
     strict = bool(str(security.get("certificate_path") or "").strip())
@@ -1059,14 +1029,18 @@ def configure_control_plane_tls(config, values, config_dir, node_ip):
         raise ValueError(f"internal private key is not readable: {key_path}")
     ca_path = Path(ca)
     cert_path = Path(certificate)
-    der_path = _certificate_der(config_dir, certificate)
-    node_id = values.get("ADX_NODE_ID") or "node-" + node_ip.replace(".", "-")
-    # Single-node deployments peer only themselves. Multi-node deployments
-    # provide the full node-level DER map via ADX_TLS_PEERS (a JSON object of
-    # node:<id> -> DER path distributed by manager).
-    peers = os.environ.get("ADX_TLS_PEERS", "").strip() or json.dumps(
-        {f"node:{node_id}": str(der_path)}, separators=(",", ":")
-    )
+    try:
+        certificate_text = cert_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(
+            f"internal certificate is not readable: {cert_path}: {error}"
+        ) from error
+    if not re.search(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+        certificate_text,
+        re.DOTALL,
+    ):
+        raise ValueError(f"no PEM certificate in {cert_path}")
     values.update(
         ADX_INTERNAL_SECURITY="mtls",
         ADX_TLS_MODE="mtls",
@@ -1074,7 +1048,9 @@ def configure_control_plane_tls(config, values, config_dir, node_ip):
         ADX_TLS_CERT=str(cert_path),
         ADX_TLS_KEY=str(key_path),
         ADX_TLS_SERVER_NAME="auto",
-        ADX_TLS_PEERS=peers,
+        # Empty peers select CA-only node identity in ADX; the certificate
+        # chain is verified by TLS and the RPC metadata declares the caller.
+        ADX_TLS_PEERS="{}",
         ADX_COORDINATOR_SCHEME="https",
         # Redis clients reuse the same internal node identity (never the
         # Redis server's common key).
