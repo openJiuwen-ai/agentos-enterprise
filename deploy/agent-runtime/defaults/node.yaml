@@ -28,7 +28,10 @@ service_overrides:
         server_name: "${ADX_TLS_SERVER_NAME}"
         peers: {}
       execd_port: 50090
-      execd_env: {}
+      execd_env:
+        # runsc 固定以 0022 起工作负载；收紧为 0077，使工具沙箱内新建的
+        # 文件仅属主可读写、目录仅属主可访问。
+        EXECD_UMASK: '0077'
       checkpoint_dir: ${ADX_DATA_DIR}/checkpoints
       # Recovery evidence for cross-version safety. The runtime binary path follows
       # the installed ADX release; a checkpoint captured under another release or
