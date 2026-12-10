@@ -538,10 +538,26 @@ _jiuwenbox_write_etcd_env() {
   fi
 }
 
+# 日志只给属主读写。已有普通文件只改权限，不打开、不追加、不清空。
+# -f 会跟随符号链接，必须先拒绝链接，避免 chmod 落到链接目标上。
+_jiuwenbox_prepare_log_file() {
+  mkdir -p "${LOG_DIR}"
+  if [[ -L "${LOG_FILE}" ]]; then
+    error "log path exists but is not a regular file: ${LOG_FILE}"
+  fi
+  if [[ -e "${LOG_FILE}" && ! -f "${LOG_FILE}" ]]; then
+    error "log path exists but is not a regular file: ${LOG_FILE}"
+  fi
+  if [[ ! -f "${LOG_FILE}" ]]; then
+    : > "${LOG_FILE}" || error "cannot create log file: ${LOG_FILE}"
+  fi
+  chmod 600 "${LOG_FILE}" || error "cannot set log file mode 600: ${LOG_FILE}"
+}
+
 # 生成 unit + drop-in 并 enable --now。调用方已完成 policy / 目录 / 前置检查。
 _jiuwenbox_start_systemd() {
   local server_bin py py_path py_bindir py_libdir log_level exec_start pid
-  local mkdir_bin systemd_ver sock_dir
+  local mkdir_bin chmod_bin systemd_ver sock_dir
   local logs_directory="" runtime_directory="" state_directory=""
   local dir_lines="" exec_start_pre="" log_lines=""
   local -a extra_mkdirs=()
@@ -558,8 +574,7 @@ _jiuwenbox_start_systemd() {
   # StandardOutput=append 会套在 ExecStartPre 上，且早于 mkdir。日志父目录
   # 不存在时 ExecStartPre 会以 209/STDOUT 失败。LogsDirectory 在打开 stdout
   # 之前创建 /var/log/<name>，避免这个鸡生蛋问题。
-  mkdir -p "${LOG_DIR}"
-  : >> "${LOG_FILE}" || error "cannot create log file: ${LOG_FILE}"
+  _jiuwenbox_prepare_log_file
 
   if [[ "${LOG_DIR}" == /var/log/* && "${LOG_DIR}" != /var/log ]]; then
     logs_directory="${LOG_DIR#/var/log/}"
@@ -594,6 +609,10 @@ _jiuwenbox_start_systemd() {
   systemd_ver="$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}')"
   if [[ "${systemd_ver}" =~ ^[0-9]+$ ]] && (( systemd_ver >= 240 )) && [[ -n "${logs_directory}" ]]; then
     log_lines="StandardOutput=append:${LOG_FILE}"$'\n'"StandardError=append:${LOG_FILE}"
+    # append 在 ExecStartPre 之前打开文件。文件不存在时 systemd 按 UMask
+    # 建成 644；每次启动再收成 600，已打开的 fd 不受影响。
+    chmod_bin="$(command -v chmod)" || error "chmod not found"
+    exec_start_pre+="ExecStartPre=${chmod_bin} 600 ${LOG_FILE}"$'\n'
   else
     log_lines="StandardOutput=journal"$'\n'"StandardError=journal"
     info "systemd ${systemd_ver:-unknown} logs go to journal (journalctl -u ${JIUWENBOX_SVC})"
@@ -749,8 +768,8 @@ start_on_this_host() {
   check_prerequisites
   parse_listen_uri "$LISTEN_URI"
   remove_stale_uds_socket
-  mkdir -p "$RUN_DIR" "$LOG_DIR"
-  : >> "$LOG_FILE" || error "cannot create log file: ${LOG_FILE}"
+  mkdir -p "$RUN_DIR"
+  _jiuwenbox_prepare_log_file
   if [[ "$LISTEN_MODE" = "uds" ]]; then
     mkdir -p "$(dirname "$LISTEN_SOCKET_PATH")"
   fi
