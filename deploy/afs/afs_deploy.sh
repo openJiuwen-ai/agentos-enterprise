@@ -1289,6 +1289,19 @@ afs_do_install() {
     # 权限收 0700——里面是各 workspace 的裸数据，不该被普通用户遍历。
     # 注意：若目录已存在（老数据接管场景），install -d 不改既有权限与内容。
     install -d -m 700 "${AFS_OWNERFS_DATA_DIR}"
+    # 数据目录必须对 agentos 可穿透：跨节点访问由 NFS AUTH_SYS 在服务端按 uid/gid 判定，
+    # 客户端的 CAP_DAC_OVERRIDE 不参与，缺 x 位会让远端读写用户 home 得到 EACCES。
+    # 只授 --x（可穿不可列）；chmod 会把 ACL mask 收回 ---（条目失效），故每次 install 后重设。
+    local _afs_agentos_uid
+    _afs_agentos_uid="$(id -u agentos 2>/dev/null || true)"
+    if [ -n "${_afs_agentos_uid}" ]; then
+        if command -v setfacl >/dev/null 2>&1; then
+            setfacl -m "u:${_afs_agentos_uid}:--x" "${AFS_OWNERFS_DATA_DIR}" 2>/dev/null \
+                || warning "setfacl on ${AFS_OWNERFS_DATA_DIR} failed: cross-node home access needs CAP_DAC_OVERRIDE"
+        else
+            warning "setfacl not found (install 'acl'): cross-node home access needs CAP_DAC_OVERRIDE"
+        fi
+    fi
     # outlet_import_root（拓扑层父目录，普通目录）
     install -d -m 755 "${AFS_OUTLET_IMPORT_ROOT}"
     # outlet_public_root（表现层落点，tmpfs 由 node.service ExecStartPre / up 幂等挂载；预建挂载点目录）

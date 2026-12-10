@@ -164,6 +164,8 @@ install_system_openeuler() {
     # nfs-utils 为 workspace-storage 提供 NFS 服务端与客户端（含 exportfs/mount.nfs）；
     # rpcbind 提供 RPC 端口映射，nfs-server 启动必需（缺失会报 RPC: Program not registered）；
     # autofs 为 workspace-storage 提供跨节点工作区自动挂载（NFSv4.1）
+    # acl 提供 setfacl：数据目录对 agentos 单独授 --x，跨节点 NFS 按 uid 判定，
+    # 缺该包时部署只能降级警告，远端读写用户 home 会 EACCES
     local pkgs=(
         "iptables"
         "ipset"
@@ -177,6 +179,7 @@ install_system_openeuler() {
         "nfs-utils"
         "rpcbind"
         "autofs"
+        "acl"
     )
 
     # python3.11: openEuler 22.03 可能需要从 everything 仓库安装
@@ -190,7 +193,7 @@ install_system_openeuler() {
     dnf install -y --disablerepo=moosefs "${pkgs[@]}" || {
         # bubblewrap 可能在某些 openEuler 版本中叫 bwrap
         warning "dnf install failed, trying with bwrap instead of bubblewrap"
-        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute" "bwrap" "jq" "kmod" "containernetworking-plugins" "nfs-utils" "rpcbind" "autofs")
+        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute" "bwrap" "jq" "kmod" "containernetworking-plugins" "nfs-utils" "rpcbind" "autofs" "acl")
         dnf install -y --disablerepo=moosefs "${pkgs[@]}" || error "Failed to install system packages via dnf"
     }
 
@@ -262,6 +265,8 @@ install_system_ubuntu() {
     # rpcbind 提供 RPC 端口映射，nfs-server 启动必需（nfs-common 会依赖它，
     # 此处显式列出以确保离线物料完整）；
     # autofs 为 workspace-storage 提供跨节点工作区自动挂载（NFSv4.1）
+    # acl 提供 setfacl：数据目录对 agentos 单独授 --x，跨节点 NFS 按 uid 判定，
+    # 缺该包时部署只能降级警告，远端读写用户 home 会 EACCES
     local pkgs=(
         "iptables"
         "ipset"
@@ -278,6 +283,7 @@ install_system_ubuntu() {
         "nfs-common"
         "rpcbind"
         "autofs"
+        "acl"
     )
 
     # python3.11: Ubuntu 22.04 和 24.04 默认仓库均无 python3.11，需要 deadsnakes PPA
@@ -287,7 +293,7 @@ install_system_ubuntu() {
     apt-get install -y "${pkgs[@]}" || {
         # bubblewrap 可能在某些 Ubuntu 版本中叫 bwrap
         warning "apt install failed, trying with bwrap instead of bubblewrap"
-        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute2" "bwrap" "jq" "gpg" "kmod" "containernetworking-plugins" "procps" "nfs-kernel-server" "nfs-common" "rpcbind" "autofs")
+        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute2" "bwrap" "jq" "gpg" "kmod" "containernetworking-plugins" "procps" "nfs-kernel-server" "nfs-common" "rpcbind" "autofs" "acl")
         apt-get install -y "${pkgs[@]}" || error "Failed to install system packages via apt"
     }
 
