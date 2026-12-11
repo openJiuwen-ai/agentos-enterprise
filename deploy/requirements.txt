@@ -144,7 +144,7 @@ openai-codex-cli-bin==0.144.4
 openapi-pydantic==0.5.1
 openjiuwen-e2a==0.3.1
 openjiuwen-runtime-foundation==0.1.2b3
-openjiuwen-security==0.0.1b2
+openjiuwen-security==0.0.3b3
 openpyxl==3.1.5
 opentelemetry-api==1.45.2
 opentelemetry-exporter-http-transport==0.66b2
@@ -250,6 +250,7 @@ sqlite-vec==0.1.6
 sqlmodel==0.0.39
 sse-starlette==3.4.6
 starlette==1.10.0
+structlog==26.1.0
 tenacity==9.1.4
 tiktoken==0.12.0
 tld==0.13.2
@@ -262,7 +263,9 @@ transformers==5.14.1
 tree-sitter==0.25.2
 tree-sitter-bash==0.25.1
 tree-sitter-batch==0.11.1
+tree-sitter-javascript==0.25.0
 tree-sitter-pwsh==0.38.1
+tree-sitter-typescript==0.23.2
 truststore==0.10.4
 typer==0.27.0
 typing-inspection==0.4.4

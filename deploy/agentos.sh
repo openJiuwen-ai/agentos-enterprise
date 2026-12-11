@@ -54,8 +54,8 @@ EROFS_SH="${SCRIPT_DIR}/erofs.sh"
 #   - 不含 conch：ADX 生成配置时裁掉 conch class/socket，启动不连接 conchd；
 #   - 含 conch：恢复原有 Conch 接线与部署。
 case "${AGENTOS_STORAGE_BACKEND:-afs}" in
-    afs)        MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
-    autofs-nfs) MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;
+    afs)        MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan") ;;
+    autofs-nfs) MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan") ;;
     *)
         echo "❌ Invalid AGENTOS_STORAGE_BACKEND: ${AGENTOS_STORAGE_BACKEND} (afs/autofs-nfs)" >&2
         exit 1
@@ -70,7 +70,7 @@ esac
 # redis 同样依赖 agent-runtime 解包（redis-server 由 ADX 发布包交付），位置不变。
 INSTALL_MODULES=("${MODULES[@]}")
 if [ "${AGENTOS_STORAGE_BACKEND:-afs}" = "afs" ]; then
-    INSTALL_MODULES=("etcd" "jiuwenbox" "agent-runtime" "afs" "redis" "agent-gateway" "jiuwenswarm")
+    INSTALL_MODULES=("etcd" "jiuwenbox" "agent-runtime" "afs" "redis" "agent-gateway" "jiuwenswarm" "skillscan")
 fi
 
 # ===== 仅安装型模块（无服务生命周期，up/down/restart/status 不调度） =====
@@ -1381,6 +1381,9 @@ Config:
               不含 conch 时启动不连接 conchd。默认 down/uninstall 也不处理已存在的
               conch；需停止/卸载时用 AGENTOS_MODULES 显式包含 conch，或使用旧包。
   jiuwenswarm 配置文件: deploy/jiuwenswarm/.env.custom (基于 .env.example)
+  skillscan   配置文件: ~/.agentos/skillscan/skillscan.env (SKILLSCAN_SRC/HOST/PORT/API_*)
+              LLM 配置: ~/.agentos/skillscan/llm_config.yaml（节点级，管理员配置）
+              依赖: deploy/requirements.txt 的 openjiuwen-security==0.0.3b3
   whl 包来源  install 时从 agentos 根目录（deploy 的同级目录）读取
 
 Prerequisites:

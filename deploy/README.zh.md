@@ -17,6 +17,7 @@ Python Gateway + Supervisor AgentServer + gVisor（runsc）工具沙箱接线、
 | `agent-runtime` | Agent 分布式运行时（具体选型: Agent DX 集群） | adxctl 安装/启停（systemd 托管；install 支持 adx-release 本地目录兜底） |
 | `agent-gateway` | A2X 注册中心 | a2x-registry 后端（sqlite 存储），优先 systemd 托管，抢占 ingress VIP 的节点启动 |
 | `jiuwenswarm` | Python Gateway 与应用配置 | Gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 安装；静态 Web 默认不启动 |
+| `skillscan` | 技能/包安全扫描 REST 服务 | `security_skill_scan`（由 `openjiuwen-security` 提供，systemd/nohup 双模式） |
 
 ## 目录结构
 
@@ -58,6 +59,8 @@ deploy/
 ├── jiuwenswarm/
 │   ├── module.sh             # jiuwenswarm 钩子函数
 │   └── .env.custom           # jiuwenswarm 配置文件
+├── skillscan/
+│   └── module.sh             # skillscan 钩子（security_skill_scan REST 服务，systemd/nohup 双模式）
 └── scripts/
     ├── config.py             # 集群配置解析与角色推导工具
     └── security_certs.py     # 请求认证证书校验 / 部署侧解密分发 / check 实现
@@ -68,8 +71,8 @@ deploy/
 核心机制：**模块注册 + 钩子函数 + 调度引擎**。
 
 1. **模块注册**：`agentos.sh` 按存储后端（`AGENTOS_STORAGE_BACKEND`，默认 `afs`）动态选择模块数组及其部署顺序：
-   - `afs`（默认）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`
-   - `autofs-nfs`（显式回退）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm")`（`workspace-storage` 顶替 `afs`；两后端互斥，切换流程见下文「afs」）
+   - `afs`（默认）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan")`
+   - `autofs-nfs`（显式回退）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan")`（`workspace-storage` 顶替 `afs`；两后端互斥，切换流程见下文「afs」）
    其中 `etcd`、`redis` 为**仅安装型模块**（`INSTALL_ONLY_MODULES`）：只参与 `install`/`uninstall`，`up`/`down`/`restart`/`status` 不调度（服务生命周期由 `etcd.sh` / `redis.sh` 的 `init`/`deinit` 管理）。
 2. **钩子约定**：每个模块在 `deploy/<module>/module.sh` 中实现 5 个钩子函数：
    - `<module>_up` — 启动/部署
@@ -566,6 +569,19 @@ whl 包来源：`install` 时从 agentos 根目录匹配 `a2x_registry-*-py3-non
 `deploy/jiuwenswarm/.env.custom` 仅保留可选的模型业务参数：
 `MODEL_PROVIDER`、`MODEL_NAME`、`API_BASE`、`API_KEY`，以及 `EMBED_MODEL`、
 `EMBED_API_BASE`、`EMBED_API_KEY`。已有模型、IAM、会话与 workspace 数据保留。
+
+#### skillscan
+
+运行配置：`~/.agentos/skillscan/skillscan.env`（默认 600）。主要变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `SKILLSCAN_HOST` / `SKILLSCAN_PORT` | 监听地址/端口，默认 `127.0.0.1:8000`；需要对外时在 env 中显式改 host。该 REST 服务无内置认证，对外监听需限制来源（防火墙/反向代理） |
+| `SKILLSCAN_SRC` | 可选；指向包含 `src/security_skill_scan` 的仓库根目录（开发/当前目录模式）；留空则使用已安装的 `openjiuwen-security` 包 |
+| `API_BASE` / `API_KEY` / `MODEL_NAME` | LLM 凭据；节点级配置，由管理员填写，模块只从 `skillscan.env` 读取 |
+| `SKILLSCAN_RUN_DIR` / `SKILLSCAN_LOG_DIR` | PID/日志目录，默认 `/var/run/agentos`、`/var/log/agentos` |
+
+LLM 配置：`skillscan` 是节点级服务，**不复用 jiuwenswarm 用户实例的模型配置**（同一节点可能有多个用户、各自不同模型），也不会继承调用方 shell 里的 `API_*` 变量。管理员在 `~/.agentos/skillscan/skillscan.env` 中配置 `API_BASE/API_KEY/MODEL_NAME`；首次 `install` 生成的 `~/.agentos/skillscan/llm_config.yaml` 使用 `${API_BASE:-}` 等占位符，由 `security_skill_scan` 在加载配置时展开。未配置时服务可以启动，但扫描会失败，`install`/`up` 会打印告警。依赖：`deploy/requirements.txt` 中的 `openjiuwen-security==0.0.3b3`。启停：`bash deploy/skillscan/module.sh up|down|status`，或随 `agentos.sh` 统一编排。
 
 #### whl 包来源
 
