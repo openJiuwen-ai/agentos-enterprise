@@ -261,6 +261,22 @@ _redis_ensure_bin_label() {
         && chcon -t bin_t "${bin_path%/}/redis-cli" 2>/dev/null || true
 }
 
+# ===== 二进制权限收紧（幂等，仅 ADX release 内的 redis-server） =====
+# 整改要求 redis-server 权限 550；对齐 etcd 独立安装器落盘即 555 的先例（etcd/install.py）。
+# 与 _redis_ensure_bin_label 同为部署侧兜底：发布包统一 0755 落盘（agent-dx package.py），
+# 重装后权限回退，每次 up 重新收紧。自备二进制（REDIS_BIN_PATH / 系统 PATH）不属发布管理范围，不改动。
+_redis_ensure_bin_perm() {
+    local bin_path release_bin cur_perm
+    bin_path=$(_redis_bin_path 2>/dev/null) || return 0
+    release_bin="${ADX_PACKAGE_DIR:-/opt/adx/current}/bin/redis-server"
+    [ "${bin_path}" = "${release_bin}" ] || return 0
+    [ -x "${bin_path}" ] || return 0
+    cur_perm=$(stat -c '%a' "${bin_path}" 2>/dev/null) || return 0
+    [ "${cur_perm}" = "550" ] && return 0
+    info "tightening redis-server permission (${cur_perm} -> 550): ${bin_path}"
+    chmod 550 "${bin_path}" || warning "chmod 550 failed on ${bin_path}"
+}
+
 # ===== 数据目录准备（含旧托管数据一次性迁移） =====
 _redis_ensure_data_dir() {
     if [ ! -e "${AGENT_RUNTIME_REDIS_DATA_DIR}" ] && [ -d "${AGENT_RUNTIME_REDIS_LEGACY_DATA_DIR}" ]; then
@@ -268,6 +284,11 @@ _redis_ensure_data_dir() {
         info "migrated redis data from legacy managed dir: ${AGENT_RUNTIME_REDIS_LEGACY_DATA_DIR}"
     fi
     mkdir -p "${AGENT_RUNTIME_REDIS_DATA_DIR}"
+    # 存量持久化文件回收紧至 0600（整改要求）：aof 段、base rdb、manifest 及 dump.rdb。
+    # 新建文件由 unit 的 UMask=0177 约束，此处补齐历史存量；幂等，失败不阻断 up。
+    find "${AGENT_RUNTIME_REDIS_DATA_DIR}" -maxdepth 2 -type f \
+        \( -name '*.rdb' -o -name '*.aof*' \) -exec chmod 600 {} + \
+        || warning "failed to tighten data file permissions under ${AGENT_RUNTIME_REDIS_DATA_DIR}"
 }
 
 # ===== 生成 redis.conf（0600；日志走 journald） =====
@@ -322,6 +343,8 @@ ExecStart=${redis_bin} ${AGENT_RUNTIME_REDIS_CONF}
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=0
+# rdb/aof/manifest 由本进程创建，整改要求 0600：UMask 收紧新建文件与目录
+UMask=0177
 LimitNOFILE=65536
 
 [Install]
@@ -381,6 +404,7 @@ redis_up() {
     _redis_generate_conf
     _redis_generate_unit
     _redis_ensure_bin_label
+    _redis_ensure_bin_perm
     systemctl daemon-reload
     local marker="${AGENT_RUNTIME_REDIS_ETC_DIR}/redis-applied.sha256" fingerprint
     local -a files=("${AGENT_RUNTIME_REDIS_CONF}" "${AGENT_RUNTIME_REDIS_UNIT}")
