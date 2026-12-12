@@ -14,6 +14,7 @@ import ipaddress
 import socket
 import subprocess
 import argparse
+import importlib.util
 import logging
 import os
 import tempfile
@@ -69,10 +70,87 @@ def _parse_flow_list(val: str) -> list | None:
     return items
 
 
-def _parse_yaml_v2(text: str) -> dict:
+def _strip_inline_comment(raw: str) -> str:
+    """去掉非引号包裹的行尾 # 注释（兼容紧邻引号后的 #comment）。"""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1] in (" ", "\t", '"', "'"):
+                return raw[:idx].rstrip()
+    return raw.rstrip()
+
+
+def _parse_scalar_value(val: str):
+    """按 YAML 基本标量语义解析未引号化的 null/~、flow dict 与引号字符串。"""
+    v = val.strip()
+    if v in ("null", "~"):
+        return None
+    if v == "{}":
+        return {}
+    if v.startswith("{") and v.endswith("}"):
+        return _parse_flow_dict(v)
+    return _strip_quotes(v)
+
+
+def _parse_flow_dict(val: str) -> dict:
+    """解析单层或简单嵌套流式映射：{k: v, ...}。"""
+    inner = val[1:-1].strip()
+    if not inner:
+        return {}
+    result = {}
+    parts = []
+    depth = 0
+    in_single = False
+    in_double = False
+    start = 0
+    for idx, ch in enumerate(inner):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(inner[start:idx].strip())
+                start = idx + 1
+    tail = inner[start:].strip()
+    if tail:
+        parts.append(tail)
+    for part in parts:
+        if ":" not in part:
+            raise ValueError(f"Invalid flow mapping entry: {part}")
+        k, _, v = part.partition(":")
+        k = _strip_quotes(k)
+        v = v.strip()
+        flow_list = _parse_flow_list(v)
+        if flow_list is not None:
+            result[k] = flow_list
+        elif v:
+            result[k] = _parse_scalar_value(v)
+        else:
+            result[k] = None
+    return result
+
+
+def _parse_yaml_v2(text: str) -> dict | None:
     """两阶段 YAML 解析器：先 token 化，再组装。
 
-    支持 config.yaml 用到的语法：dict、list（块状与流式）、scalar、注释。
+    支持 config.yaml 用到的语法：dict（块状与流式）、list（块状与流式）、scalar/null、注释。
     """
     tokens = []
     for raw in text.splitlines():
@@ -80,8 +158,8 @@ def _parse_yaml_v2(text: str) -> dict:
         # 整行注释
         if stripped.startswith("#"):
             continue
-        # 去掉行尾注释
-        line = raw.split(" #", 1)[0].rstrip()
+        # 去掉非引号内的行尾注释
+        line = _strip_inline_comment(raw)
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip())
@@ -92,6 +170,8 @@ def _parse_yaml_v2(text: str) -> dict:
             tokens.append((indent, "list_item", ""))
         else:
             tokens.append((indent, "kv", content))
+    if not tokens:
+        return None
 
     def parse_block(start: int, parent_indent: int):
         obj = {}
@@ -123,7 +203,7 @@ def _parse_yaml_v2(text: str) -> dict:
                     if flow is not None:
                         obj[key] = flow
                     else:
-                        obj[key] = _strip_quotes(val)
+                        obj[key] = _parse_scalar_value(val)
                     i += 1
                 else:
                     if i + 1 < len(tokens) and tokens[i + 1][0] > indent:
@@ -234,6 +314,32 @@ def load_security_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict:
     if not isinstance(certificate_path, str):
         raise ValueError("Invalid config: 'security.certificate_path' must be a string")
     return {"certificate_path": certificate_path.strip()}
+
+
+def load_agent_memory_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict:
+    """读取顶层 agent_memory 段（共享 Agent Memory HTTP 服务配置）。
+
+    - 缺省或 remote_url 为空 ⇒ 返回 {"remote_url": ""}（关闭，不修改 Swarm 记忆配置）；
+    - 非空 remote_url 按企业版安全契约校验（非回环地址必须 https://，禁止内嵌凭据/query/fragment）。
+    """
+    data = load_full_config(config_path)
+    section = data.get("agent_memory")
+    if section is None:
+        section = {}
+    if not isinstance(section, dict):
+        raise ValueError(f"Invalid config: 'agent_memory' must be a mapping in {config_path}")
+    remote_url = section.get("remote_url", "")
+    if remote_url is None or remote_url == {}:
+        remote_url = ""
+    if not isinstance(remote_url, str):
+        raise ValueError("Invalid config: 'agent_memory.remote_url' must be a string")
+    helper_path = Path(__file__).resolve().with_name("agentos_memory.py")
+    spec = importlib.util.spec_from_file_location("agentos_memory_helper", helper_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load agentos_memory helper from {helper_path}")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return {"remote_url": helper.normalize_remote_url(remote_url)}
 
 
 def get_local_ip() -> str:
@@ -518,6 +624,10 @@ def main():
         "security-certificate-path",
         help="Print security.certificate_path (empty means request authentication is disabled)",
     )
+    sub.add_parser(
+        "agent-memory-url",
+        help="Print validated agent_memory.remote_url (empty means shared memory wiring is disabled)",
+    )
     sub.add_parser("adx-node-ip", help="Select a configured node IP from local interfaces")
     sub.add_parser("local-ip", help="Print local IP")
     sub.add_parser("is-etcd-node", help="Exit 0 if local IP is in etcd_nodes")
@@ -546,6 +656,9 @@ def main():
         return
     if args.cmd == "security-certificate-path":
         _LOGGER.info(load_security_config(Path(args.config))["certificate_path"])
+        return
+    if args.cmd == "agent-memory-url":
+        _LOGGER.info(load_agent_memory_config(Path(args.config))["remote_url"])
         return
     cluster = load_config(Path(args.config))
     if args.cmd == "adx-node-ip":

@@ -683,6 +683,71 @@ def retain_network_environment(settings):
             if not isinstance(origins, list) or any(not isinstance(origin, str) for origin in origins):
                 raise ValueError(name + " must be a JSON list of URL strings")
             network[key] = origins
+    _apply_memory_allowed_origin(settings)
+
+
+def _origin_key(value):
+    try:
+        parsed = urllib.parse.urlsplit(str(value).strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return None
+    if not parsed.scheme or not host:
+        return None
+    return (parsed.scheme.lower(), host, port)
+
+
+def _load_memory_integration(cluster_config):
+    """Return ``(remote_url, memory_helper_dict)`` or ``("", None)`` when disabled/absent."""
+    if not cluster_config.is_file():
+        return "", None
+    helpers = Path(__file__).resolve().parents[1] / "scripts"
+    config_script = helpers / "config.py"
+    memory_script = helpers / "agentos_memory.py"
+    if not config_script.is_file() or not memory_script.is_file():
+        document = read_yaml(cluster_config)
+        section = document.get("agent_memory") if isinstance(document, dict) else None
+        if not section:
+            return "", None
+        if not isinstance(section, dict):
+            raise ValueError("Invalid config: 'agent_memory' must be a mapping")
+        raw_url = section.get("remote_url", "")
+        if raw_url is None or (isinstance(raw_url, str) and not raw_url.strip()):
+            return "", None
+        raise FileNotFoundError(
+            f"agent_memory.remote_url is configured but helper scripts are missing under {helpers}"
+        )
+    parser = runpy.run_path(str(config_script))
+    remote_url = parser["load_agent_memory_config"](cluster_config)["remote_url"]
+    memory_helper = runpy.run_path(str(memory_script))
+    return remote_url, memory_helper
+
+
+def _apply_memory_allowed_origin(settings):
+    """Add non-loopback agent_memory.remote_url origin to AgentServer allowed_internal_origins."""
+    cluster_config = Path(
+        settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml"
+    )
+    remote_url, memory_helper = _load_memory_integration(cluster_config)
+    if not remote_url or memory_helper is None:
+        return
+    origin = memory_helper["extract_allowed_origin"](remote_url)
+    if not origin:
+        return
+    network = settings.setdefault("network", {})
+    raw_origins = network.get("allowed_internal_origins")
+    if raw_origins is None:
+        origins = []
+    elif isinstance(raw_origins, (list, tuple, set)):
+        origins = list(raw_origins)
+    else:
+        raise ValueError("network.allowed_internal_origins must be a list of URL strings")
+    target_key = _origin_key(origin)
+    existing_keys = {_origin_key(item) for item in origins}
+    if target_key not in existing_keys:
+        origins.append(origin)
+        network["allowed_internal_origins"] = origins
 
 
 def migrate_python_environment(path):
@@ -1231,6 +1296,22 @@ def apply_deployment_tracing(config, deployment_config, *, users_root=None):
                             "continuing startup. See the reported paths above.", failed)
 
 
+def apply_deployment_memory(config, deployment_config, *, users_root=None):
+    """Apply deployment Agent Memory endpoint to Gateway template and existing users."""
+    remote_url, memory = _load_memory_integration(deployment_config)
+    if memory is None:
+        return
+    memory["apply_template"](config, remote_url=remote_url)
+    if users_root is not None and users_root.is_dir():
+        _, _, failed = memory["sync_users"](users_root, remote_url=remote_url)
+        if failed:
+            logging.warning(
+                "Agent Memory config sync failed for %d existing user configuration(s); "
+                "continuing startup. See the reported paths above.",
+                failed,
+            )
+
+
 def configure(settings):
     retain_gateway_environment(settings)
     normalize_tool_inputs(settings)
@@ -1281,8 +1362,9 @@ def configure(settings):
     write_yaml(config, value)
     if settings.get("profile", "standalone") == "agentos":
         cluster_config = Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml")
-        apply_deployment_tracing(config, cluster_config,
-                                 users_root=Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users")))
+        users_root = Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users"))
+        apply_deployment_tracing(config, cluster_config, users_root=users_root)
+        apply_deployment_memory(config, cluster_config, users_root=users_root)
         value = read_yaml(config)
     user_updates = validate_user_configs(settings, failures=failures)
     template = write_user_template(value, settings)
