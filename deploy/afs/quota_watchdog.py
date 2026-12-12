@@ -1686,7 +1686,7 @@ class QuotaWatchdog(object):
         return True
 
     def _denylist_apply(self, adx, entry):
-        """把两条路径都 POST 进黑名单；返回是否全部成功。
+        """把账本里的每条路径都 POST 进黑名单；返回是否全部成功。
 
         逐轮无条件重 POST（201 新建 / 200 覆盖，幂等）是自愈的全部内容：黑名单
         权威只在 Coordinator 内存，它重启后表就是空的，本地记着 denied=True
@@ -1696,12 +1696,23 @@ class QuotaWatchdog(object):
         部分成功时把成功的那条也记进 denied_paths：解黑只按这份清单走，
         漏记会在回落时留下一条永远解不开的黑名单路径（创建一直 403，而本地
         认为已经放开）。
+
+        账本只增不减：并上历史 denied_paths 而不是用本轮拼写整体覆盖。
+        `_workspace_paths` 的第三条是门牌 realpath 的结果，随文件系统状态变化
+        （门牌暂缺退回原样、homing 迁移后指向另一个节点），本轮集合可能比上一轮
+        少一条。覆盖式记账会让少掉的那条从账本消失，而 `_lift_denylist` 只按账本
+        解黑、Coordinator 的条目又没有 TTL——那条路径就永久挡住该 workspace 的
+        准入，本地也再没人知道它还黑着。POST 范围同样取并集，否则账本里留着而
+        服务端已因重启失效的路径得不到自愈。
         """
         owner = entry.get("owner")
         was_denied = bool(entry.get("denied"))
-        paths = self._workspace_paths(entry)
+        ledger = list(entry.get("denied_paths") or ())
+        for path in self._workspace_paths(entry):
+            if path not in ledger:
+                ledger.append(path)
         applied, remaining = [], []
-        for path in paths:
+        for path in ledger:
             try:
                 adx.denylist_add(path, reason="workspace quota exceeded")
                 applied.append(path)
@@ -1727,10 +1738,25 @@ class QuotaWatchdog(object):
         return os.path.join(self.cfg.egress_root, owner)
 
     def _workspace_paths(self, entry):
-        """工作区的两种路径拼写：egress 门牌 + 数据目录（直挂数据路径的部署兜底）。"""
-        paths = [self._egress_path(entry["owner"])]
+        """工作区的路径拼写：egress 门牌 + 数据目录 + 门牌解析后的物理路径。
+
+        egress 门牌是 outlet 发布到 tmpfs 的符号链接，target 为
+        ``<import_root>/<home_node>/users/<name>``——`home_node` 是 workspace
+        的归属节点而非本机，所以解析结果在集群内唯一。gateway 在组装 create
+        请求前对该路径做了 ``Path.resolve()``，因此只有前两种拼写时黑名单永不
+        命中：它发的是第三种。
+
+        解析用门牌而非数据目录：后者是 ext4 数据池本体，本身不是链接，解析它
+        得不到同一答案。门牌尚未发布时 realpath 原样返回，下一轮巡检的
+        无条件重 POST 会补上（与黑名单自愈同一语义）。
+        """
+        egress = self._egress_path(entry["owner"])
+        paths = [egress]
         if entry.get("path") and entry["path"] not in paths:
             paths.append(entry["path"])
+        resolved = os.path.realpath(egress)
+        if resolved not in paths:
+            paths.append(resolved)
         return paths
 
     def _governance_lookup_live(self, adx, entry):

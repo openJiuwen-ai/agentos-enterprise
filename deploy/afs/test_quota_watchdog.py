@@ -943,7 +943,7 @@ class TestRoundBudget(WatchdogCase):
             owner = "u%02d" % i
             self.judge(LIMIT + 1, owner=owner)
             self.watchdog.status[owner]["denied"] = True
-            self.watchdog.status[owner]["denied_paths"] = ["/data/" + owner]
+            self.watchdog.status[owner]["denied_paths"] = [os.path.join("/data", owner)]
 
         budget = self._budgeted()
         started = self.clock.now
@@ -1372,6 +1372,158 @@ class TestFailSafeAndConfig(WatchdogCase):
         self.assertNotIn("window_open_at", entry)
         self.assertNotIn("next_window_at", entry)
         self.assertNotIn("window_opened", self.event_types())
+
+
+
+def _symlinks_available():
+    """Windows 上创建符号链接需要管理员或开发者模式，缺权限时跳过。"""
+    probe = tempfile.mkdtemp(prefix="qw-symlink-")
+    try:
+        target = os.path.join(probe, "target")
+        os.makedirs(target)
+        os.symlink(target, os.path.join(probe, "link"))
+        return True
+    except (OSError, NotImplementedError):
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+class TestDenylistLedgerRetention(WatchdogCase):
+    """账本只增不减：拼写集合收缩时，历史路径不能被覆盖掉。
+
+    _workspace_paths 的第三条（门牌 realpath）是文件系统实时状态的函数：门牌
+    暂缺、homing 迁移都会让本轮集合与上一轮不同。若 _denylist_apply 用本轮集合
+    整体覆盖 denied_paths，收缩掉的那条就永久留在 Coordinator——_lift_denylist
+    只按账本解黑，账本里没有的路径再也没人 remove，而 Coordinator 的条目没有
+    TTL，这条 workspace 会被永久挡在准入之外。
+    """
+
+    def _shrink_spellings(self, keep):
+        """把 _workspace_paths 换成固定的较小集合，模拟 realpath 不再产出该条。"""
+        self.watchdog._workspace_paths = lambda entry: list(keep)
+
+    def test_shrunk_spellings_keep_the_older_path_in_the_ledger(self):
+        full = [qw.os.path.join("/e", OWNER),
+                qw.os.path.join("/d", OWNER),
+                qw.os.path.join("/r", "node-a", "users", OWNER)]
+        self._shrink_spellings(full)
+        self.judge(LIMIT + 1)
+        self.govern()
+        self.assertEqual(sorted(self.watchdog.status[OWNER]["denied_paths"]), sorted(full))
+
+        # 下一轮：门牌暂缺/homing 迁移，第三条不再产出
+        shrunk = full[:2]
+        self._shrink_spellings(shrunk)
+        self.clock.advance(10)              # 未到首级开窗间隔，门保持关闭
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        ledger = self.watchdog.status[OWNER]["denied_paths"]
+        self.assertIn(full[2], ledger,
+                      "a path that dropped out of the current spelling set must stay in the ledger")
+        self.assertEqual(sorted(ledger), sorted(full))
+
+    def test_dropped_path_is_still_repost_every_round(self):
+        """留在账本里的路径要继续 POST：Coordinator 重启后表是空的，不重 POST 就失效。"""
+        full = [qw.os.path.join("/e", OWNER), qw.os.path.join("/d", OWNER),
+                qw.os.path.join("/r", "node-a", "users", OWNER)]
+        self._shrink_spellings(full)
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        self.adx.denylisted.clear()          # 模拟 Coordinator 重启
+        self._shrink_spellings(full[:2])
+        self.clock.advance(10)
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        self.assertIn(full[2], self.adx.denylisted,
+                      "the ledger path must be re-POSTed even when it is absent from this round's spellings")
+
+    def test_release_lifts_every_ledger_path(self):
+        """回落时账本里的每条路径都要被 remove，否则那条永久 403。"""
+        full = [qw.os.path.join("/e", OWNER), qw.os.path.join("/d", OWNER),
+                qw.os.path.join("/r", "node-a", "users", OWNER)]
+        self._shrink_spellings(full)
+        self.judge(LIMIT + 1)
+        self.govern()
+        self.assertEqual(len(self.adx.denylisted), 3)
+
+        self._shrink_spellings(full[:2])     # 第三条已从当前拼写消失
+        self.clock.advance(10)
+        self.judge(LIMIT - 1)                # 回落到额度之下
+        self.watchdog._release_reconcile()
+
+        self.assertEqual(self.adx.denylisted, set(),
+                         "every ledger path must be lifted, including the one no longer produced")
+        self.assertFalse(self.watchdog.status[OWNER].get("denied_paths"))
+
+    def test_repeated_shrinking_does_not_lose_earlier_paths(self):
+        """连续两轮收缩：每轮丢一条，历史两条都必须还在账本里。"""
+        a = qw.os.path.join("/r", "node-a", "users", OWNER)
+        b = qw.os.path.join("/r", "node-b", "users", OWNER)
+        e = qw.os.path.join("/e", OWNER)
+        self._shrink_spellings([e, a, b])
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        self._shrink_spellings([e, b])
+        self.clock.advance(10)
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        self._shrink_spellings([e])
+        self.clock.advance(10)
+        self.judge(LIMIT + 1)
+        self.govern()
+
+        self.assertEqual(sorted(self.watchdog.status[OWNER]["denied_paths"]),
+                         sorted([e, a, b]),
+                         "every path ever denied must survive later shrinks")
+
+
+class TestWorkspacePathSpellings(unittest.TestCase):
+    """_workspace_paths 必须覆盖 create 请求可能使用的每一种拼写。
+
+    gateway 在组装 mount 前对 egress 门牌做了 Path.resolve()，所以它发的是
+    符号链接的物理 target，而不是门牌本身。少这一条时黑名单只按前两种拼写
+    存放，准入检查按第三种比较，于是"已拉黑"与"新建被拒"同时为真却互不相交。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qw-paths-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.egress_root = os.path.join(self.tmp, "users")
+        os.makedirs(self.egress_root, exist_ok=True)
+        cfg = make_cfg(os.path.join(self.tmp, "state"), egress_root=self.egress_root)
+        self.watchdog = qw.QuotaWatchdog(cfg, qw.Limits(cfg.state_dir, cfg.limit_default))
+        self.entry = {"owner": OWNER, "path": os.path.join(self.tmp, "pool", OWNER)}
+
+    @unittest.skipUnless(_symlinks_available(), "symlinks need privileges on this host")
+    def test_published_symlink_adds_the_resolved_spelling(self):
+        target = os.path.join(self.tmp, "imports", "node-a", "users", OWNER)
+        os.makedirs(target, exist_ok=True)
+        os.symlink(target, os.path.join(self.egress_root, OWNER))
+        paths = self.watchdog._workspace_paths(self.entry)
+        self.assertEqual(paths[0], os.path.join(self.egress_root, OWNER))
+        self.assertIn(self.entry["path"], paths)
+        self.assertIn(os.path.realpath(target), paths)
+        self.assertEqual(len(paths), len(set(paths)), "spellings must stay distinct")
+
+    def test_unpublished_name_does_not_duplicate_the_egress_spelling(self):
+        """门牌还没发布成链接时 realpath 原样返回，不能凭空多一条相同路径。"""
+        paths = self.watchdog._workspace_paths(self.entry)
+        self.assertEqual(paths, [os.path.join(self.egress_root, OWNER), self.entry["path"]])
+
+    @unittest.skipUnless(_symlinks_available(), "symlinks need privileges on this host")
+    def test_entry_without_data_path_still_reports_both_spellings(self):
+        """path 缺失（旧状态文件）时只少了数据目录那条，门牌与解析结果仍要在。"""
+        target = os.path.join(self.tmp, "imports", "node-a", "users", OWNER)
+        os.makedirs(target, exist_ok=True)
+        os.symlink(target, os.path.join(self.egress_root, OWNER))
+        paths = self.watchdog._workspace_paths({"owner": OWNER})
+        self.assertEqual(paths, [os.path.join(self.egress_root, OWNER), os.path.realpath(target)])
 
 
 if __name__ == "__main__":
