@@ -377,6 +377,54 @@ class AfsDeployHelpersTest(unittest.TestCase):
             self.assertNotIn("trusted_node_certs", text)
             self.assertNotIn("tls_server_name", text)
 
+    def test_meta_defaults_to_local_file_and_removes_template_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            templates = Path(tmp) / "templates"
+            templates.mkdir()
+            (templates / "meta.toml").write_text(
+                'meta_store = "etcd"\nmeta_etcd_endpoints = ["http://stale:2379"]\n',
+                encoding="utf-8",
+            )
+            result = self._run_strict(
+                "_afs_load_config; _afs_resolve_node_id; _afs_render_meta_toml",
+                AFS_TEMPLATE_DIR=_posix(templates),
+                AFS_ETC_DIR=_posix(Path(tmp)),
+                AFS_DATA_ROOT=_posix(Path(tmp)),
+                AFS_SKIP_TOML_VALIDATE="1",
+                ETCD_ENDPOINT="https://ignored:2379",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("meta_store changed", result.stderr)
+            parsed = tomllib.loads((Path(tmp) / "meta.toml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["meta_store"], "local-file")
+            self.assertEqual(parsed["data_dir"], _posix(Path(tmp) / "meta"))
+            self.assertNotIn("meta_etcd_endpoints", parsed)
+
+    def test_meta_store_change_warns_once_and_allows_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            templates = root / "templates"
+            templates.mkdir()
+            (templates / "meta.toml").write_text('id = "template"\n', encoding="utf-8")
+            meta = root / "meta.toml"
+            meta.write_text('meta_store = "local-file"\n', encoding="utf-8")
+            result = self._run_strict(
+                "_afs_load_config; _afs_resolve_node_id; _afs_render_meta_toml; _afs_render_meta_toml",
+                AFS_TEMPLATE_DIR=_posix(templates),
+                AFS_ETC_DIR=_posix(root),
+                AFS_META_STORE="etcd",
+                AFS_SKIP_TOML_VALIDATE="1",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.count("meta_store changed from local-file to etcd"), 1)
+            self.assertIn("AFS_META_STORE=local-file", result.stderr)
+            self.assertEqual(tomllib.loads(meta.read_text(encoding="utf-8"))["meta_store"], "etcd")
+
+    def test_invalid_meta_store_rejected(self):
+        result = self._run("_afs_load_config", AFS_META_STORE="invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AFS_META_STORE", result.stderr)
+
     def test_meta_toml_uses_material_tls_paths_and_cluster_nodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             etc = Path(tmp) / "etc"
@@ -393,6 +441,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 BIND_IP=CLUSTER_MASTER_IP,
                 FAKE_MASTER_IP=CLUSTER_MASTER_IP,
                 FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
+                AFS_META_STORE="etcd",
                 AFS_META_ETCD_ENDPOINTS="etcd-a:2379,etcd-b:2379",
                 AGENTOS_CERT_CA="/run/agentos/certs/ca.crt",
                 AGENTOS_CERT_INTERNAL_CERT="/run/agentos/certs/internal/server.crt",
@@ -436,6 +485,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
                     f'AFS_ETC_DIR="{_posix(etc)}"\n'
                     "_afs_resolve_node_id\n"
                     f"_afs_render_{role}_toml\n",
+                    AFS_META_STORE="etcd",
                     BIND_IP=CLUSTER_MASTER_IP,
                     FAKE_MASTER_IP=CLUSTER_MASTER_IP,
                     FAKE_CLUSTER_NODES=f"{CLUSTER_MASTER_IP} {CLUSTER_WORKER_IP}",
@@ -889,6 +939,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 AFS_ROOT=root,
                 AFS_ETC_DIR=etc,
                 AFS_TEMPLATE_DIR=templates,
+                AFS_META_STORE="etcd",
                 AFS_META_ETCD_ENDPOINTS="https://etcd-a:2379",
                 BIND_IP=CLUSTER_MASTER_IP,
                 FAKE_MASTER_IP=CLUSTER_MASTER_IP,
@@ -915,7 +966,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
             (templates / "node.toml").write_text('id = "template"\n', encoding="utf-8")
             meta = etc / "meta.toml"
             node = etc / "node.toml"
-            meta.write_text('id = "installed-meta"\n', encoding="utf-8")
+            meta.write_text('meta_store = "etcd"\n', encoding="utf-8")
             node.write_text('id = "installed-node"\n', encoding="utf-8")
             for role in ("meta", "node"):
                 binary = bin_dir / f"afs-{role}"
@@ -939,11 +990,14 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 CALL_MARKER=marker,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("meta_store changed from etcd to local-file", result.stderr)
+            self.assertIn("Existing metadata will not be migrated automatically", result.stderr)
+            self.assertIn("AFS_META_STORE=etcd", result.stderr)
             self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), [
                 "validate-meta",
                 "validate-node",
             ])
-            self.assertEqual(meta.read_text(encoding="utf-8"), 'id = "installed-meta"\n')
+            self.assertEqual(meta.read_text(encoding="utf-8"), 'meta_store = "etcd"\n')
             self.assertEqual(node.read_text(encoding="utf-8"), 'id = "installed-node"\n')
             self.assertFalse(list(etc.glob(".restart.*")))
 

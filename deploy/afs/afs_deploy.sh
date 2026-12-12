@@ -73,6 +73,7 @@ _afs_load_config() {
     local _env_template_dir="${AFS_TEMPLATE_DIR:-}"
     local _env_uid="${AFS_WORKSPACE_DEFAULT_UID:-}" _env_gid="${AFS_WORKSPACE_DEFAULT_GID:-}"
     local _env_fsid="${AFS_NFS_EXPORT_FSID:-}"
+    local _env_meta_store="${AFS_META_STORE:-}"
     local _env_meta_etcd="${AFS_META_ETCD_ENDPOINTS:-}"
     local _env_use_adxctl="${AFS_USE_ADXCTL:-}" _env_adxctl="${ADXCTL_BIN:-}" _env_node_id="${AFS_NODE_ID:-}"
     local _env_create_mode="${AFS_CREATE_MODE:-}" _env_load_balance="${AFS_MKDIR_LOAD_BALANCE:-}"
@@ -120,6 +121,7 @@ _afs_load_config() {
     [ -n "${_env_uid}" ] && AFS_WORKSPACE_DEFAULT_UID="${_env_uid}"
     [ -n "${_env_gid}" ] && AFS_WORKSPACE_DEFAULT_GID="${_env_gid}"
     [ -n "${_env_fsid}" ] && AFS_NFS_EXPORT_FSID="${_env_fsid}"
+    [ -n "${_env_meta_store}" ] && AFS_META_STORE="${_env_meta_store}"
     [ -n "${_env_meta_etcd}" ] && AFS_META_ETCD_ENDPOINTS="${_env_meta_etcd}"
     [ -n "${_env_use_adxctl}" ] && AFS_USE_ADXCTL="${_env_use_adxctl}"
     [ -n "${_env_adxctl}" ] && ADXCTL_BIN="${_env_adxctl}"
@@ -188,6 +190,7 @@ _afs_load_config() {
     : "${AFS_WORKSPACE_DEFAULT_UID:=""}"
     : "${AFS_WORKSPACE_DEFAULT_GID:=""}"
     : "${AFS_NFS_EXPORT_FSID:="11"}"
+    : "${AFS_META_STORE:="local-file"}"
     : "${AFS_META_ETCD_ENDPOINTS:=""}"
     : "${AFS_USE_ADXCTL:="no"}"
     : "${ADXCTL_BIN:=""}"
@@ -197,6 +200,7 @@ _afs_load_config() {
     case "${AFS_USE_SYSTEMD}" in yes|no|auto) ;; *) error "Invalid AFS_USE_SYSTEMD: ${AFS_USE_SYSTEMD} (auto/yes/no)" ;; esac
     case "${AFS_WORKSPACE_API_ENABLED}" in yes|no) ;; *) error "Invalid AFS_WORKSPACE_API_ENABLED: ${AFS_WORKSPACE_API_ENABLED} (yes/no)" ;; esac
     case "${AFS_USE_ADXCTL}" in yes|no) ;; *) error "Invalid AFS_USE_ADXCTL: ${AFS_USE_ADXCTL} (yes/no)" ;; esac
+    case "${AFS_META_STORE}" in local-file|etcd) ;; *) error "Invalid AFS_META_STORE: ${AFS_META_STORE} (local-file/etcd)" ;; esac
     case "${AFS_NFS_EXPORT_FSID}" in ''|*[!0-9]*) error "Invalid AFS_NFS_EXPORT_FSID: ${AFS_NFS_EXPORT_FSID} (non-negative integer)" ;; esac
     [ "${AFS_NFS_EXPORT_FSID}" -gt 0 ] || error "AFS_NFS_EXPORT_FSID must be non-zero (fsid=0 is the NFSv4 pseudo-root)"
     case "${AFS_OWNERFS_ADOPT_ON_STARTUP}" in yes|no) ;; *) error "Invalid AFS_OWNERFS_ADOPT_ON_STARTUP: ${AFS_OWNERFS_ADOPT_ON_STARTUP} (yes/no)" ;; esac
@@ -689,12 +693,26 @@ _afs_meta_etcd_endpoints() {
         || error "AFS Meta etcd endpoints are empty; configure AFS_META_ETCD_ENDPOINTS or cluster.etcd_nodes"
 }
 
+_afs_warn_meta_store_change() {
+    local file="$1" previous
+    [ -f "${file}" ] || return 0
+    previous=$(awk -F '["\047]' '
+        /^[[:space:]]*\[/ { exit }
+        /^[[:space:]]*meta_store[[:space:]]*=/ { print $2; exit }
+    ' "${file}") || return 0
+    case "${previous}" in etcd|local-file) ;; *) return 0 ;; esac
+    if [ "${previous}" != "${AFS_META_STORE}" ]; then
+        warning "AFS meta_store changed from ${previous} to ${AFS_META_STORE}. Existing metadata will not be migrated automatically. Set AFS_META_STORE=${previous} to keep using the original backend."
+    fi
+}
+
 _afs_render_meta_toml() {
     local tpl out cluster_nodes_toml etcd_endpoints etcd_endpoints_toml="" etcd_endpoint first=yes listen_ip
     listen_ip=$(_afs_master_ip)
     tpl="$(_afs_template_path meta.toml)"
     out="${AFS_ETC_DIR}/meta.toml"
     cluster_nodes_toml="$(_afs_render_cluster_nodes_toml)" || return 1
+    _afs_warn_meta_store_change "${1:-${out}}"
     install -m 644 "${tpl}" "${out}"
     # 取值覆盖（模板默认值面向示例集群，这里换成本节点/本集群的实际值）
     _afs_toml_set "${out}" id "\"${AFS_NODE_ID}\""
@@ -702,18 +720,22 @@ _afs_render_meta_toml() {
     _afs_toml_set "${out}" grpc_listen "\"${listen_ip}:${AFS_META_GRPC_PORT}\""
     _afs_toml_set "${out}" rest_listen "\"127.0.0.1:${AFS_META_REST_PORT}\""
     _afs_toml_set "${out}" data_dir "\"${AFS_DATA_ROOT}/meta\""
-    etcd_endpoints="$(_afs_meta_etcd_endpoints)"
-    while IFS= read -r etcd_endpoint; do
-        [ -n "${etcd_endpoint}" ] || continue
-        [ "${first}" = yes ] || etcd_endpoints_toml+=", "
-        etcd_endpoints_toml+="\"${etcd_endpoint}\""
-        first=no
-    done <<EOF
+    _afs_toml_set "${out}" meta_store "\"${AFS_META_STORE}\""
+    if [ "${AFS_META_STORE}" = "etcd" ]; then
+        etcd_endpoints="$(_afs_meta_etcd_endpoints)"
+        while IFS= read -r etcd_endpoint; do
+            [ -n "${etcd_endpoint}" ] || continue
+            [ "${first}" = yes ] || etcd_endpoints_toml+=", "
+            etcd_endpoints_toml+="\"${etcd_endpoint}\""
+            first=no
+        done <<EOF
 ${etcd_endpoints}
 EOF
-    [ "${first}" = no ] || error "AFS Meta etcd endpoints are empty"
-    _afs_toml_set "${out}" meta_store '"etcd"'
-    _afs_toml_set "${out}" meta_etcd_endpoints "[${etcd_endpoints_toml}]"
+        [ "${first}" = no ] || error "AFS Meta etcd endpoints are empty"
+        _afs_toml_set "${out}" meta_etcd_endpoints "[${etcd_endpoints_toml}]"
+    else
+        _afs_toml_delete_key "${out}" meta_etcd_endpoints
+    fi
     _afs_toml_set "${out}" ownerfs_mkdir_load_balance "${AFS_MKDIR_LOAD_BALANCE}"
     _afs_render_tls_toml "${out}"
     _afs_toml_set "${out}" cluster_nodes "${cluster_nodes_toml}"
@@ -1650,7 +1672,7 @@ afs_do_restart() {
     trap 'rm -rf -- "${stage}"' EXIT
     AFS_ETC_DIR="${stage}"
     if _afs_is_meta_owner; then
-        _afs_render_meta_toml
+        _afs_render_meta_toml "${original_etc}/meta.toml"
     fi
     _afs_render_node_toml
     AFS_ETC_DIR="${original_etc}"

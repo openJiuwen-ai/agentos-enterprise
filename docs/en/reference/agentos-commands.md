@@ -48,6 +48,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `AGENTOS_STORAGE_BACKEND` | Workspace storage backend: `afs` / `autofs-nfs` | `afs` |
+| `AFS_META_STORE` | AFS Meta backend. The default uses `${AFS_DATA_ROOT}/meta` on the first master. Set `etcd` explicitly to keep using etcd on upgrade. Switching backends does not migrate metadata. | `local-file` |
 | `PYTHON_VERSION` | Python version | `3.11` |
 | `ADX_RELEASE_TARBALL` | Offline ADX archive | adx-release.tar.gz beside deploy |
 | `AGENTOS_MODULES` | Explicit install/up modules and phase order | Derived from storage backend |

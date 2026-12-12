@@ -48,6 +48,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `AGENTOS_STORAGE_BACKEND` | workspace 存储后端：`afs` / `autofs-nfs` | `afs` |
+| `AFS_META_STORE` | AFS Meta 存储后端。默认使用首个 master 上的 `${AFS_DATA_ROOT}/meta`。升级时如需沿用 etcd，请显式设置 `etcd`，切换后端不会迁移元数据。 | `local-file` |
 | `PYTHON_VERSION` | Python 版本 | `3.11` |
 | `ADX_RELEASE_TARBALL` | ADX 离线安装包路径 | deploy 同层 adx-release.tar.gz |
 | `AGENTOS_MODULES` | 显式覆盖 install/up 模块及顺序 | 按存储后端推导 |
