@@ -70,8 +70,8 @@ def _cluster_yaml(memory_block: str = "") -> str:
         ("http://127.0.0.1:8137/", "http://127.0.0.1:8137"),
         ("http://localhost:8137/memory/", "http://localhost:8137/memory"),
         ("http://[::1]:8137/", "http://[::1]:8137"),
-        ("https://memory.internal:8443/", "https://memory.internal:8443"),
-        ("https://10.20.30.40:8443/v1-prefix/", "https://10.20.30.40:8443/v1-prefix"),
+        ("https://memory.example.org:8443/", "https://memory.example.org:8443"),
+        ("https://192.0.2.40:8443/v1-prefix/", "https://192.0.2.40:8443/v1-prefix"),
     ],
 )
 def test_normalize_remote_url_valid(raw: str, expected: str):
@@ -81,23 +81,23 @@ def test_normalize_remote_url_valid(raw: str, expected: str):
 @pytest.mark.parametrize(
     "bad_url",
     [
-        "http://10.20.30.40:8137",
-        "http://memory.internal:8137",
+        "http://192.0.2.40:8137",
+        "http://memory.example.org:8137",
         "http://0.0.0.0:8137",
         "http://127.0.0.2:8137",
-        "https://user:pass@memory.internal:8443",
-        "https://memory.internal:8443?foo=bar",
-        "https://memory.internal:8443/?",
-        "https://memory.internal:8443#frag",
-        "https://memory.internal:8443/#",
-        "https://memory.internal:/",
-        "https://memory.internal:0",
-        "https://memory.internal:70000",
-        "https://memory.internal/a\\b",
-        "https://memory.internal/a b",
-        "https://memory.internal/\x7fpath",
-        "ftp://memory.internal:21",
-        "memory.internal:8443",
+        "https://placeholder@memory.example.org:8443",
+        "https://memory.example.org:8443?foo=bar",
+        "https://memory.example.org:8443/?",
+        "https://memory.example.org:8443#frag",
+        "https://memory.example.org:8443/#",
+        "https://memory.example.org:/",
+        "https://memory.example.org:0",
+        "https://memory.example.org:70000",
+        "https://memory.example.org/a\\b",
+        "https://memory.example.org/a b",
+        "https://memory.example.org/\x7fpath",
+        "ftp://memory.example.org:21",
+        "memory.example.org:8443",
     ],
 )
 def test_normalize_remote_url_rejects_unsafe_inputs(bad_url: str):
@@ -112,12 +112,12 @@ def test_extract_allowed_origin():
     assert agentos_memory.extract_allowed_origin("https://localhost.:8443") == ""
     assert agentos_memory.extract_allowed_origin("https://[::1]:8443") == ""
     assert (
-        agentos_memory.extract_allowed_origin("https://memory.internal:8443/prefix/")
-        == "https://memory.internal:8443"
+        agentos_memory.extract_allowed_origin("https://memory.example.org:8443/prefix/")
+        == "https://memory.example.org:8443"
     )
     assert (
-        agentos_memory.extract_allowed_origin("https://10.0.0.5/memory")
-        == "https://10.0.0.5"
+        agentos_memory.extract_allowed_origin("https://192.0.2.5/memory")
+        == "https://192.0.2.5"
     )
     with pytest.raises(ValueError, match="IPv6"):
         agentos_memory.extract_allowed_origin("https://[2001:db8::1]:8443")
@@ -145,17 +145,17 @@ def test_apply_template_updates_preserves_comments_and_is_idempotent(tmp_path: P
     )
     cfg.chmod(0o600)
 
-    assert agentos_memory.apply_template(cfg, remote_url="https://memory.internal:8443/") is True
+    assert agentos_memory.apply_template(cfg, remote_url="https://memory.example.org:8443/") is True
     rendered = cfg.read_text(encoding="utf-8")
     parsed = yaml.safe_load(rendered)
-    assert parsed["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
+    assert parsed["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
     assert parsed["memory"]["plugin"]["timeout_seconds"] == 15
     assert "# keep comment even when empty" in rendered
     assert "session_map_scope: per_chat_bot_user" in rendered
     assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
 
     # Idempotent repeat does not rewrite.
-    assert agentos_memory.apply_template(cfg, remote_url="https://memory.internal:8443") is False
+    assert agentos_memory.apply_template(cfg, remote_url="https://memory.example.org:8443") is False
 
     # Clearing resets existing value back to empty string while keeping comment.
     assert agentos_memory.apply_template(cfg, remote_url="") is True
@@ -202,12 +202,12 @@ def test_apply_template_handles_all_yaml_shapes_with_yaml_parse_verification(
     assert cfg.read_text(encoding="utf-8") == initial_yaml
 
     # Populating remote_url must parse cleanly via yaml.safe_load to the exact URL.
-    assert agentos_memory.apply_template(cfg, remote_url="https://10.0.0.9:8443") is True
+    assert agentos_memory.apply_template(cfg, remote_url="https://192.0.2.9:8443") is True
     loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    assert loaded["memory"]["plugin"]["remote_url"] == "https://10.0.0.9:8443"
+    assert loaded["memory"]["plugin"]["remote_url"] == "https://192.0.2.9:8443"
     assert extra_check(loaded)
     # Second apply is idempotent.
-    assert agentos_memory.apply_template(cfg, remote_url="https://10.0.0.9:8443") is False
+    assert agentos_memory.apply_template(cfg, remote_url="https://192.0.2.9:8443") is False
 
 
 def test_apply_template_dedups_and_replaces_multiline_and_rejects_symlink(tmp_path: Path):
@@ -225,9 +225,9 @@ def test_apply_template_dedups_and_replaces_multiline_and_rejects_symlink(tmp_pa
         ),
         encoding="utf-8",
     )
-    assert agentos_memory.apply_template(cfg, remote_url="https://10.0.0.9:8443") is True
+    assert agentos_memory.apply_template(cfg, remote_url="https://192.0.2.9:8443") is True
     loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    assert loaded["memory"]["plugin"]["remote_url"] == "https://10.0.0.9:8443"
+    assert loaded["memory"]["plugin"]["remote_url"] == "https://192.0.2.9:8443"
     assert loaded["memory"]["plugin"]["enabled"] is True
     assert cfg.read_text(encoding="utf-8").count("remote_url:") == 1
 
@@ -235,7 +235,7 @@ def test_apply_template_dedups_and_replaces_multiline_and_rejects_symlink(tmp_pa
     link = tmp_path / "link.yaml"
     link.symlink_to(cfg)
     with pytest.raises(ValueError, match="symlink"):
-        agentos_memory.apply_template(link, remote_url="https://10.0.0.9:8443")
+        agentos_memory.apply_template(link, remote_url="https://192.0.2.9:8443")
 
 
 def test_apply_template_preserves_trailing_comments_and_blank_lines_on_noop_and_update(tmp_path: Path):
@@ -260,12 +260,12 @@ def test_apply_template_preserves_trailing_comments_and_blank_lines_on_noop_and_
     assert cfg.read_text(encoding="utf-8") == doc_empty
 
     # Updating to a URL keeps trailing blank lines and comments intact; repeat is strict no-op.
-    assert agentos_memory.apply_template(cfg, remote_url="https://memory.internal:8443") is True
+    assert agentos_memory.apply_template(cfg, remote_url="https://memory.example.org:8443") is True
     updated = cfg.read_text(encoding="utf-8")
     assert "# timeout setting" in updated
     assert "# gateway section" in updated
-    assert yaml.safe_load(updated)["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
-    assert agentos_memory.apply_template(cfg, remote_url="https://memory.internal:8443") is False
+    assert yaml.safe_load(updated)["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
+    assert agentos_memory.apply_template(cfg, remote_url="https://memory.example.org:8443") is False
 
     # Flow/empty mapping followed by section comment must also preserve that section comment.
     flow_doc = textwrap.dedent(
@@ -279,10 +279,10 @@ def test_apply_template_preserves_trailing_comments_and_blank_lines_on_noop_and_
     )
     flow_cfg = tmp_path / "flow.yaml"
     flow_cfg.write_text(flow_doc, encoding="utf-8")
-    assert agentos_memory.apply_template(flow_cfg, remote_url="https://memory.internal:8443") is True
+    assert agentos_memory.apply_template(flow_cfg, remote_url="https://memory.example.org:8443") is True
     flow_rendered = flow_cfg.read_text(encoding="utf-8")
     assert "# keep section comment" in flow_rendered
-    assert yaml.safe_load(flow_rendered)["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
+    assert yaml.safe_load(flow_rendered)["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
 
     # Multi-line remote_url followed by sibling comment keeps sibling comment after collapse.
     multi_doc = textwrap.dedent(
@@ -298,10 +298,10 @@ def test_apply_template_preserves_trailing_comments_and_blank_lines_on_noop_and_
     )
     multi_cfg = tmp_path / "multi.yaml"
     multi_cfg.write_text(multi_doc, encoding="utf-8")
-    assert agentos_memory.apply_template(multi_cfg, remote_url="https://memory.internal:8443") is True
+    assert agentos_memory.apply_template(multi_cfg, remote_url="https://memory.example.org:8443") is True
     multi_rendered = multi_cfg.read_text(encoding="utf-8")
     assert "# keep sibling comment" in multi_rendered
-    assert yaml.safe_load(multi_rendered)["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
+    assert yaml.safe_load(multi_rendered)["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
     assert yaml.safe_load(multi_rendered)["memory"]["plugin"]["enabled"] is True
 
 
@@ -315,14 +315,14 @@ def test_sync_users_updates_all_and_continues_on_failure(tmp_path: Path):
     broken.mkdir(parents=True)  # directory at file path triggers OSError
 
     updated, unchanged, failed = agentos_memory.sync_users(
-        tmp_path, remote_url="https://10.0.0.9:8443"
+        tmp_path, remote_url="https://192.0.2.9:8443"
     )
     assert (updated, unchanged, failed) == (2, 0, 1)
-    assert yaml.safe_load(alice.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://10.0.0.9:8443"
-    assert yaml.safe_load(bob.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://10.0.0.9:8443"
+    assert yaml.safe_load(alice.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://192.0.2.9:8443"
+    assert yaml.safe_load(bob.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://192.0.2.9:8443"
 
     updated2, unchanged2, failed2 = agentos_memory.sync_users(
-        tmp_path, remote_url="https://10.0.0.9:8443"
+        tmp_path, remote_url="https://192.0.2.9:8443"
     )
     assert (updated2, unchanged2, failed2) == (0, 2, 1)
 
@@ -360,17 +360,17 @@ def test_load_agent_memory_config_parity(tmp_path: Path, monkeypatch, use_fallba
         assert deploy_config.load_agent_memory_config(cfg) == {"remote_url": ""}, empty_case
 
     for valid_case in (
-        'agent_memory:\n  remote_url: "https://10.0.0.8:8443/"  # shared\n',
-        'agent_memory: {remote_url: "https://10.0.0.8:8443/"}\n',
+        'agent_memory:\n  remote_url: "https://192.0.2.8:8443/"  # shared\n',
+        'agent_memory: {remote_url: "https://192.0.2.8:8443/"}\n',
     ):
         cfg.write_text(_cluster_yaml(valid_case), encoding="utf-8")
-        assert deploy_config.load_agent_memory_config(cfg) == {"remote_url": "https://10.0.0.8:8443"}
+        assert deploy_config.load_agent_memory_config(cfg) == {"remote_url": "https://192.0.2.8:8443"}
 
     # Fragment inside quotes or unquoted must be rejected identically on both parsers.
     for bad_case in (
-        'agent_memory:\n  remote_url: "http://10.0.0.8:8137"\n',
-        'agent_memory:\n  remote_url: "https://10.0.0.8:8443#frag"\n',
-        "agent_memory:\n  remote_url: https://10.0.0.8:8443#frag\n",
+        'agent_memory:\n  remote_url: "http://192.0.2.8:8137"\n',
+        'agent_memory:\n  remote_url: "https://192.0.2.8:8443#frag"\n',
+        "agent_memory:\n  remote_url: https://192.0.2.8:8443#frag\n",
     ):
         cfg.write_text(_cluster_yaml(bad_case), encoding="utf-8")
         with pytest.raises(ValueError):
@@ -385,7 +385,7 @@ def test_load_agent_memory_config_parity(tmp_path: Path, monkeypatch, use_fallba
 def test_config_cli_agent_memory_url(tmp_path: Path):
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.corp.local:8443/"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "https://shared.example.org:8443/"\n'),
         encoding="utf-8",
     )
     ok = subprocess.run(
@@ -394,10 +394,10 @@ def test_config_cli_agent_memory_url(tmp_path: Path):
         text=True,
     )
     assert ok.returncode == 0, ok.stderr
-    assert ok.stdout.strip() == "https://memory.corp.local:8443"
+    assert ok.stdout.strip() == "https://shared.example.org:8443"
 
     cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "http://10.0.0.8:8137"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "http://192.0.2.8:8137"\n'),
         encoding="utf-8",
     )
     bad = subprocess.run(
@@ -416,7 +416,7 @@ def test_config_cli_agent_memory_url(tmp_path: Path):
 def test_configure_apply_deployment_memory_and_allowed_origin(tmp_path: Path):
     cluster_cfg = tmp_path / "deploy-config.yaml"
     cluster_cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.internal:8443/api/"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.example.org:8443/api/"\n'),
         encoding="utf-8",
     )
     gateway_cfg = tmp_path / "gateway-config.yaml"
@@ -427,8 +427,8 @@ def test_configure_apply_deployment_memory_and_allowed_origin(tmp_path: Path):
     user_cfg.write_text('memory:\n  plugin:\n    remote_url: ""\n', encoding="utf-8")
 
     runtime_configure.apply_deployment_memory(gateway_cfg, cluster_cfg, users_root=users_root)
-    assert yaml.safe_load(gateway_cfg.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443/api"
-    assert yaml.safe_load(user_cfg.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443/api"
+    assert yaml.safe_load(gateway_cfg.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443/api"
+    assert yaml.safe_load(user_cfg.read_text(encoding="utf-8"))["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443/api"
 
     # Non-loopback origin added even when allowed_internal_origins starts as None.
     settings = {
@@ -437,34 +437,34 @@ def test_configure_apply_deployment_memory_and_allowed_origin(tmp_path: Path):
         "network": {"allowed_internal_origins": None},
     }
     runtime_configure._apply_memory_allowed_origin(settings)
-    assert settings["network"]["allowed_internal_origins"] == ["https://memory.internal:8443"]
+    assert settings["network"]["allowed_internal_origins"] == ["https://memory.example.org:8443"]
 
     # Equivalent origin (trailing slash / uppercase / default 443 port) does not duplicate.
     settings_dup = {
         "profile": "agentos",
         "cluster_config": str(cluster_cfg),
-        "network": {"allowed_internal_origins": ["https://MEMORY.INTERNAL:8443/"]},
+        "network": {"allowed_internal_origins": ["https://MEMORY.EXAMPLE.ORG:8443/"]},
     }
     runtime_configure._apply_memory_allowed_origin(settings_dup)
-    assert settings_dup["network"]["allowed_internal_origins"] == ["https://MEMORY.INTERNAL:8443/"]
+    assert settings_dup["network"]["allowed_internal_origins"] == ["https://MEMORY.EXAMPLE.ORG:8443/"]
 
     cluster_cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.internal/v1"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.example.org/v1"\n'),
         encoding="utf-8",
     )
     settings_443 = {
         "profile": "agentos",
         "cluster_config": str(cluster_cfg),
-        "network": {"allowed_internal_origins": ["https://memory.internal:443"]},
+        "network": {"allowed_internal_origins": ["https://memory.example.org:443"]},
     }
     runtime_configure._apply_memory_allowed_origin(settings_443)
-    assert settings_443["network"]["allowed_internal_origins"] == ["https://memory.internal:443"]
+    assert settings_443["network"]["allowed_internal_origins"] == ["https://memory.example.org:443"]
 
     # Non-sequence allowed_internal_origins must raise instead of splitting characters.
     settings_bad_type = {
         "profile": "agentos",
         "cluster_config": str(cluster_cfg),
-        "network": {"allowed_internal_origins": "https://other.internal:8443"},
+        "network": {"allowed_internal_origins": "https://other.example.org:8443"},
     }
     with pytest.raises(ValueError, match="allowed_internal_origins must be a list"):
         runtime_configure._apply_memory_allowed_origin(settings_bad_type)
@@ -484,7 +484,7 @@ def test_configure_apply_deployment_memory_and_allowed_origin(tmp_path: Path):
 
     # Invalid agent_memory.remote_url propagates fail-closed through retain_network_environment.
     cluster_cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "http://10.0.0.8:8137"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "http://192.0.2.8:8137"\n'),
         encoding="utf-8",
     )
     bad_settings = {
@@ -501,7 +501,7 @@ def test_configure_pipeline_propagates_memory_to_gateway_user_template_and_users
     """End-to-end configure() check: cluster config -> gateway config -> user template -> existing users."""
     cluster_cfg = tmp_path / "cluster-config.yaml"
     cluster_cfg.write_text(
-        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.internal:8443"\n'),
+        _cluster_yaml('agent_memory:\n  remote_url: "https://memory.example.org:8443"\n'),
         encoding="utf-8",
     )
     gw_home = tmp_path / "gw-home"
@@ -570,9 +570,9 @@ def test_configure_pipeline_propagates_memory_to_gateway_user_template_and_users
     gw_doc = yaml.safe_load(gw_config.read_text(encoding="utf-8"))
     tmpl_doc = yaml.safe_load(gw_config.with_name("agentos-user-template.yaml").read_text(encoding="utf-8"))
     user_doc = yaml.safe_load(existing_user_cfg.read_text(encoding="utf-8"))
-    assert gw_doc["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
-    assert tmpl_doc["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
-    assert user_doc["memory"]["plugin"]["remote_url"] == "https://memory.internal:8443"
+    assert gw_doc["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
+    assert tmpl_doc["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
+    assert user_doc["memory"]["plugin"]["remote_url"] == "https://memory.example.org:8443"
 
 
 # ---------------------------------------------------------------------------
@@ -683,7 +683,7 @@ def test_module_preflight_security_guards(tmp_path: Path):
     ).returncode == 0
 
     # Reject dev mode on non-loopback bind (including 0.0.0.0 and 127.0.0.2).
-    for bad_bind in ("0.0.0.0", "10.0.0.1", "127.0.0.2"):
+    for bad_bind in ("0.0.0.0", "192.0.2.1", "127.0.0.2"):
         res = _run_module_bash(
             "agent-memory_restart_preflight",
             {**base_env, "AGENT_MEMORY_BIND": bad_bind, "AGENT_MEMORY_AUTH_MODE": "dev"},
@@ -703,7 +703,7 @@ def test_module_preflight_security_guards(tmp_path: Path):
         "agent-memory_restart_preflight",
         {
             **base_env,
-            "AGENT_MEMORY_BIND": "10.0.0.5",
+            "AGENT_MEMORY_BIND": "192.0.2.5",
             "AGENT_MEMORY_AUTH_MODE": "required",
             "AGENT_MEMORY_ALLOW_PLAIN_HTTP_BIND": "1",
         },
@@ -714,7 +714,7 @@ def test_module_preflight_security_guards(tmp_path: Path):
         "agent-memory_restart_preflight",
         {
             **base_env,
-            "AGENT_MEMORY_BIND": "10.0.0.5",
+            "AGENT_MEMORY_BIND": "192.0.2.5",
             "AGENT_MEMORY_AUTH_MODE": "required",
             "AGENT_MEMORY_ALLOW_PLAIN_HTTP_BIND": "1",
             "AGENTOS_CERT_CA": "/run/agentos/certs/ca.crt",
@@ -827,13 +827,13 @@ def test_module_install_nohup_lifecycle_env_file_ingress_and_safe_pid_guard(tmp_
     assert not Path(env["AGENT_MEMORY_PID_FILE"]).exists()
 
     # 4. nohup mode loads 0600 AGENT_MEMORY_ENV_FILE into child process without leaking to parent.
-    env_file.write_text('# comment\nAGENT_MEMORY_ROOT_API_KEY="secret-from-env-file"\n', encoding="utf-8")
+    env_file.write_text('# comment\nAGENT_MEMORY_ROOT_API_KEY="<TEST_VALUE>"\n', encoding="utf-8")
     env_file.chmod(0o600)
     try:
         res_up = _run_module_bash("agent-memory_up", env)
         assert res_up.returncode == 0, res_up.stderr + res_up.stdout
         assert Path(env["AGENT_MEMORY_PID_FILE"]).is_file()
-        assert '"secret-from-env-file"' in captured_env.read_text(encoding="utf-8")
+        assert '"<TEST_VALUE>"' in captured_env.read_text(encoding="utf-8")
 
         res_up2 = _run_module_bash("agent-memory_up", env)
         assert res_up2.returncode == 0
@@ -934,22 +934,25 @@ def test_module_systemd_unit_generation_and_ingress_standby(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def test_agentos_default_modules_unchanged_and_check_validates_memory_url(tmp_path: Path):
-    source = (ROOT / "deploy/agentos.sh").read_text(encoding="utf-8")
-    # Default afs / autofs-nfs module arrays must stay opt-in for agent-memory.
-    assert 'afs)        MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;' in source
-    assert 'autofs-nfs) MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm") ;;' in source
+@pytest.mark.parametrize("backend", [None, "afs", "autofs-nfs"])
+def test_memory_is_opt_in_for_each_storage_backend(backend: str | None):
+    selector = _load_module("storage_backend_ut", "tests/ut/test_agentos_storage_backend.py")
+    modules = selector.selected_modules(backend)
+    assert "jiuwenswarm" in modules
+    assert "agent-memory" not in modules
 
+
+def test_agentos_check_validates_memory_url(tmp_path: Path):
     cluster_non_loopback = textwrap.dedent(
         """\
         cluster:
           etcd_nodes:
-            - "192.168.100.1"
+            - "198.51.100.1"
           master_nodes:
-            - "192.168.100.1"
+            - "198.51.100.1"
           cluster_nodes:
-            - "192.168.100.1"
-          ingress_virtual_ip: "192.168.100.1"
+            - "198.51.100.1"
+          ingress_virtual_ip: "198.51.100.1"
         security:
           certificate_path: ""
         """
@@ -959,7 +962,7 @@ def test_agentos_default_modules_unchanged_and_check_validates_memory_url(tmp_pa
     valid_cfg = valid_home / ".agentos/deploy/config.yaml"
     valid_cfg.parent.mkdir(parents=True)
     valid_cfg.write_text(
-        cluster_non_loopback + 'agent_memory:\n  remote_url: "https://memory.internal:8443"\n',
+        cluster_non_loopback + 'agent_memory:\n  remote_url: "https://memory.example.org:8443"\n',
         encoding="utf-8",
     )
 
@@ -967,7 +970,7 @@ def test_agentos_default_modules_unchanged_and_check_validates_memory_url(tmp_pa
     bad_cfg = bad_home / ".agentos/deploy/config.yaml"
     bad_cfg.parent.mkdir(parents=True)
     bad_cfg.write_text(
-        cluster_non_loopback + 'agent_memory:\n  remote_url: "http://10.0.0.8:8137"\n',
+        cluster_non_loopback + 'agent_memory:\n  remote_url: "http://192.0.2.8:8137"\n',
         encoding="utf-8",
     )
 
@@ -978,7 +981,7 @@ def test_agentos_default_modules_unchanged_and_check_validates_memory_url(tmp_pa
         text=True,
     )
     assert check_valid.returncode == 0, check_valid.stderr + check_valid.stdout
-    assert "agent_memory.remote_url validated: https://memory.internal:8443" in check_valid.stdout
+    assert "agent_memory.remote_url validated: https://memory.example.org:8443" in check_valid.stdout
 
     check_bad = subprocess.run(
         ["bash", str(ROOT / "deploy/agentos.sh"), "check"],
