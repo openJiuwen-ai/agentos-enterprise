@@ -12,7 +12,7 @@
 ## 测试要求
 
 - 使用 Linux/WSL 独立 Python 环境，按影响选择 `python3 -m pytest tests/ut/<目标用例>.py -q`；条件满足后运行 `python3 -m pytest tests/ut -q`。依赖与隔离要求见 [tests/AGENTS.md](tests/AGENTS.md)。
-- `ci/run_ci.sh` 的 Shell UT/ST 仍引用已退役的 v1 构建入口，且不收集 Python 测试；CI 迁移由 CIE 负责。本次不修改 CI 或用例。
+- `ci/run_ci.sh` 的 Shell UT/ST 仍引用已退役的 v1 构建入口，且不收集 Python 测试；CI 迁移由 CIE 负责，适用范围与限制见 [tests/AGENTS.md](tests/AGENTS.md)。
 - 工程资料变更执行 `python3 .agents/scripts/manage_docs.py --check`；工具自身测试执行 `python3 -m unittest discover -s .agents/tests -v`。
 - 涉及部署行为的变更，按风险在独立 openEuler / Ubuntu 环境验收正常、失败、重复、升级与恢复。PR 分别列实际命令、前提、结果及未执行项，不将 UT 替代真实部署。
 

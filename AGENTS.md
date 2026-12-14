@@ -12,6 +12,7 @@
 | daily/release 制品聚合 | `build/`、`images/` | [build/AGENTS.md](build/AGENTS.md) |
 | 平台回归 | `tests/`、`ci/` | [tests/AGENTS.md](tests/AGENTS.md) |
 | 密码、TLS、证书、密钥与后量子迁移 | 涉及上述配置的模块 | [密码使用规则](.agents/rules/security.md) |
+| etcd key 命名、前缀查询与存量兼容 | 涉及 etcd 读写的模块 | [etcd key 约定](.agents/rules/etcd-keys.md) |
 | 用户文档 | `docs/zh/`、`docs/en/` | [docs/AGENTS.md](docs/AGENTS.md) |
 | 设计、契约、开发决策 | `docs/design/`、`docs/specs/`、`docs/features/` | [工程文档约定](docs/engineering.md) |
 | Agent、网关、ADX、协议、内核、Conch | 对应 submodule | 先读取该子仓自己的规范和测试 |
@@ -23,7 +24,7 @@
 1. 查看 `git status --short`、分支、相关代码及相邻测试，保护已有改动。子模块默认保持主仓记录，不自动更新或切换版本。
 2. 按任务读取相关 [规则](.agents/README.md)。代码开发使用 [agentos-dev](.agents/skills/agentos-dev/SKILL.md)；设计使用 [agentos-design](.agents/skills/agentos-design/SKILL.md)；检视使用 [agentos-review](.agents/skills/agentos-review/SKILL.md)。
 3. 先写可观察的验收条件，再做最小范围修改。核对安装、启动、失败、恢复和升级影响；测试通过不能替代部署验收。
-4. 同步受影响的契约、决策和双语用户文档。只在用户要求设计文档或任务授权明确包含归档时创建方案文档。
+4. 同步受影响的契约、决策和双语用户文档。按变更复杂度与评审需要维护设计；局部修复无需单独方案，普通问答不自动生成工程记录。
 5. 交付说明改动、真实验证、未执行项及风险。不自动 `git add/commit/push`、建 PR 或发布。
 
 ## 可用检查
@@ -38,7 +39,7 @@ python3 -m unittest discover -s .agents/tests -v
 git diff --check
 ```
 
-`ci/run_ci.sh` 的 Shell UT/ST 仍引用已退役的 v1 构建入口，且不收集 Python UT；CI 迁移由 CIE 负责。本次不修改 CI 或用例，详见 [测试约定](tests/AGENTS.md)。
+`ci/run_ci.sh` 的 Shell UT/ST 仍引用已退役的 v1 构建入口，且不收集 Python UT；CI 迁移由 CIE 负责，适用范围与限制见 [测试约定](tests/AGENTS.md)。
 
 ## 信息维护
 

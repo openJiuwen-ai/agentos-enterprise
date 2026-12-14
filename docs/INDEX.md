@@ -4,5 +4,5 @@
 
 | ID | 类型 | 文档 | 状态 | 更新日期 | 关联设计 |
 |---|---|---|---|---|---|
-| F01 | feature | [AI 工程基础设施与文档事实校正](features/F01-ai-engineering-foundation.md) | implemented | 2026-12-09 | — |
+| F01 | feature | [AI 工程基础设施与文档事实校正](features/F01-ai-engineering-foundation.md) | implemented | 2026-12-12 | — |
 | S01 | spec | [工程文档身份与索引契约](specs/S01-engineering-documents.md) | current | 2026-12-09 | — |

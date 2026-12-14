@@ -15,7 +15,7 @@ python3 .agents/scripts/manage_docs.py --check
 
 使用 Linux/WSL 独立 Python 环境，按用例安装 pytest、PyYAML 和其他实际依赖；部分用例还依赖 Bash、OpenSSL、ip 等工具。先检查测试副作用，缺依赖或条件时说明未执行范围，不将跳过等同通过。
 
-`ci/run_ci.sh` 调用的 Shell UT/ST 仍针对已退役的 v1 构建脚本，需由 CIE 迁移到当前 v2 入口；迁移前不要运行该 CI 入口。它也不收集 Python UT。构建会清空 `build/dist/` 并访问制品/依赖源。本文档 PR 不修改 CI 与用例，CI 迁移由 CIE 负责。
+`ci/run_ci.sh` 调用的 Shell UT/ST 仍针对已退役的 v1 构建脚本，需由 CIE 迁移到当前 v2 入口；迁移前不要运行该 CI 入口。它也不收集 Python UT。构建会清空 `build/dist/` 并访问制品/依赖源。涉及 CI 入口迁移的变更与 CIE 协同；其他变更按实际影响选择验证，不将旧入口失效理解为不维护或不运行所有用例。
 
 ## 行为铁律
 
