@@ -134,7 +134,7 @@ _etcd_tls_material() {
         ETCD_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
     fi
 
-    # 不提供持久磁盘 fallback：unit 不再开机自启，明文私钥只允许来自 tmpfs。
+    # 不提供持久磁盘 fallback：unit 开机自启，明文私钥只允许来自开机重建的 tmpfs 副本。
 
     local file
     for file in "${ETCD_TLS_CA}" "${ETCD_TLS_CERT}" "${ETCD_TLS_KEY}"; do
@@ -452,7 +452,7 @@ WantedBy=multi-user.target
 EOF
 }
 
-# ===== up: 角色推导 → 生成 unit → 启动（不设置开机自启）→ 健康检查 =====
+# ===== up: 角色推导 → 生成 unit → 启动并设置开机自启 → 健康检查 =====
 # 平滑升级：up 保留已有 etcd 数据，根据数据目录是否存在 member/ 自动选择
 # --initial-cluster-state（new/existing），实现不删数据的平滑重启。
 # 彻底清理数据需显式执行 ./etcd.sh clean。
@@ -475,8 +475,11 @@ etcd_up() {
     unit_before="$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)"
     _yr_generate_etcd_unit
     systemctl daemon-reload
-    # 证书只存在于 tmpfs：不设置开机自启，重启后必须由 init 先准备证书再启动。
-    systemctl disable "${AGENT_RUNTIME_ETCD_SVC}" >/dev/null 2>&1 || true
+    # 证书只存在于 tmpfs，但开机时由 agentos-certs-prepare.service 在
+    # platform-security-materialize.service 之后重建；本 unit 通过 drop-in
+    # 依赖该准备服务，因此可以安全地设置开机自启。
+    systemctl enable "${AGENT_RUNTIME_ETCD_SVC}" >/dev/null 2>&1 \
+        || warning "Failed to enable ${AGENT_RUNTIME_ETCD_SVC} for boot"
     # systemctl start 对已 active 的 unit 是空操作；证书/TLS 等 unit 参数变化
     # 必须 restart 才会生效。
     if systemctl is-active --quiet "${AGENT_RUNTIME_ETCD_SVC}" \

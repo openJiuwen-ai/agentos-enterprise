@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""AgentOS 请求认证证书助手（证书路径 / 校验 / 部署侧解密分发）。
+"""AgentOS 请求认证证书助手（证书路径 / 校验 / 部署侧分发）。
 
 职责（只处理证书，不启动/停止任何组件）：
   - 读取 deploy/config.yaml 的 security.certificate_path 开关；
-  - 校验 manager external 证书目录的布局、权限、有效期、SAN、EKU、
-    私钥匹配、证书链与密钥强度（fail-closed，问题项可定位）；
-  - 通过 agentos_certs / CBB UDS 解开口令加密私钥，把 0600 明文副本
-    落到受保护运行目录（默认 /run/agentos/certs，tmpfs）；
+  - 校验 Platform materialize 到 /run 的证书目录：ca.crt + public/internal/
+    common/{server.crt,server.key}（明文 key），包括布局、权限、有效期、
+    SAN、EKU、私钥匹配、证书链与密钥强度（fail-closed，问题项可定位）；
+  - 把明文 server.crt/server.key 复制到受保护运行目录（默认
+    /run/agentos/certs，tmpfs）；不再解口令、不依赖 agentos_certs/CBB；
   - 生成稳定的路径契约 material.env，供 agent-runtime/afs/etcd/redis 等
     部署脚本读取（各组件不再自行解密或解析 cert.json）；
   - clean 在停机流程中删除明文副本。
+
+只支持 Platform 的 /run 明文布局；不再有 manager external / cert.json /
+agentos_certs / CBB 分支。
 
 本脚本不生成、不续签、不分发证书，也不记录私钥/口令明文。
 
@@ -26,7 +30,6 @@ from __future__ import annotations
 import argparse
 import functools
 import hashlib
-import importlib.util
 import ipaddress
 import json
 import os
@@ -43,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-# check 必须只读：禁止 Python 在部署目录写 __pycache__（含 config/agentos_certs）。
+# check 必须只读：禁止 Python 在部署目录写 __pycache__。
 sys.dont_write_bytecode = True
 
 # 同目录的 config.py 先于其它同名模块；直接以脚本方式运行时也能被导入。
@@ -56,7 +59,6 @@ DEFAULT_RUNTIME_DIR = "/run/agentos/certs"
 DEFAULT_PROFILES = ("internal", "common")
 PROFILE_CERT = "server.crt"
 PROFILE_KEY = "server.key"
-PROFILE_CERT_JSON = "cert.json"
 
 # 证书档位与 EKU 契约（见《宿主机进程证书改造.md》2.3）。
 REQUIRED_EKU = {
@@ -193,9 +195,6 @@ class ProfileState:
     directory: Path
     cert: Path
     key: Path
-    cert_json: Path | None
-    encrypted: bool
-    password: str | None
     info: CertificateInfo
 
 
@@ -455,6 +454,32 @@ def _require_tmpfs_runtime(runtime: Path) -> None:
         )
 
 
+def _require_tmpfs_source(source: Path, report: Report, *, item: str = "source:tmpfs") -> bool:
+    """Platform material is plaintext: enforce that the source is tmpfs.
+
+    Plaintext private keys are only allowed under /run or /dev/shm on POSIX.
+    Windows has no tmpfs; skip the check there so unit tests can run, but the
+    production path is Linux and fails closed for any on-disk source.
+    """
+    resolved = source.resolve()
+    under_tmpfs_paths = _is_within(resolved, Path("/run")) or _is_within(
+        resolved, Path("/dev/shm")
+    )
+    if os.name == "nt":
+        report.skip(item, "POSIX tmpfs check skipped on Windows")
+        return True
+    fstype = _mount_fstype(resolved)
+    if not under_tmpfs_paths or fstype not in _TMPFS_FILESYSTEMS:
+        report.fail(
+            item,
+            f"platform plaintext material must be tmpfs (/run or /dev/shm); "
+            f"detected fstype={fstype or 'unknown'}: {resolved}",
+        )
+        return False
+    report.ok(item, str(resolved))
+    return True
+
+
 def _is_within(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
@@ -491,100 +516,6 @@ def _remove_tree(path: Path) -> None:
             except OSError:
                 pass
     shutil.rmtree(path)
-
-
-# ---------------------------------------------------------------------------
-# agentos_certs / CBB 口令来源
-# ---------------------------------------------------------------------------
-
-_AGENTOS_CERTS_CACHE = None
-_AGENTOS_CERTS_ERROR = ""
-_AGENTOS_CERTS_DONE = False
-
-
-def _load_agentos_certs():
-    """按约定路径加载 manager 提供的 agentos_certs；加载一次并缓存。
-
-    加载失败不抛异常：明文私钥场景不需要它；加密私钥场景由调用方给出
-    可定位的失败原因（AGENTOS_CERTS_PY / CBB UDS）。
-    """
-    global _AGENTOS_CERTS_CACHE, _AGENTOS_CERTS_ERROR, _AGENTOS_CERTS_DONE
-    if _AGENTOS_CERTS_DONE:
-        return _AGENTOS_CERTS_CACHE, _AGENTOS_CERTS_ERROR
-
-    candidates: list[Path] = []
-    env_path = os.environ.get("AGENTOS_CERTS_PY", "").strip()
-    if env_path:
-        candidates.append(Path(env_path))
-    deploy_dir = os.environ.get("AGENTOS_DEPLOY_DIR", "").strip()
-    if deploy_dir:
-        candidates.append(Path(deploy_dir) / "cbb" / "agentos_certs.py")
-    candidates.extend(
-        [
-            Path("/root/.agentos/.agent-manager/cbb/agentos_certs.py"),
-            Path("/opt/agentos/agentos_certs.py"),
-        ]
-    )
-
-    last_error = ""
-    for candidate in candidates:
-        if not candidate.is_file():
-            continue
-        try:
-            if str(candidate.parent) not in sys.path:
-                sys.path.insert(0, str(candidate.parent))
-            spec = importlib.util.spec_from_file_location("agentos_certs", candidate)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules["agentos_certs"] = module
-            spec.loader.exec_module(module)
-            _AGENTOS_CERTS_CACHE = module
-            _AGENTOS_CERTS_DONE = True
-            return _AGENTOS_CERTS_CACHE, ""
-        except Exception as exc:  # noqa: BLE001 - 逐个候选路径尝试
-            sys.modules.pop("agentos_certs", None)
-            last_error = f"{candidate}: {exc}"
-
-    try:
-        import agentos_certs as module  # type: ignore[import-not-found]
-
-        _AGENTOS_CERTS_CACHE = module
-        _AGENTOS_CERTS_ERROR = ""
-    except Exception as exc:  # noqa: BLE001 - 报错信息需要保留原始原因
-        _AGENTOS_CERTS_ERROR = last_error or str(exc)
-    _AGENTOS_CERTS_DONE = True
-    return _AGENTOS_CERTS_CACHE, _AGENTOS_CERTS_ERROR
-
-
-def _profile_password(profile: str, base_dir: Path, key_path: Path) -> str:
-    """从 agentos_certs 取得 profile 私钥的明文口令（不记录、不落盘）。"""
-    module, error = _load_agentos_certs()
-    if module is None:
-        raise CertificateError(
-            "private key is encrypted but agentos_certs is unavailable "
-            f"({error or 'module not found'}); set AGENTOS_CERTS_PY "
-            "(public/internal additionally need the manager CBB UDS)"
-        )
-    try:
-        material = module.material(
-            profile,
-            base_dir=str(base_dir),
-            need_password=True,
-            require="server",
-        )
-    except Exception as exc:  # noqa: BLE001 - 保留 agentos_certs 的原始诊断
-        raise CertificateError(
-            f"agentos_certs.material(profile={profile!r}) failed for {key_path}: {exc}"
-        ) from exc
-    password = getattr(material, "password", None)
-    if isinstance(password, bytes):
-        password = password.decode("utf-8")
-    if not isinstance(password, str) or not password:
-        raise CertificateError(
-            f"agentos_certs returned no password for profile {profile!r} ({key_path})"
-        )
-    return password
 
 
 # ---------------------------------------------------------------------------
@@ -718,51 +649,14 @@ def _public_key_der_from_cert(cert: Path) -> bytes:
     return der.stdout
 
 
-def _public_key_der_from_key(key: Path, password: str | None) -> bytes:
+def _public_key_der_from_key(key: Path) -> bytes:
     cmd = ["openssl", "pkey", "-in", _tool_path(key), "-pubout", "-outform", "DER"]
-    input_bytes = None
-    if password is not None:
-        cmd.extend(["-passin", "stdin"])
-        input_bytes = (password + "\n").encode("utf-8")
-    proc = _run_tool(cmd, input_bytes=input_bytes)
+    proc = _run_tool(cmd)
     if proc.returncode != 0:
         raise CertificateError(
             f"cannot read public key from {key}: {proc.stderr.decode('utf-8', 'replace').strip()}"
         )
     return proc.stdout
-
-
-def _decrypt_key_bytes(key: Path, password: str, work_dir: Path) -> bytes:
-    temporary = None
-    try:
-        # 明文只落在受保护运行目录（tmpfs/0700），不经过系统 /tmp。
-        fd, name = tempfile.mkstemp(
-            dir=work_dir, prefix=".agentos-key-", suffix=".pem"
-        )
-        os.close(fd)
-        temporary = Path(name)
-        proc = _openssl(
-            [
-                "pkey",
-                "-in",
-                _tool_path(key),
-                "-out",
-                _tool_path(temporary),
-                "-passin",
-                "stdin",
-            ],
-            input_bytes=(password + "\n").encode("utf-8"),
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
-            raise CertificateError(f"cannot decrypt private key {key}: {detail}")
-        return temporary.read_bytes()
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------
@@ -954,12 +848,11 @@ def _check_key_match(
     profile: str,
     cert: Path,
     key: Path,
-    password: str | None,
     report: Report,
 ) -> None:
     try:
         cert_public = _public_key_der_from_cert(cert)
-        key_public = _public_key_der_from_key(key, password)
+        key_public = _public_key_der_from_key(key)
     except CertificateError as exc:
         report.fail(f"{profile}:key-match", str(exc))
         return
@@ -971,9 +864,9 @@ def _check_key_match(
 
 def _check_chain(profile: str, cert: Path, ca: Path, report: Report) -> None:
     try:
-        # 只信任 manager 的 ca.crt：关闭系统默认 CA 目录；-no-CAstore 仅在
+        # 只信任 Platform 的 ca.crt：关闭系统默认 CA 目录；-no-CAstore 仅在
         # OpenSSL 3.0+ 存在，1.1.1 传它会直接 "unknown option" 导致误失败。
-        # manager 的 server.crt = 叶子 + Region CA 整链，openssl verify 不会自动
+        # Platform 的 server.crt = 叶子 + Region CA 整链，openssl verify 不会自动
         # 使用目标文件中的中间证书，必须显式作为 -untrusted 传入。
         command = ["verify", "-CAfile", _tool_path(ca), "-no-CApath"]
         if _openssl_verify_supports("-no-CAstore"):
@@ -1017,26 +910,20 @@ def _inspect_profile(
     key_ok = _check_file(key, f"{profile}:server.key", report, allow_world_read=False)
     if not cert_ok or not key_ok:
         return None
-
-    key_data = _read_bytes(key)
-    encrypted = _is_encrypted_key(key_data)
-    cert_json = directory / PROFILE_CERT_JSON
-    has_cert_json = cert_json.is_file()
-    if has_cert_json:
-        _check_file(cert_json, f"{profile}:cert.json", report, allow_world_read=False)
-    if not encrypted:
-        # manager external 三档均为口令加密私钥；明文私钥在严格模式下 fail-closed，
-        # 无论是否同时存在 cert.json。
+    if key.is_symlink():
         report.fail(
             f"{profile}:server.key",
-            "private key is not passphrase-encrypted; manager external profiles must be encrypted",
-        )
-    elif not has_cert_json:
-        report.fail(
-            f"{profile}:cert.json",
-            f"encrypted private key requires sibling {PROFILE_CERT_JSON}: {cert_json}",
+            f"symlinked private key is not allowed: {key}",
         )
         return None
+
+    if _is_encrypted_key(_read_bytes(key)):
+        report.fail(
+            f"{profile}:server.key",
+            "encrypted private key is not allowed; Platform must materialize plaintext server.key",
+        )
+        return None
+    report.skip(f"{profile}:decrypt", "platform material is pre-decrypted")
 
     try:
         info = read_certificate_info(cert)
@@ -1053,19 +940,7 @@ def _inspect_profile(
     _check_strength(profile, info, report)
     _check_san(profile, info, node_ip, bridge_ip, report, ingress_vip)
 
-    password: str | None = None
-    if encrypted:
-        try:
-            password = _profile_password(profile, source, key)
-            report.ok(f"{profile}:decrypt", "private key password available via agentos_certs")
-        except CertificateError as exc:
-            report.fail(f"{profile}:decrypt", str(exc))
-            # 无口令无法完成密钥匹配；其余项已检查完，交由 prepare 统一中止。
-            return None
-    else:
-        report.skip(f"{profile}:decrypt", "plaintext private key")
-
-    _check_key_match(profile, cert, key, password, report)
+    _check_key_match(profile, cert, key, report)
     _check_chain(profile, cert, ca, report)
 
     return ProfileState(
@@ -1073,9 +948,6 @@ def _inspect_profile(
         directory=directory,
         cert=cert,
         key=key,
-        cert_json=cert_json if has_cert_json else None,
-        encrypted=encrypted,
-        password=password,
         info=info,
     )
 
@@ -1243,10 +1115,24 @@ def _validation(args: argparse.Namespace) -> Validation | None:
     if not _check_directory(source, "source", report):
         return Validation(report, source, profiles, node_ip, bridge_ip)
 
+    if profiles and not _require_tmpfs_source(source, report):
+        return Validation(report, source, profiles, node_ip, bridge_ip)
+
     ca = _check_ca(source, report)
     states: list[ProfileState] = []
     if ca is not None:
         for profile in profiles:
+            profile_dir = source / profile
+            if profile_dir.is_symlink():
+                report.fail(
+                    f"{profile}:dir",
+                    f"symlinked platform profile is not allowed: {profile_dir}",
+                )
+                continue
+            if profile_dir.is_dir() and not _require_tmpfs_source(
+                profile_dir, report, item=f"{profile}:tmpfs"
+            ):
+                continue
             state = _inspect_profile(
                 source, profile, node_ip, bridge_ip, report, ca, ingress_vip
             )
@@ -1268,7 +1154,7 @@ def _source_fingerprint(source: Path, profiles: list[str]) -> str:
     for relative in ["ca.crt"] + [
         f"{profile}/{name}"
         for profile in profiles
-        for name in (PROFILE_CERT, PROFILE_KEY, PROFILE_CERT_JSON)
+        for name in (PROFILE_CERT, PROFILE_KEY)
     ]:
         path = source / relative
         if not path.is_file():
@@ -1307,7 +1193,7 @@ def _material_env(
         )
     lines = [
         "# Generated by deploy/scripts/security_certs.py; do not edit.",
-        "# Decrypted private keys are 0600 in the protected runtime directory.",
+        "# Private keys are 0600 in the protected runtime directory.",
     ]
     lines.extend(f"{key}={shlex.quote(value)}" for key, value in values)
     return "\n".join(lines) + "\n"
@@ -1398,13 +1284,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             cert_changed = _atomic_write_bytes(
                 profile_dir / PROFILE_CERT, _read_bytes(state.cert), 0o644
             )
-            if state.encrypted:
-                if not state.password:
-                    raise CertificateError(f"{state.name}: missing password after validation")
-                key_data = _decrypt_key_bytes(state.key, state.password, profile_dir)
-            else:
-                key_data = _read_bytes(state.key)
-            key_changed = _atomic_write_bytes(profile_dir / PROFILE_KEY, key_data, 0o600)
+            key_changed = _atomic_write_bytes(
+                profile_dir / PROFILE_KEY, _read_bytes(state.key), 0o600
+            )
             report.ok(
                 f"runtime:{state.name}",
                 ("materialized " if cert_changed or key_changed else "up-to-date ")

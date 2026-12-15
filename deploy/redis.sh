@@ -116,7 +116,7 @@ _redis_tls_material() {
         REDIS_TLS_KEY="${AGENTOS_CERT_COMMON_KEY:-}"
     fi
 
-    # 不提供持久磁盘 fallback：unit 不再开机自启，明文私钥只允许来自 tmpfs。
+    # 不提供持久磁盘 fallback：unit 开机自启，明文私钥只允许来自开机重建的 tmpfs 副本。
     # 客户端证书使用 internal 档位，只接受 material.env 指向的 tmpfs 副本。
 
     runtime="${runtime:-${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}}"
@@ -384,7 +384,7 @@ _redis_wait_healthy() {
     return 1
 }
 
-# ===== up: 角色推导 → 数据/配置 → 生成 unit → 启动（不设置开机自启） → 健康检查 =====
+# ===== up: 角色推导 → 数据/配置 → 生成 unit → 启动并设置开机自启 → 健康检查 =====
 # 平滑升级：up 保留已有数据；旧托管 Redis（supervisor 内嵌）的数据自动迁移。
 redis_up() {
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
@@ -412,8 +412,11 @@ redis_up() {
         files+=("${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}")
     fi
     fingerprint=$(sha256sum "${files[@]}" | sha256sum | awk '{print $1}')
-    # 证书只存在于 tmpfs，重启后由 init 准备证书再启动。
-    systemctl disable "${AGENT_RUNTIME_REDIS_SVC}" >/dev/null 2>&1 || true
+    # 证书只存在于 tmpfs，但开机时由 agentos-certs-prepare.service 在
+    # platform-security-materialize.service 之后重建；本 unit 通过 drop-in
+    # 依赖该准备服务，因此可以安全地设置开机自启。
+    systemctl enable "${AGENT_RUNTIME_REDIS_SVC}" >/dev/null 2>&1 \
+        || warning "Failed to enable ${AGENT_RUNTIME_REDIS_SVC} for boot"
     if [ -f "${marker}" ] && [ "$(cat "${marker}")" = "${fingerprint}" ]; then
         systemctl start "${AGENT_RUNTIME_REDIS_SVC}"
     else

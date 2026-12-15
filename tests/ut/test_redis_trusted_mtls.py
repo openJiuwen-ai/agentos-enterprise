@@ -43,8 +43,8 @@ timeout() {
 }
 
 redis_up
-grep -Fxq 'disable agentos-redis' systemctl.log
-! grep -q '^enable ' systemctl.log
+grep -Fxq 'enable agentos-redis' systemctl.log
+! grep -q '^disable ' systemctl.log
 grep -Fxq 'restart agentos-redis' systemctl.log
 grep -Fxq 'tls-auth-clients yes' redis.conf
 ! grep -q '^requirepass' redis.conf

@@ -2,11 +2,11 @@
 """deploy/scripts/security_certs.py 单元测试。
 
 覆盖请求认证证书的核心契约：布局/权限、有效期、SAN（节点 IP + HA 入口 VIP）、
-EKU、私钥匹配、证书链（含 manager 的 Root -> Region -> leaf 两级链）、加密私钥
-解密与 material.env 分发、check 只读语义、fail-closed 负向。
+EKU、私钥匹配、证书链（Platform Root -> Region -> leaf 两级链）、Platform 明文
+私钥复制与 material.env 分发、check 只读语义、fail-closed 负向。
 
-证书用本机 openssl 真实生成（不 mock 握手材料）；fixture 按 manager 约定生成
-EC P-256 叶子 + 口令加密私钥 + cert.json；Windows 下 POSIX 权限位不可表达，
+证书用本机 openssl 真实生成（不 mock 握手材料）；fixture 按 Platform 约定生成
+EC P-256 叶子 + 明文私钥；Windows 下 POSIX 权限位不可表达，
 权限断言自动跳过。测试地址一律由 ``ipaddress`` 从字节构造，避免在源码中写死
 IP 字面量（codecheck 约束）。
 """
@@ -40,39 +40,6 @@ TRACE_IP_B = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 2]), "bi
 POSIX_MODES = os.name != "nt"
 KEY_PASSWORD = "unit-test-password"
 
-# 模拟 manager 的 agentos_certs.material：校验调用方传入的 profile/base_dir，
-# 并从 profile 的 cert.json 读取口令（schema 与 manager 一致）。
-AGENTOS_CERTS_STUB = '''\
-import json
-import os
-
-
-class _Material:
-    def __init__(self, password):
-        self.password = password
-
-
-def material(profile, base_dir=None, need_password=False, require=None, **kwargs):
-    root = os.path.abspath(base_dir)
-    profile_dir = os.path.join(root, profile)
-    key_path = os.path.join(profile_dir, "server.key")
-    cert_json = os.path.join(profile_dir, "cert.json")
-    if not (os.path.isfile(key_path) and os.path.isfile(cert_json)):
-        raise RuntimeError("stub: missing encrypted profile material")
-    with open(cert_json, encoding="utf-8") as stream:
-        meta = json.load(stream)
-    if meta.get("filename") != "server.key":
-        raise RuntimeError("stub: cert.json filename does not match server.key")
-    if not meta.get("password"):
-        raise RuntimeError("stub: cert.json has no password")
-    return _Material(meta["password"])
-
-
-def material_always_fails(profile, base_dir=None, need_password=False, require=None, **kwargs):
-    raise RuntimeError("stub: cbb unavailable")
-'''
-
-
 def _yaml_path(path: Path) -> str:
     """YAML 双引号字符串里的路径统一用 /，避免反斜杠被当作转义。"""
     return str(path).replace("\\", "/")
@@ -104,8 +71,6 @@ class CertificateFixture(unittest.TestCase):
         os.chmod(self.ca_crt, 0o444)
         for profile in ("internal", "common"):
             (self.source / profile).mkdir()
-        self.stub = self.root / "agentos_certs_stub.py"
-        self.stub.write_text(AGENTOS_CERTS_STUB, encoding="utf-8")
         self._sequence = 0
         self._region = None
 
@@ -211,7 +176,7 @@ class CertificateFixture(unittest.TestCase):
         key_override: Path | None = None,
         days: int = 365,
         intermediate: bool = False,
-        encrypt: bool = True,
+        encrypt: bool = False,
         critical: bool = False,
     ) -> None:
         self._sequence += 1
@@ -292,7 +257,6 @@ security:
     ) -> subprocess.CompletedProcess:
         merged = {
             **os.environ,
-            "AGENTOS_CERTS_PY": str(self.stub),
             "AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP,
         }
         merged.update(env or {})
@@ -329,7 +293,7 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] internal:key-match", result.stdout)
         self.assertIn("[PASS] internal:chain", result.stdout)
         self.assertIn("[PASS] common:chain", result.stdout)
-        self.assertIn("[PASS] internal:decrypt", result.stdout)
+        self.assertIn("[SKIP] internal:decrypt", result.stdout)
 
     def test_ha_ingress_vip_must_be_covered_by_common_san(self) -> None:
         self._install_profile("internal")
@@ -476,29 +440,14 @@ class CheckTests(CertificateFixture):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("internal:eku", result.stdout)
 
-    def test_plaintext_private_key_fails_closed(self) -> None:
-        self._install_profile("internal", encrypt=False)
+    def test_encrypted_private_key_fails_closed(self) -> None:
+        self._install_profile("internal", encrypt=True)
         self._install_profile("common")
         config = self._write_config()
         result = self._check(config)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("internal:server.key", result.stdout)
-        self.assertIn("passphrase-encrypted", result.stdout)
-
-    def test_plaintext_private_key_fails_even_with_cert_json(self) -> None:
-        self._install_profile("internal", encrypt=False)
-        cert_json = self.source / "internal" / "cert.json"
-        cert_json.write_text(
-            json.dumps({"password": KEY_PASSWORD, "filename": "server.key"}) + "\n",
-            encoding="utf-8",
-        )
-        os.chmod(cert_json, 0o640)
-        self._install_profile("common")
-        config = self._write_config()
-        result = self._check(config)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("internal:server.key", result.stdout)
-        self.assertIn("passphrase-encrypted", result.stdout)
+        self.assertIn("encrypted private key is not allowed", result.stdout)
 
     def test_missing_certificate_directory_fails(self) -> None:
         config = self._write_config(certificate_path=_yaml_path(self.root / "absent"))
@@ -540,7 +489,7 @@ class CheckTests(CertificateFixture):
         self._install_profile("common")
         config = self._write_config()
         result = self._run(
-            "check", "--config", config, "--modules", "jiuwenbox",
+            "check", "--config", config, "--modules", "conch",
             "--local-ips", NODE_IP,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -581,21 +530,6 @@ class CheckTests(CertificateFixture):
         )
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("[PASS] common:san", result.stdout)
-
-    def test_password_unavailable_fails_closed(self) -> None:
-        self._install_profile("internal")
-        self._install_profile("common")
-        config = self._write_config()
-        failing_stub = self.root / "agentos_certs_failing.py"
-        failing_stub.write_text(
-            "def material(profile, base_dir=None, need_password=False, require=None, **kwargs):\n"
-            "    raise RuntimeError('stub: cbb unavailable')\n",
-            encoding="utf-8",
-        )
-        result = self._check(config, env={"AGENTOS_CERTS_PY": str(failing_stub)})
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("internal:decrypt", result.stdout)
-
 
 class RuntimeDirectoryTests(CertificateFixture):
     def test_runtime_directory_must_be_tmpfs(self) -> None:
@@ -652,7 +586,6 @@ class TmpfsEnforcementTests(CertificateFixture):
         config = self._write_config()
         runtime = self.root / "disk-runtime"
         env = {
-            "AGENTOS_CERTS_PY": str(self.stub),
             "AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP,
         }
         with mock.patch.object(security_certs, "_mount_fstype", return_value="ext4"), \
@@ -666,6 +599,67 @@ class TmpfsEnforcementTests(CertificateFixture):
         self.assertEqual(code, 1)
         self.assertFalse(runtime.exists(), "disk runtime must not be created")
         self.assertFalse((runtime / "internal" / "server.key").exists())
+
+
+class PlatformSourceTests(CertificateFixture):
+    """Platform /run layout: plaintext keys, no cert.json."""
+
+    def test_plaintext_profiles_pass(self) -> None:
+        self._install_profile("internal", encrypt=False)
+        self._install_profile("common", encrypt=False)
+        result = self._check(self._write_config())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("0 failed", result.stdout)
+        self.assertIn("[SKIP] internal:decrypt", result.stdout)
+        self.assertIn("platform material is pre-decrypted", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "symlink semantics only")
+    def test_symlinked_platform_profile_is_rejected(self) -> None:
+        self._install_profile("internal", encrypt=False)
+        self._install_profile("common", encrypt=False)
+        profile_dir = self.source / "internal"
+        real_dir = self.root / "real-internal"
+        profile_dir.rename(real_dir)
+        profile_dir.symlink_to(real_dir, target_is_directory=True)
+        result = self._check(self._write_config())
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("symlinked platform profile is not allowed", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "symlink semantics only")
+    def test_symlinked_platform_key_is_rejected(self) -> None:
+        self._install_profile("internal", encrypt=False)
+        self._install_profile("common", encrypt=False)
+        key = self.source / "internal" / "server.key"
+        real_key = self.root / "real-internal.key"
+        key.rename(real_key)
+        key.symlink_to(real_key)
+        result = self._check(self._write_config())
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("symlinked private key is not allowed", result.stdout)
+
+class PlatformPrepareTests(CertificateFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        if security_certs._mount_fstype(self.root) not in security_certs._TMPFS_FILESYSTEMS:
+            self.skipTest("prepare materialization requires a tmpfs runtime directory")
+
+    def test_prepare_copies_plaintext_platform_key(self) -> None:
+        self._install_profile("internal", encrypt=False)
+        self._install_profile("common", encrypt=False)
+        config = self._write_config()
+        runtime = self.root / "run" / "certs"
+        result = self._run(
+            "prepare", "--config", config, "--profiles", "internal,common",
+            "--local-ips", NODE_IP, "--runtime-dir", runtime,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[SKIP] internal:decrypt", result.stdout)
+        self.assertEqual(
+            (runtime / "internal" / "server.key").read_bytes(),
+            (self.source / "internal" / "server.key").read_bytes(),
+        )
+        env_text = (runtime / "material.env").read_text(encoding="utf-8")
+        self.assertIn("AGENTOS_CERT_INTERNAL_KEY=", env_text)
 
 
 class PrepareTests(CertificateFixture):
@@ -719,7 +713,7 @@ class PrepareTests(CertificateFixture):
         self.assertIn("AGENTOS_CERT_INTERNAL_KEY=", env_text)
         self.assertIn("AGENTOS_CERT_COMMON_CERT=", env_text)
         self.assertIn("AGENTOS_CERT_CA=", env_text)
-        self.assertIn("[PASS] internal:decrypt", first.stdout)
+        self.assertIn("[SKIP] internal:decrypt", first.stdout)
 
         second = self._run(*args)
         self.assertEqual(second.returncode, 0, second.stdout)
@@ -794,7 +788,7 @@ class PrepareTests(CertificateFixture):
         expected_key = self.root / "second-internal.key"
         self._openssl(
             "pkey", "-in", second_source / "internal" / "server.key",
-            "-passin", f"pass:{KEY_PASSWORD}", "-out", expected_key,
+            "-out", expected_key,
         )
         self.assertEqual(runtime_key, expected_key.read_bytes())
 
@@ -807,16 +801,20 @@ class PrepareTests(CertificateFixture):
             "prepare", "--config", str(config), "--profiles", "internal,common",
             "--local-ips", NODE_IP, "--runtime-dir", str(runtime),
         ]
-        security_certs._AGENTOS_CERTS_CACHE = None
-        security_certs._AGENTOS_CERTS_ERROR = ""
-        security_certs._AGENTOS_CERTS_DONE = False
+        original_write = security_certs._atomic_write_bytes
+
+        def fail_on_key(path, data, mode):
+            if path.name == "server.key":
+                raise OSError("simulated write failure")
+            return original_write(path, data, mode)
+
         with mock.patch.dict(
             os.environ,
-            {"AGENTOS_CERTS_PY": str(self.stub), "AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP},
+            {"AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP},
         ), mock.patch.object(
             security_certs,
-            "_decrypt_key_bytes",
-            side_effect=security_certs.CertificateError("simulated decrypt failure"),
+            "_atomic_write_bytes",
+            side_effect=fail_on_key,
         ):
             failed = security_certs.main(argv)
         self.assertEqual(failed, 1)

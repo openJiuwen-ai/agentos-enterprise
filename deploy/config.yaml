@@ -39,13 +39,17 @@ cluster:
   ingress_virtual_ip: "127.0.0.1"
 
 # 请求认证（严格模式）开关：只配置证书路径，由 agentos.sh 统一读取。
-#   certificate_path 非空 = 开启：AFS install 及 init/up 前必须完成证书校验与部署侧解密
-#     （/opt/agentos/deploy/external/ 的 ca.crt + public/internal/common），
-#     agentos.sh check 按严格模式校验；证书缺失/非法时 fail-closed。
+#   certificate_path 非空 = 开启：证书由 Platform 签发，材料已由 Platform
+#     materialize 到 /run/mindagent-platform-tls/：
+#       ca.crt
+#       public/{server.crt,server.key}
+#       internal/{server.crt,server.key}
+#       common/{server.crt,server.key}
+#     server.crt = leaf + Region，server.key 为明文；agentos.sh 只做校验/复制，
+#     不再解口令。证书缺失/非法/不在 tmpfs 时 fail-closed。
 #   certificate_path 为空或缺省 = 关闭：跳过证书校验与准备（仅开发/隔离/受控
 #     维护窗口使用）。
-# 当前 ADX/etcd/Redis 等组件的 TLS 消费改造尚未全部完成，模板先留空（默认关闭）；
-# 各组件改造完成后改回推荐值 /opt/agentos/deploy/external/。
+# 推荐值：/run/mindagent-platform-tls
 # AFS 启用时，空值选择无证书 Plain 模式，非空值选择加密 mTLS。
 security:
   certificate_path: ""

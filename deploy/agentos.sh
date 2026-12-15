@@ -260,6 +260,161 @@ _security_cert_helper() {
     python3 -B "${SCRIPT_DIR}/scripts/security_certs.py" "${cmd}" "$@"
 }
 
+# 开机 systemd 准备：agentos-certs-prepare.service + ADX unit drop-in。
+# 依赖 Platform 的稳定产物 platform-security-materialize.service；ADX 内部
+# unit 的变化只在本仓维护，Platform 不需要感知。
+_install_security_prepare_unit() {
+    local config cert_path deploy_dir unit_dir unit dropin
+    local prepare_script="/usr/local/libexec/agentos-certs-prepare.sh"
+    local prepare_tmp="${prepare_script}.tmp"
+    local node_arg=""
+    config=$(_security_config_path) || return 0
+    cert_path=$(_security_certificate_path "${config}") || return 0
+    [ -z "${cert_path}" ] && return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    deploy_dir="${HOME:-/root}/.agentos/deploy"
+    [ -f "${deploy_dir}/agentos.sh" ] || deploy_dir="${SCRIPT_DIR}"
+    unit_dir="/etc/systemd/system"
+    [ -d "${unit_dir}" ] || return 0
+    [ -n "${BIND_IP}" ] && node_arg="--node-ip ${BIND_IP}"
+    install -d -m 0755 /usr/local/libexec
+    cat > "${prepare_tmp}" <<EOF
+#!/bin/bash
+set -euo pipefail
+PY="\${PYTHON_BIN:-}"
+if [ -z "\${PY}" ]; then
+    if command -v python3.11 >/dev/null 2>&1; then
+        PY=python3.11
+    else
+        PY=python3
+    fi
+fi
+exec "\${PY}" -B "${deploy_dir}/scripts/security_certs.py" prepare \\
+  --config "${config}" \\
+  ${node_arg} \\
+  --local-ips "$(_get_local_ips || true)" \\
+  --modules "${MODULES[*]}" \\
+  --runtime-dir "${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+EOF
+    chmod 0755 "${prepare_tmp}"
+    mv -f "${prepare_tmp}" "${prepare_script}"
+    cat > "${unit_dir}/agentos-certs-prepare.service" <<EOF
+[Unit]
+Description=AgentOS certificate prepare (platform /run material)
+Requires=platform-security-materialize.service
+After=platform-security-materialize.service
+Before=agentos-etcd.service agentos-redis.service agentos-adx.service agentos-adx-node.service agentos-adx-ingress.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=HOME=/root
+ExecStart=${prepare_script}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+        dropin="${unit_dir}/${unit}.service.d"
+        mkdir -p "${dropin}"
+        cat > "${dropin}/10-certs-prepare.conf" <<EOF
+[Unit]
+After=agentos-certs-prepare.service
+Requires=agentos-certs-prepare.service
+EOF
+    done
+    systemctl daemon-reload >/dev/null 2>&1 \
+        || warning "systemctl daemon-reload failed while installing agentos-certs-prepare.service"
+    systemctl enable agentos-certs-prepare.service >/dev/null 2>&1 \
+        || warning "systemctl enable agentos-certs-prepare.service failed"
+}
+
+# 与 _install_security_prepare_unit 对称：卸载/关闭认证时删除 unit、drop-in 与 wrapper。
+_remove_security_prepare_unit() {
+    local unit_dir="/etc/systemd/system"
+    local prepare_script="/usr/local/libexec/agentos-certs-prepare.sh"
+    local unit_file="${unit_dir}/agentos-certs-prepare.service"
+    local unit dropin any=0
+    [ -e "${unit_file}" ] && any=1
+    [ -e "${prepare_script}" ] && any=1
+    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+        [ -e "${unit_dir}/${unit}.service.d/10-certs-prepare.conf" ] && any=1
+    done
+    [ "${any}" -eq 0 ] && return 0
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now agentos-certs-prepare.service >/dev/null 2>&1 || true
+    fi
+    rm -f "${unit_file}" "${prepare_script}"
+    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+        dropin="${unit_dir}/${unit}.service.d"
+        rm -f "${dropin}/10-certs-prepare.conf"
+        rmdir "${dropin}" 2>/dev/null || true
+    done
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 \
+            || warning "systemctl daemon-reload failed while removing agentos-certs-prepare.service"
+    fi
+}
+
+# install 阶段硬预检：Platform 材料缺失时不要装完再在 init/up 失败。
+_install_security_preflight() {
+    local config cert_path local_ips
+    local -a node_args=()
+    config=$(_security_config_path) \
+        || error "Cannot resolve the effective deployment config for certificate preflight"
+    cert_path=$(_security_certificate_path "${config}") \
+        || error "Cannot read security.certificate_path from ${config}"
+    [ -z "${cert_path}" ] && return 0
+    local_ips="$(_get_local_ips || true)"
+    [ -n "${BIND_IP}" ] && node_args=(--node-ip "${BIND_IP}")
+    _security_cert_helper check --config "${config}" "${node_args[@]}" \
+        --local-ips "${local_ips}" \
+        --modules "${MODULES[*]}" \
+        || error "Certificate preflight failed; refusing to install (fail-closed)"
+}
+
+# ---- etcd mTLS 警告：按模块实际支持/配置判断，而不是只看模块名 ----
+_security_common_cert_ready() {
+    [ -n "${AGENTOS_CERT_CA:-}" ] \
+        && [ -n "${AGENTOS_CERT_COMMON_CERT:-}" ] \
+        && [ -n "${AGENTOS_CERT_COMMON_KEY:-}" ]
+}
+
+_security_agent_gateway_etcd_tls_supported() {
+    declare -F _agentregistry_etcd_tls_enabled >/dev/null 2>&1
+}
+
+_security_agent_gateway_etcd_tls_configured() {
+    if _security_agent_gateway_etcd_tls_supported \
+        && _agentregistry_etcd_tls_enabled 2>/dev/null; then
+        return 0
+    fi
+    _security_common_cert_ready
+}
+
+_security_warn_etcd_tls_gaps() {
+    local module
+    for module in "${MODULES[@]}"; do
+        case "${module}" in
+            agent-gateway)
+                if ! _security_agent_gateway_etcd_tls_supported; then
+                    warning "agent-gateway does not support etcd mTLS in this release"
+                elif [ -n "${A2X_REGISTRY_DB_ENDPOINT:-}" ] \
+                    && [[ "${A2X_REGISTRY_DB_ENDPOINT}" != https://* ]]; then
+                    warning "agent-gateway still uses plaintext etcd endpoint: ${A2X_REGISTRY_DB_ENDPOINT}"
+                elif ! _security_agent_gateway_etcd_tls_configured; then
+                    warning "agent-gateway etcd mTLS is not configured (common certificate material missing)"
+                fi
+                ;;
+            jiuwenswarm)
+                # 当前 jiuwenswarm 自身的 etcd 客户端只建 httpx.AsyncClient，
+                # 不加载 CA/客户端证书；即使 endpoint 配成 https 也无法通过 mTLS。
+                warning "jiuwenswarm does not support etcd mTLS in this release; its cron etcd store will fail against mTLS etcd (client loads no CA/client certificate)"
+                ;;
+        esac
+    done
+}
+
 # AFS install 以及 init/up 前完成证书校验与部署侧解密（证书必须前置，不支持懒加载）。
 _prepare_security_certs() {
     local config cert_path modules_arg
@@ -271,26 +426,11 @@ _prepare_security_certs() {
     _agentos_export_registry_tls_switch "${cert_path}"
     if [ -z "${cert_path}" ]; then
         info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
+        _remove_security_prepare_unit
         unset AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY
         return 0
     fi
-    # jiuwenswarm 的 etcd 客户端由 configure.py 按严格模式改写 endpoint。
-    # jiuwenbox 部署脚本在 certificate_path 非空时使用 https:// 和 common 客户端证书。
-    # agent-gateway 的 agent-registry 支持 A2X_REGISTRY_ETCD_TLS_*，已配齐时不误报。
-    local module
-    for module in "${MODULES[@]}"; do
-        case "${module}" in
-            jiuwenswarm)
-                warning "${module} still uses plaintext etcd endpoints by default; its etcd-backed sync will fail against mTLS etcd until ${module} is configured with client certificates"
-                ;;
-            agent-gateway)
-                if ! declare -F _agentregistry_etcd_tls_enabled >/dev/null 2>&1 \
-                    || ! _agentregistry_etcd_tls_enabled; then
-                    warning "${module} still uses plaintext etcd endpoints by default; its etcd-backed sync will fail against mTLS etcd until ${module} is configured with client certificates"
-                fi
-                ;;
-        esac
-    done
+    _install_security_prepare_unit
     modules_arg="${MODULES[*]}"
     [ -n "${BIND_IP}" ] && node_args=(--node-ip "${BIND_IP}")
     # _get_local_ips 在无可用地址时返回非零；裸赋值不能让它触发 errexit。
@@ -303,6 +443,7 @@ _prepare_security_certs() {
         --runtime-dir "${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}" \
         || error "Certificate preparation failed; refusing to start (fail-closed)"
     _security_export_material
+    _security_warn_etcd_tls_gaps
 }
 
 # 导出 material.env（只有路径，无密钥内容），供模块钩子/子进程读取。
@@ -319,6 +460,7 @@ _security_export_material() {
 
 # deinit/uninstall 后删除明文副本（down 不删：etcd/redis 仍可能在用 common 证书）。
 _cleanup_security_certs() {
+    _remove_security_prepare_unit
     local runtime_dir="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
     [ -d "${runtime_dir}" ] || return 0
     info "Removing prepared certificate material: ${runtime_dir}"
@@ -948,6 +1090,10 @@ deploy_install() {
     fi
     # 先把 deploy 目录持久化到 ~/.agentos/deploy，避免安装包/解压目录被删除后无法 up/down
     _persist_deploy_dir
+    # 证书必须前置：Platform 已把明文材料写到 /run；这里先只读校验，失败即中止，
+    # 避免“无证书装完、init/up 才失败”。
+    _install_security_preflight
+    _install_security_prepare_unit
     # AFS 的证书依赖 ADX release 内的 sandboxd.toml；由 afs_install 在
     # agent-runtime install 解包完成后、渲染 AFS 配置前统一准备。
     run_hooks install
@@ -1337,9 +1483,9 @@ etcd / redis 数据清理（独立操作，需交互确认；-y 跳过确认）:
 Config:
   security    deploy/config.yaml 的 security.certificate_path 是请求认证（严格模式）
               开关：非空=开启，空/缺省=关闭。开启时 AFS install 及 init/up 在启动任何组件前完成
-              证书校验与部署侧解密（agentos_certs/CBB 解口令），把 0600 明文副本
-              落到 AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）并生成
-              material.env；证书缺失/非法时 fail-closed 拒绝启动。deinit/uninstall
+              证书校验与部署侧分发（Platform /run 明文材料，AgentOS 只校验/复制，不解口令），
+              把 0600 明文副本落到 AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）
+              并生成 material.env；证书缺失/非法时 fail-closed 拒绝启动。deinit/uninstall
               结束时清理明文副本。AFS 使用空值无证书 Plain，或非空值加密 mTLS。
               严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
               （从 sandboxd.toml 或运行中的 sandbox0 推导）。
