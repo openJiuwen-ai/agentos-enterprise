@@ -1383,7 +1383,7 @@ Config:
   jiuwenswarm 配置文件: deploy/jiuwenswarm/.env.custom (基于 .env.example)
   skillscan   配置文件: ~/.agentos/skillscan/skillscan.env (SKILLSCAN_SRC/HOST/PORT/API_*)
               LLM 配置: ~/.agentos/skillscan/llm_config.yaml（节点级，管理员配置）
-              依赖: deploy/requirements.txt 的 openjiuwen-security==0.0.3b3
+              依赖: deploy/requirements.txt 的 openjiuwen-security==0.0.3b4
   whl 包来源  install 时从 agentos 根目录（deploy 的同级目录）读取
 
 Prerequisites:

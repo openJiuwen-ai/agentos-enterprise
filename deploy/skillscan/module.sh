@@ -14,7 +14,7 @@
 #   SKILLSCAN_PYTHON      可选 Python 解释器；默认源码 .venv 或 python$PYTHON_VERSION
 #   SKILLSCAN_HOST/PORT   监听地址（默认 127.0.0.1:8000；需要对外时在 env 中显式修改）
 #
-# 依赖: deploy/requirements.txt 中的 openjiuwen-security==0.0.3b3
+# 依赖: deploy/requirements.txt 中的 openjiuwen-security==0.0.3b4
 #       或通过 SKILLSCAN_SRC 指向包含 src/security_skill_scan 的仓库根目录。
 # ============================================================
 
@@ -371,7 +371,7 @@ skillscan_install() {
             "${py}" -m pip install "${whl}" --quiet \
                 || error "Failed to install ${whl}"
         else
-            error "security_skill_scan not importable; install openjiuwen-security==0.0.3b3 or place its wheel in ${AGENTOS_ROOT}"
+            error "security_skill_scan not importable; install openjiuwen-security==0.0.3b4 or place its wheel in ${AGENTOS_ROOT}"
         fi
     fi
 
