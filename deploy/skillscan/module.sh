@@ -61,8 +61,7 @@ _skillscan_has_systemd() {
 }
 
 # ===== 加载运行环境文件（可能含 API_BASE/API_KEY/MODEL_NAME）=====
-# skillscan 是节点级服务，使用自己的 skillscan.env；不复用 jiuwenswarm
-# 的用户实例模型配置（每个 jiuwenswarm 用户可能有不同模型）。
+# skillscan 是节点级服务，模型配置只认自己的 skillscan.env。
 _skillscan_load_env() {
     # 只认 skillscan.env 中的节点级 LLM 配置；清除调用方可能残留的
     # API_*，避免误继承 jiuwenswarm 某个用户实例的模型配置。
@@ -127,6 +126,53 @@ _skillscan_health_host() {
     echo "${host}"
 }
 
+# ===== 模型连通性探测（只告警，不阻断）=====
+# skillscan 的 LLM 阶段把调用失败降级为 warning，扫描仍会返回 completed/none；
+# 端点/密钥/模型名写错时上层会误以为“扫描通过”。启动时探一次，尽早暴露配置错误。
+_skillscan_check_llm() {
+    [ -n "${API_BASE:-}" ] || return 0
+    local url="${API_BASE%/}" code
+    local key="${API_KEY:-}" model="${MODEL_NAME:-}"
+    case "${url}" in
+        */chat/completions) ;;
+        *) url="${url}/chat/completions" ;;
+    esac
+    command -v curl >/dev/null 2>&1 || return 0
+    # 密钥经 curl 配置文件走 stdin（-K -），避免出现在进程 argv 里被 ps 读取。
+    # 传输失败（拒绝/超时/DNS/TLS）的退出码非 0，用 || code=000 保证 set -e 下
+    # 只走告警分支，不会把已经 healthy 的 up 变成失败。
+    key="${key//\\/\\\\}"
+    key="${key//\"/\\\"}"
+    model="${model//\\/\\\\}"
+    model="${model//\"/\\\"}"
+    code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -m 10 -K - "${url}" 2>/dev/null <<EOF
+header = "Content-Type: application/json"
+header = "Authorization: Bearer ${key}"
+data = "{\"model\":\"${model}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}"
+EOF
+) || code="000"
+    code="${code:-000}"
+    case "${code}" in
+        2*) ;;
+        *)
+            warning "LLM endpoint ${url} returned HTTP ${code}; skillscan degrades LLM-stage failures to warnings, so scans will report completed/none — check API_BASE/API_KEY/MODEL_NAME"
+            ;;
+    esac
+    return 0
+}
+
+# ===== 监听非回环时提示无认证风险 =====
+# 该 REST 服务没有内置认证（SCANNER_AGENTOS_AUTH_TOKEN 仅是调用方约定，服务端不校验），
+# 绑定 docker 网桥/0.0.0.0 后同宿主机任意容器都能调用 /scans 消耗节点模型额度。
+_skillscan_warn_if_exposed() {
+    case "${SKILLSCAN_HOST}" in
+        127.0.0.1|localhost|::1|"[::1]") return 0 ;;
+    esac
+    warning "skillscan listens on ${SKILLSCAN_HOST}:${SKILLSCAN_PORT} without authentication;" \
+        "restrict access (firewall by container IP or an authenticating reverse proxy)"
+    return 0
+}
+
 # ===== 等待 /health 就绪 =====
 _skillscan_wait_healthy() {
     local host i
@@ -174,12 +220,19 @@ _skillscan_write_env_template() {
     cat > "${SKILLSCAN_ENV_FILE}" <<EOF
 # AgentOS skillscan runtime environment (mode 600).
 # 监听地址/端口；默认 127.0.0.1:8000，需要对外时显式修改这里。
+# 同机 Docker 容器（MindAgent-Manager 的 skillhub）需要访问时，填容器里
+# host.docker.internal 解析到的那个网关地址（compose 自建网络的网关，随项目/网段而变，
+# 通常是 172.x.0.1）；docker0 的 172.17.0.1 只在容器用默认 bridge 时才对。
+# 也可用 0.0.0.0，但该 REST 服务无内置认证，必须配合防火墙/反向代理。
 SKILLSCAN_HOST=${SKILLSCAN_HOST}
 SKILLSCAN_PORT=${SKILLSCAN_PORT}
 # 可选：使用源码模式时指向 security_skill_scan 的仓库根目录。
 # SKILLSCAN_SRC=/path/to/agentos_skill_scan
-# LLM 凭据：节点级配置，由管理员填写；不要复用某个 jiuwenswarm 用户实例。
-# API_BASE=https://your-endpoint/v1/
+# LLM 凭据：节点级配置，由管理员填写，直接指向 vLLM/SGLang/任意 OpenAI 兼容服务。
+# 不读取 jiuwenswarm 的用户实例配置（每个用户可能有不同模型）。
+# API_BASE 必须写到 OpenAI 兼容入口的 /v1（或服务自定义的 base path），
+# 服务端会在其后拼 /chat/completions，不要直接填完整端点。
+# API_BASE=http://127.0.0.1:8000/v1
 # API_KEY=
 # MODEL_NAME=
 EOF
@@ -297,6 +350,7 @@ skillscan_install() {
     mkdir -p "${SKILLSCAN_HOME}" "${SKILLSCAN_RUN_DIR}" "${SKILLSCAN_LOG_DIR}"
     _skillscan_write_llm_config
     _skillscan_write_env_template
+    _skillscan_warn_if_exposed
 
     local py pp
     py=$(_skillscan_python) || error "Python interpreter not found; set SKILLSCAN_PYTHON or install python${PYTHON_VERSION:-3.11}"
@@ -322,7 +376,7 @@ skillscan_install() {
     fi
 
     if [ -z "${API_BASE:-}" ] || [ -z "${API_KEY:-}" ] || [ -z "${MODEL_NAME:-}" ]; then
-        warning "API_BASE/API_KEY/MODEL_NAME not all set in ${SKILLSCAN_ENV_FILE}; skillscan is node-level and scans will fail until the administrator configures it"
+        warning "API_BASE/API_KEY/MODEL_NAME not all set in ${SKILLSCAN_ENV_FILE}; scans will fail until configured"
     fi
 
     if _skillscan_has_systemd; then
@@ -340,6 +394,7 @@ skillscan_up() {
     _skillscan_load_env
     mkdir -p "${SKILLSCAN_HOME}" "${SKILLSCAN_RUN_DIR}" "${SKILLSCAN_LOG_DIR}"
     _skillscan_write_llm_config
+    _skillscan_warn_if_exposed
 
     local py pp host
     py=$(_skillscan_python) || error "Python interpreter not found"
@@ -347,7 +402,7 @@ skillscan_up() {
     host=$(_skillscan_health_host)
 
     if [ -z "${API_BASE:-}" ] || [ -z "${API_KEY:-}" ] || [ -z "${MODEL_NAME:-}" ]; then
-        warning "LLM config incomplete (API_BASE/API_KEY/MODEL_NAME); skillscan is node-level and uses its own config, scans will fail until the administrator configures ${SKILLSCAN_ENV_FILE}"
+        warning "LLM config incomplete (API_BASE/API_KEY/MODEL_NAME); set them in ${SKILLSCAN_ENV_FILE} (scans fail until then)"
     fi
 
     command -v curl >/dev/null 2>&1 || error "curl not found (required for health check)"
@@ -363,6 +418,7 @@ skillscan_up() {
         _skillscan_write_unit "${py}" "${pp}"
         systemctl start "${SKILLSCAN_SVC}" || error "Failed to start ${SKILLSCAN_SVC}"
         if _skillscan_wait_healthy; then
+            _skillscan_check_llm
             success "skillscan up on http://${host}:${SKILLSCAN_PORT}"
         else
             error "skillscan not healthy in ${SKILLSCAN_HEALTH_RETRIES}s, see: journalctl -u ${SKILLSCAN_SVC}"
@@ -374,6 +430,7 @@ skillscan_up() {
         fi
         _skillscan_start_bg "${py}" "${pp}"
         if _skillscan_wait_healthy; then
+            _skillscan_check_llm
             success "skillscan up on http://${host}:${SKILLSCAN_PORT}"
         else
             error "skillscan not healthy in ${SKILLSCAN_HEALTH_RETRIES}s, see: ${SKILLSCAN_LOG}"

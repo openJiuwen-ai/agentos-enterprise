@@ -588,12 +588,12 @@ whl 包来源：`install` 时从 agentos 根目录匹配 `a2x_registry-*-py3-non
 
 | 变量 | 说明 |
 | --- | --- |
-| `SKILLSCAN_HOST` / `SKILLSCAN_PORT` | 监听地址/端口，默认 `127.0.0.1:8000`；需要对外时在 env 中显式改 host。该 REST 服务无内置认证，对外监听需限制来源（防火墙/反向代理） |
+| `SKILLSCAN_HOST` / `SKILLSCAN_PORT` | 监听地址/端口，默认 `127.0.0.1:8000`；需要对外时在 env 中显式改 host。该 REST 服务无内置认证（`SCANNER_AGENTOS_AUTH_TOKEN` 服务端不校验），绑定非回环地址时 `up` 会打印警告，须用防火墙按来源限制或加带认证的反向代理 |
 | `SKILLSCAN_SRC` | 可选；指向包含 `src/security_skill_scan` 的仓库根目录（开发/当前目录模式）；留空则使用已安装的 `openjiuwen-security` 包 |
-| `API_BASE` / `API_KEY` / `MODEL_NAME` | LLM 凭据；节点级配置，由管理员填写，模块只从 `skillscan.env` 读取 |
+| `API_BASE` / `API_KEY` / `MODEL_NAME` | LLM 凭据；节点级配置，由管理员在 `skillscan.env` 直接填写 vLLM/SGLang/任意 OpenAI 兼容服务。`API_BASE` 须写到 OpenAI 兼容入口的 `/v1`（服务端在其后拼 `/chat/completions`）。注意：LLM 阶段调用失败只会降级为 `stage_warning`，扫描仍返回 `completed`/`none`，因此 `up` 会用一次 `max_tokens=1` 请求探测端点，失败即告警 |
 | `SKILLSCAN_RUN_DIR` / `SKILLSCAN_LOG_DIR` | PID/日志目录，默认 `/var/run/agentos`、`/var/log/agentos` |
 
-LLM 配置：`skillscan` 是节点级服务，**不复用 jiuwenswarm 用户实例的模型配置**（同一节点可能有多个用户、各自不同模型），也不会继承调用方 shell 里的 `API_*` 变量。管理员在 `~/.agentos/skillscan/skillscan.env` 中配置 `API_BASE/API_KEY/MODEL_NAME`；首次 `install` 生成的 `~/.agentos/skillscan/llm_config.yaml` 使用 `${API_BASE:-}` 等占位符，由 `security_skill_scan` 在加载配置时展开。未配置时服务可以启动，但扫描会失败，`install`/`up` 会打印告警。依赖：`deploy/requirements.txt` 中的 `openjiuwen-security==0.0.3b3`。启停：`bash deploy/skillscan/module.sh up|down|status`，或随 `agentos.sh` 统一编排。
+LLM 配置：`skillscan` 是节点级服务，只读取 `~/.agentos/skillscan/skillscan.env`，**不读取任何 jiuwenswarm 用户实例的模型配置**（同一节点可能有多个用户、各自不同模型），也不继承调用方 shell 里的 `API_*` 变量。管理员在该文件直接填 `API_BASE`（vLLM/SGLang 的 OpenAI 兼容入口，如 `http://127.0.0.1:8000/v1`）、`API_KEY`、`MODEL_NAME` 即可；修改后 `module.sh up` 或重启 `agentos-skillscan` 生效。首次 `install` 生成的 `~/.agentos/skillscan/llm_config.yaml` 使用 `${API_BASE:-}` 等占位符，由 `security_skill_scan` 在加载配置时展开，密钥不进入 unit 文件。未配置时服务可以启动，但扫描会失败，`install`/`up` 会打印告警。依赖：`deploy/requirements.txt` 中的 `openjiuwen-security==0.0.3b3`。启停：`bash deploy/skillscan/module.sh up|down|status`，或随 `agentos.sh` 统一编排。
 
 #### whl 包来源
 
