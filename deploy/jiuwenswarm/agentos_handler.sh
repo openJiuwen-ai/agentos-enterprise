@@ -64,6 +64,46 @@ swarm_export_listener_client_auth() {
     esac
 }
 
+swarm_export_auth_service_tls_environment() {
+    # The auth endpoint keeps the same explicit scheme contract as etcd:
+    # HTTP clears all TLS material, HTTPS requires the AgentOS CA and reuses the
+    # internal client identity when it is prepared. Gateway itself remains
+    # fail-closed when material and URL scheme disagree.
+    # DEPLOY_VARS wins because configure.py variables overwrites it with the
+    # endpoint the Gateway actually loads; an exported value that survived from
+    # .env.custom or check_handler could otherwise disagree with the config.
+    local url="${DEPLOY_VARS[AGENTOS_AUTH_SERVICE_URL]:-${AGENTOS_AUTH_SERVICE_URL:-}}"
+    # This is one URL, not a comma-separated list, so the scheme is anchored at
+    # the start; a substring match would read "http://host/?next=https://x" as
+    # a secure endpoint and make Gateway reject its own plaintext URL.
+    case "${url}" in
+        [Hh][Tt][Tt][Pp][Ss]://*)
+            if [ -z "${AGENTOS_CERT_CA:-}" ]; then
+                error "auth service HTTPS requires AGENTOS_CERT_CA"
+                return 1
+            fi
+            if [ -n "${AGENTOS_CERT_INTERNAL_CERT:-}" ] \
+                && [ -z "${AGENTOS_CERT_INTERNAL_KEY:-}" ]; then
+                error "auth service TLS requires AGENTOS_CERT_INTERNAL_KEY with AGENTOS_CERT_INTERNAL_CERT"
+                return 1
+            fi
+            if [ -z "${AGENTOS_CERT_INTERNAL_CERT:-}" ] \
+                && [ -n "${AGENTOS_CERT_INTERNAL_KEY:-}" ]; then
+                error "auth service TLS requires AGENTOS_CERT_INTERNAL_CERT with AGENTOS_CERT_INTERNAL_KEY"
+                return 1
+            fi
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_CA_FILE="${AGENTOS_CERT_CA}"
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_CERT_FILE="${AGENTOS_CERT_INTERNAL_CERT:-}"
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_KEY_FILE="${AGENTOS_CERT_INTERNAL_KEY:-}"
+            ;;
+        *)
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_CA_FILE=""
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_CERT_FILE=""
+            export AGENT_GATEWAY_AUTH_SERVICE_TLS_KEY_FILE=""
+            ;;
+    esac
+}
+
 swarm_export_gateway_tls_environment() {
     # Gateway 19000 uses the public serverAuth certificate. GATEWAY_PORT 19001
     # is not part of the appliance TLS surface. Export the variables even when
@@ -80,15 +120,15 @@ swarm_export_gateway_tls_environment() {
     fi
 
     if swarm_registry_tls_enabled; then
-        if [ -z "${AGENTOS_CERT_COMMON_CERT:-}" ] \
-            || [ -z "${AGENTOS_CERT_COMMON_KEY:-}" ] \
+        if [ -z "${AGENTOS_CERT_INTERNAL_CERT:-}" ] \
+            || [ -z "${AGENTOS_CERT_INTERNAL_KEY:-}" ] \
             || [ -z "${AGENTOS_CERT_CA:-}" ]; then
-            error "Registry TLS requires AGENTOS_CERT_COMMON_CERT/KEY and AGENTOS_CERT_CA"
+            error "Registry TLS requires AGENTOS_CERT_INTERNAL_CERT/KEY and AGENTOS_CERT_CA"
             return 1
         fi
         export AGENT_GATEWAY_REGISTRY_TLS_CA_FILE="${AGENTOS_CERT_CA}"
-        export AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE="${AGENTOS_CERT_COMMON_CERT}"
-        export AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE="${AGENTOS_CERT_COMMON_KEY}"
+        export AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE="${AGENTOS_CERT_INTERNAL_CERT}"
+        export AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE="${AGENTOS_CERT_INTERNAL_KEY}"
     else
         export AGENT_GATEWAY_REGISTRY_TLS_CA_FILE=""
         export AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE=""
@@ -111,9 +151,10 @@ swarm_export_gateway_tls_environment() {
             export AGENT_GATEWAY_ETCD_TLS_KEY_FILE=""
             ;;
     esac
-    # ADX and the auth service remain on their existing transport.  Registry
-    # is mapped above because the appliance registry is mTLS-only once the
-    # common certificate profile is prepared.
+    swarm_export_auth_service_tls_environment || return 1
+    # ADX remains on its existing transport. Registry and auth are mapped only
+    # for their configured secure endpoints; plaintext endpoints deliberately
+    # export empty TLS variables so Gateway does not fail closed on stale data.
 }
 
 swarm_export_environment() {
@@ -123,7 +164,9 @@ swarm_export_environment() {
     export JIUWENSWARM_RUNTIME_PROFILE="${DEPLOY_VARS[RUNTIME_PROFILE]:-agentos}"
     export GATEWAY_HOST="${DEPLOY_VARS[GATEWAY_HOST]}" GATEWAY_PORT="${DEPLOY_VARS[GATEWAY_PORT]}"
     export WEB_HOST="${DEPLOY_VARS[WEB_HOST]}" WEB_PORT="${DEPLOY_VARS[WEB_PORT]}"
-    swarm_export_gateway_tls_environment
+    # Propagate explicitly: the framework's error() exits today, but a TLS
+    # mapping that returns non-zero must never reach the drop-in writer.
+    swarm_export_gateway_tls_environment || return 1
     local executable
     executable=$(command -v "${BUSINESS_PYTHON}") || return
     export PATH="$(dirname "${executable}"):${PATH}"
@@ -161,7 +204,10 @@ swarm_prepare_service_environment() {
                 AGENT_GATEWAY_ETCD_TLS_CA_FILE AGENT_GATEWAY_ETCD_TLS_CERT_FILE \
                 AGENT_GATEWAY_ETCD_TLS_KEY_FILE \
                 AGENT_GATEWAY_REGISTRY_TLS_CA_FILE AGENT_GATEWAY_REGISTRY_TLS_CERT_FILE \
-                AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE; do
+                AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE \
+                AGENT_GATEWAY_AUTH_SERVICE_TLS_CA_FILE \
+                AGENT_GATEWAY_AUTH_SERVICE_TLS_CERT_FILE \
+                AGENT_GATEWAY_AUTH_SERVICE_TLS_KEY_FILE; do
                 value="${!key:-}"
                 value="${value//\\/\\\\}"
                 value="${value//\"/\\\"}"

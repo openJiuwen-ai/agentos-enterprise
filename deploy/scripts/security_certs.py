@@ -65,7 +65,8 @@ REQUIRED_EKU = {
     "common": {"server", "client"},
 }
 # 模块 -> 所需证书档位（可多档）。Execd/Runtime Control 无证书；
-# jiuwenswarm(Gateway) 需要 public 服务端证书 + common 客户端证书；
+# jiuwenswarm(Gateway) 需要 public 服务端证书、common 作为 etcd 客户端身份，
+# 以及 internal 作为 Registry/auth 等 AgentOS 内部服务客户端身份；
 # jiuwenbox 用 common 作为 etcd 客户端；agent-gateway 模块是 A2X Registry，
 # 服务端与 etcd 客户端都用 common。
 PROFILE_BY_MODULE = {
@@ -77,7 +78,7 @@ PROFILE_BY_MODULE = {
     "workspace-storage": ("common",),
     "agent-gateway": ("common",),
     "jiuwenbox": ("common",),
-    "jiuwenswarm": ("public", "common"),
+    "jiuwenswarm": ("public", "common", "internal"),
 }
 _ALLOWED_EC_CURVES = {
     "prime256v1", "secp256r1", "p256",
@@ -895,10 +896,20 @@ def _check_strength(profile: str, info: CertificateInfo, report: Report) -> None
         )
 
 
-def _required_ips(profile: str, node_ip: str, bridge_ip: str) -> set[str]:
+def _required_ips(
+    profile: str,
+    node_ip: str,
+    bridge_ip: str,
+    ingress_vip: str = "",
+) -> set[str]:
+    del bridge_ip
     required = {"127.0.0.1"}
     if node_ip:
         required.add(node_ip)
+    # Gateway 19000 与 Registry 4003 都通过统一入口对外服务；HA 使用独立 VIP
+    # 时，public/common 证书必须覆盖该地址，否则客户端主机名校验会在运行时失败。
+    if ingress_vip and profile in {"public", "common"}:
+        required.add(ingress_vip)
     return required
 
 
@@ -908,6 +919,7 @@ def _check_san(
     node_ip: str,
     bridge_ip: str,
     report: Report,
+    ingress_vip: str = "",
 ) -> None:
     found_ips: set[str] = set()
     found_dns: set[str] = set()
@@ -920,7 +932,7 @@ def _check_san(
         elif kind.lower() == "dns":
             found_dns.add(value.lower())
 
-    required = _required_ips(profile, node_ip, bridge_ip)
+    required = _required_ips(profile, node_ip, bridge_ip, ingress_vip)
     missing = required - found_ips
     if missing:
         report.fail(
@@ -993,6 +1005,7 @@ def _inspect_profile(
     bridge_ip: str,
     report: Report,
     ca: Path,
+    ingress_vip: str = "",
 ) -> ProfileState | None:
     directory = source / profile
     if not _check_directory(directory, f"{profile}:dir", report):
@@ -1038,7 +1051,7 @@ def _inspect_profile(
     _check_validity(info, f"{profile}:validity", report)
     _check_eku(profile, info, report)
     _check_strength(profile, info, report)
-    _check_san(profile, info, node_ip, bridge_ip, report)
+    _check_san(profile, info, node_ip, bridge_ip, report, ingress_vip)
 
     password: str | None = None
     if encrypted:
@@ -1129,6 +1142,37 @@ def _resolve_node_ip(args: argparse.Namespace, report: Report) -> str:
         return ""
 
 
+def _resolve_ingress_vip(args: argparse.Namespace, report: Report) -> str:
+    """Return the unified ingress address used by Gateway and Registry.
+
+    An unset or loopback entry address is a supported single-node setup, so it
+    adds no SAN requirement and emits no diagnostic. Only a configured value
+    that is not a usable IPv4 address fails, matching the IPv4 validation in
+    check-ingress-master.sh.
+    """
+    try:
+        cluster = deploy_config.load_config(Path(args.config))
+    except (OSError, ValueError) as exc:
+        report.fail("ingress-vip", f"cannot read cluster inventory: {exc}")
+        return ""
+
+    value = str(cluster.get("ingress_virtual_ip") or "").strip()
+    if not value:
+        return ""
+    parsed = _parse_ip(value)
+    if parsed is None or parsed.version != 4:
+        report.fail(
+            "ingress-vip",
+            f"invalid ingress_virtual_ip {value!r}; expected an IPv4 address",
+        )
+        return ""
+    # 127.0.0.1 is already required for every profile and 0.0.0.0 is not a
+    # reachable entry address, so neither adds a VIP SAN requirement.
+    if parsed.is_loopback or parsed.is_unspecified:
+        return ""
+    return str(parsed)
+
+
 def _select_profiles(args: argparse.Namespace, report: Report) -> list[str]:
     if args.profiles is not None:
         profiles = []
@@ -1187,6 +1231,12 @@ def _validation(args: argparse.Namespace) -> Validation | None:
     source = source.resolve()
     profiles = _select_profiles(args, report)
     node_ip = _resolve_node_ip(args, report)
+    # Only the profiles serving the unified entry point need the VIP SAN.
+    ingress_vip = (
+        _resolve_ingress_vip(args, report)
+        if {"public", "common"}.intersection(profiles)
+        else ""
+    )
     # 沙箱入口 10.88.0.1:8080 保持 HTTP，internal SAN 不再要求沙箱网桥 IP。
     bridge_ip = ""
 
@@ -1197,7 +1247,9 @@ def _validation(args: argparse.Namespace) -> Validation | None:
     states: list[ProfileState] = []
     if ca is not None:
         for profile in profiles:
-            state = _inspect_profile(source, profile, node_ip, bridge_ip, report, ca)
+            state = _inspect_profile(
+                source, profile, node_ip, bridge_ip, report, ca, ingress_vip
+            )
             if state is not None:
                 states.append(state)
     else:

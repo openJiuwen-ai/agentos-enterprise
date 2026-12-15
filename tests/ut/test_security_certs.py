@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """deploy/scripts/security_certs.py 单元测试。
 
-覆盖请求认证证书的核心契约：布局/权限、有效期、SAN（节点 IP + 沙箱网桥 IP）、
+覆盖请求认证证书的核心契约：布局/权限、有效期、SAN（节点 IP + HA 入口 VIP）、
 EKU、私钥匹配、证书链（含 manager 的 Root -> Region -> leaf 两级链）、加密私钥
 解密与 material.env 分发、check 只读语义、fail-closed 负向。
 
@@ -33,6 +33,7 @@ import config as deploy_config  # noqa: E402
 
 NODE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 10]), "big")))
 BRIDGE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 20]), "big")))
+INGRESS_VIP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 30]), "big")))
 LOOPBACK_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([127, 0, 0, 1]), "big")))
 TRACE_IP_A = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 1]), "big")))
 TRACE_IP_B = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 2]), "big")))
@@ -261,9 +262,12 @@ class CertificateFixture(unittest.TestCase):
         *,
         certificate_path: str | None = None,
         cluster_nodes: list[str] | None = None,
+        ingress_vip: str | None = None,
     ) -> Path:
         certs = _yaml_path(self.source) if certificate_path is None else certificate_path
         nodes = cluster_nodes or [NODE_IP]
+        # An explicit empty string must stay empty so "no VIP configured" is testable.
+        vip = nodes[0] if ingress_vip is None else ingress_vip
         node_lines = "\n".join(f'    - "{node}"' for node in nodes)
         config = self.root / "config.yaml"
         config.write_text(
@@ -274,7 +278,7 @@ class CertificateFixture(unittest.TestCase):
 {node_lines}
   cluster_nodes:
 {node_lines}
-  ingress_virtual_ip: "{nodes[0]}"
+  ingress_virtual_ip: "{vip}"
 security:
   certificate_path: "{certs}"
 """,
@@ -326,6 +330,62 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] internal:chain", result.stdout)
         self.assertIn("[PASS] common:chain", result.stdout)
         self.assertIn("[PASS] internal:decrypt", result.stdout)
+
+    def test_ha_ingress_vip_must_be_covered_by_common_san(self) -> None:
+        self._install_profile("internal")
+        self._install_profile("common")
+        config = self._write_config(ingress_vip=INGRESS_VIP)
+        result = self._check(config)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("common:san", result.stdout)
+        self.assertIn(INGRESS_VIP, result.stdout)
+
+    def test_ha_ingress_vip_in_common_san_passes(self) -> None:
+        self._install_profile("internal")
+        self._install_profile(
+            "common",
+            sans=[
+                "DNS:external",
+                "DNS:host.docker.internal",
+                f"IP:{LOOPBACK_IP}",
+                f"IP:{NODE_IP}",
+                f"IP:{INGRESS_VIP}",
+            ],
+        )
+        config = self._write_config(ingress_vip=INGRESS_VIP)
+        result = self._check(config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[PASS] common:san", result.stdout)
+
+    def test_unset_or_loopback_ingress_vip_adds_no_requirement(self) -> None:
+        # check-ingress-master.sh allows an unset entry address, so it must not
+        # abort the certificate precheck either.
+        self._install_profile("internal")
+        self._install_profile("common")
+        for vip in ("", LOOPBACK_IP):
+            config = self._write_config(ingress_vip=vip)
+            result = self._check(config)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("[PASS] common:san", result.stdout)
+
+    def test_non_ipv4_ingress_vip_fails(self) -> None:
+        self._install_profile("internal")
+        self._install_profile("common")
+        config = self._write_config(ingress_vip="not-an-ip")
+        result = self._check(config)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ingress-vip", result.stdout)
+
+    def test_ingress_vip_unchecked_without_entry_point_profiles(self) -> None:
+        # Only public/common serve the unified entry point; an internal-only
+        # run must not fail on the entry address.
+        self._install_profile("internal")
+        config = self._write_config(ingress_vip="not-an-ip")
+        result = self._run(
+            "check", "--config", config, "--profiles", "internal",
+            "--local-ips", NODE_IP,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_critical_extensions_pass(self) -> None:
         self._install_profile("internal", critical=True)
@@ -498,9 +558,10 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] common:key-match", result.stdout)
         self.assertIn("[PASS] internal:key-match", result.stdout)
 
-    def test_jiuwenswarm_profiles_include_public_and_common(self) -> None:
+    def test_jiuwenswarm_profiles_include_public_common_and_internal(self) -> None:
         self._install_profile("public", eku=("serverAuth",))
         self._install_profile("common")
+        self._install_profile("internal")
         config = self._write_config()
         result = self._run(
             "check", "--config", config, "--modules", "jiuwenswarm",
@@ -509,6 +570,7 @@ class CheckTests(CertificateFixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("[PASS] public:san", result.stdout)
         self.assertIn("[PASS] common:san", result.stdout)
+        self.assertIn("[PASS] internal:san", result.stdout)
 
     def test_agent_gateway_profiles_include_common(self) -> None:
         self._install_profile("common")
@@ -615,9 +677,10 @@ class PrepareTests(CertificateFixture):
         if security_certs._mount_fstype(self.root) not in security_certs._TMPFS_FILESYSTEMS:
             self.skipTest("prepare materialization requires a tmpfs runtime directory")
 
-    def test_prepare_jiuwenswarm_materializes_public_and_common(self) -> None:
+    def test_prepare_jiuwenswarm_materializes_public_common_and_internal(self) -> None:
         self._install_profile("public", eku=("serverAuth",))
         self._install_profile("common")
+        self._install_profile("internal")
         config = self._write_config()
         runtime = self.root / "run" / "certs"
         result = self._run(
@@ -629,8 +692,11 @@ class PrepareTests(CertificateFixture):
         self.assertIn("AGENTOS_CERT_PUBLIC_CERT=", env_text)
         self.assertIn("AGENTOS_CERT_PUBLIC_KEY=", env_text)
         self.assertIn("AGENTOS_CERT_COMMON_CERT=", env_text)
+        self.assertIn("AGENTOS_CERT_INTERNAL_CERT=", env_text)
         self.assertTrue((runtime / "public" / "server.crt").is_file())
         self.assertTrue((runtime / "public" / "server.key").is_file())
+        self.assertTrue((runtime / "internal" / "server.crt").is_file())
+        self.assertTrue((runtime / "internal" / "server.key").is_file())
 
     def test_prepare_materializes_paths_and_is_idempotent(self) -> None:
         self._install_profile("internal")
@@ -911,6 +977,14 @@ class ValidityTests(unittest.TestCase):
         self.assertNotIn(BRIDGE_IP, common)
         self.assertIn(NODE_IP, internal)
         self.assertIn(LOOPBACK_IP, internal)
+
+    def test_required_ips_include_ingress_vip_for_public_and_common(self) -> None:
+        public = security_certs._required_ips("public", NODE_IP, "", INGRESS_VIP)
+        common = security_certs._required_ips("common", NODE_IP, "", INGRESS_VIP)
+        internal = security_certs._required_ips("internal", NODE_IP, "", INGRESS_VIP)
+        self.assertIn(INGRESS_VIP, public)
+        self.assertIn(INGRESS_VIP, common)
+        self.assertNotIn(INGRESS_VIP, internal)
 
 
 class RuntimeDirTests(unittest.TestCase):

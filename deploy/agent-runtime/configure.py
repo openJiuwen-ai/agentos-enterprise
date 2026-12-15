@@ -1406,6 +1406,22 @@ def effective_registry_endpoint(settings):
     return str(endpoint or "").strip()
 
 
+def effective_auth_service_url(settings):
+    """Return the auth endpoint the Gateway actually loads from its rendered config."""
+    config = data_directory(settings) / "config/config.yaml"
+    if config.is_file():
+        try:
+            url = ((((read_yaml(config).get("gateway") or {}).get("agentos") or {})
+                    .get("auth_service_url")))
+        except (OSError, ValueError):
+            url = ""
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    options = settings.get("gateway") or {}
+    url = ((options.get("agentos") or {}).get("auth_service_url"))
+    return str(url or "").strip()
+
+
 def shell_gateway_variables(settings):
     retain_gateway_environment(settings)
     options = settings["gateway"]
@@ -1419,6 +1435,11 @@ def shell_gateway_variables(settings):
               "WEB_HOST": options["web_host"], "WEB_PORT": options["web_port"],
               "WEB_STATIC_HOST": options.get("static_host", options["host"]), "WEB_STATIC_PORT": options["static_port"],
               "ETCD_ENDPOINTS": str(etcd_endpoints),
+              # agentos_handler.sh decides auth TLS from this key, so it must be
+              # overwritten with the endpoint the Gateway actually loads; an
+              # .env.custom or check_handler default that differs from the
+              # rendered config would otherwise clear TLS for an https endpoint.
+              "AGENTOS_AUTH_SERVICE_URL": effective_auth_service_url(settings),
               "APP_ENV_FILE": str(data_directory(settings) / "config/.env")}
     for key, value in values.items():
         print("DEPLOY_VARS[" + shlex.quote(key) + "]=" + shlex.quote(str(value)))
