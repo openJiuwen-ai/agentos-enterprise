@@ -43,12 +43,9 @@ ETCD_ARCHIVE=""
 CREDENTIAL_ROUTER_BASE=""       # credential_router archive 下载基址（configure_* 设置）
 CREDENTIAL_ROUTER_ARCHIVE_ROOT=""  # credential_router archive.tar.gz 解压根目录（pack 取 credential-router*.tar.gz，平台相关）
 
-# CredVault 制品。每次构建都从远端 EulerMaker RPM 仓下载，解包并重打成
-# release tarball 后放入 AgentOS-Server 根目录。
-# CREDSVAULT_BASE 是 EulerMaker 的 Packages 目录，@ARCH@ 在构建时替换为
-# 归一化后的目标架构（x86_64/aarch64）。默认值在 configure_daily /
-# configure_release 中赋值，与其它 *_BASE 的配置方式保持一致。
-CREDSVAULT_BASE=""              # CredVault RPM Packages 索引基址（configure_* 设置）
+# CredVault 制品。每次构建都从 AtomGit Release 固定 tag 直接下载目标架构 RPM，
+# 解包并重打成 release tarball，放入 AgentOS-Server 根目录。
+CREDSVAULT_BASE=""        # CredVault AtomGit release 下载基址（configure_* 设置）
 CREDSVAULT_ARCHIVE=""   # RPM 重打后的 release tarball（pack 使用）
 
 ETCD_ARCHIVE_ROOT=""            # 固定版本 etcd 下载目录（含目标架构压缩包及来源信息）
@@ -123,7 +120,7 @@ configure_daily() {
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
-  CREDSVAULT_BASE="https://eulermaker.openeuler.openatom.cn/api/ems5/repositories/openEuler-24.03-LTS-SP3:epol/openEuler%3A24.03-LTS-SP3/@ARCH@/Packages"
+  CREDSVAULT_BASE="https://atomgit.com/yinxyww/AgentSecurity/releases/download"
 
 }
 
@@ -133,7 +130,7 @@ configure_release() {
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
-  CREDSVAULT_BASE="https://eulermaker.openeuler.openatom.cn/api/ems5/repositories/openEuler-24.03-LTS-SP3:epol/openEuler%3A24.03-LTS-SP3/@ARCH@/Packages"
+  CREDSVAULT_BASE="https://atomgit.com/yinxyww/AgentSecurity/releases/download"
 
 }
 
@@ -529,34 +526,24 @@ credsvault_get_archive() {
 build_credsvault() {
   echo "==> build_credsvault"
 
-  local base index rpm_name rpm
-  local -a found=()
-  base="${CREDSVAULT_BASE//@ARCH@/${ARCH}}"
-  mkdir -p "${DOWNLOAD_DIR}/credsvault"
-  index="${DOWNLOAD_DIR}/credsvault/Packages.index.html"
-  if ! download_file "${base%/}/" "${index}"; then
-    return 1
-  fi
+  # 固定 Release tag 与 RPM 发行后缀。
+  local release_tag="0.1.0-2"
+  local rpm_suffix="oe2403sp4"
+  local rpm_name="credsvault-${release_tag}.${rpm_suffix}.${ARCH}.rpm"
+  local download_url="${CREDSVAULT_BASE%/}/${release_tag}/${rpm_name}"
+  local rpm
 
-  # 从 Packages 索引中取唯一的 credsvault-*.${ARCH}.rpm。
-  mapfile -t found < <(grep -oE "credsvault-[A-Za-z0-9._+-]+\\.${ARCH}\\.rpm" "${index}" | sort -u)
-  if [[ "${#found[@]}" -ne 1 ]]; then
-    echo "error: expected one credsvault-*.${ARCH}.rpm in ${base%/}, found ${#found[@]}" >&2
-    return 1
-  fi
-  rpm_name="${found[0]}"
+  mkdir -p "${DOWNLOAD_DIR}/credsvault"
   rpm="${DOWNLOAD_DIR}/credsvault/${rpm_name}"
-  if ! download_file "${base%/}/${rpm_name}" "${rpm}"; then
-    return 1
-  fi
+  echo "  release: ${release_tag} (${rpm_name})"
+  download_file "${download_url}" "${rpm}" || return 1
 
   # 统一转换成 module.sh 认识的 release tarball，Server 包里不直接放 RPM。
   CREDSVAULT_ARCHIVE="$(credsvault_get_archive "${rpm}" "${ARCH}")" || return 1
-  if ! tar -tzf "${CREDSVAULT_ARCHIVE}" >/dev/null 2>&1; then
+  tar -tzf "${CREDSVAULT_ARCHIVE}" >/dev/null 2>&1 || {
     echo "error: invalid CredVault archive: ${CREDSVAULT_ARCHIVE}" >&2
     return 1
-  fi
-
+  }
   echo "  archive: ${CREDSVAULT_ARCHIVE}"
 }
 
