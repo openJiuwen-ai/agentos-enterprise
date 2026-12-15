@@ -9,7 +9,7 @@
 | 产物 | 说明 |
 |------|------|
 | `AgentOS-Client.tgz` | 客户端 TUI（含全平台 jiuwenswarm_tui，不区分架构；daily/release 同逻辑） |
-| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + openjiuwen-agent-gateway（拆仓后独立 Gateway 包，随 Core 同方式交付）+ agent-dx + a2x_registry wheels + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
+| `AgentOS-Server-${ARCH}.tgz` | 服务端（`deploy/` + jiuwenswarm + openjiuwen-agent-gateway（拆仓后独立 Gateway 包，随 Core 同方式交付）+ agent-dx + a2x_registry wheels + CredVault 离线包 + 沙箱/凭证路由产物 + 对应架构 etcd/etcdctl） |
 | `AgentOS-Buildinfo.tgz` | 各部件构建信息汇总（收集 jiuwenswarm/agent-dx/agent-protocol/credential_router 各 archive 内名字含 buildinfo 关键字的文件，归入 `AgentOS-Buildinfo/` 目录后压缩；保留源文件时间戳，与 AgentOS-Server/Client 同级目录） |
 
 脚本只在 linux 上运行（无交叉编译）。client 包内含 OBS 预编译的全平台 wheel（macosx/win/linux_aarch64/linux_x86_64），server 包仅 linux 平台。
@@ -117,7 +117,7 @@ ARCH=aarch64 ./build-v2.sh --build-type=release --build-target=agentos_b050
 ## 依赖
 
 - 本地目录：`deploy/`（server deploy 来源）
-- 工具：`curl` 或 `wget`、GNU `tar`、`python3`；A4P 依赖聚合使用 Python 3.11+ 和 pip（可用 `A4P_BUILD_PYTHON` 指定解释器）
+- 工具：`curl` 或 `wget`、GNU `tar`、`python3`；A4P 依赖聚合使用 Python 3.11+ 和 pip（可用 `A4P_BUILD_PYTHON` 指定解释器）；CredVault RPM 重打需要 `rpm2cpio` 和 `cpio`
 - 网络：访问 OBS（openjiuwen-ci 和 artifacts.json 中固定的 etcd 来源）
 
 ## 构建流程（main 顺序）
@@ -129,8 +129,9 @@ ARCH=aarch64 ./build-v2.sh --build-type=release --build-target=agentos_b050
 5. `build_conch` — 获取组件 archive；当前步骤不向 Server 包加入 Conch 运行时。
 6. `build_erofs` — 获取独立 EROFS 产物，支持本地 `EROFS_ARCHIVE`。
 7. `build_credential_router` — 获取目标架构 credential-router 制品。
-8. `pack` — 下载指定版本的 Core/Gateway wheel，组装 Client、Server；A4P 依赖放入 Server 的 `wheels/a4p/`。
-9. `collect_buildinfo` — 收集组件与 `build/` 顶层的 buildinfo 文件，生成 `AgentOS-Buildinfo.tgz`。
+8. `build_credsvault` — 获取credvault 产物，rpm包形式，build过程中适配成tar包形式。
+9. `pack` — 下载指定版本的 Core/Gateway wheel，组装 Client、Server；A4P 依赖放入 Server 的 `wheels/a4p/`。
+10. `collect_buildinfo` — 收集组件与 `build/` 顶层的 buildinfo 文件，生成 `AgentOS-Buildinfo.tgz`。
 
 > agent-os 主仓 buildinfo 文件由 CI 流水线单独生成，放 `build/` 目录顶层（不受脚本 `clean` 影响，`clean` 只删 `build/dist/`）。`build-v2.sh` 不生成该文件，仅在 `collect_buildinfo` 阶段模糊匹配 `build/` 下所有含 `buildinfo` 关键字的文件纳入打包。
 

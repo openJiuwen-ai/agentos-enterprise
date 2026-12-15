@@ -43,6 +43,14 @@ ETCD_ARCHIVE=""
 CREDENTIAL_ROUTER_BASE=""       # credential_router archive 下载基址（configure_* 设置）
 CREDENTIAL_ROUTER_ARCHIVE_ROOT=""  # credential_router archive.tar.gz 解压根目录（pack 取 credential-router*.tar.gz，平台相关）
 
+# CredVault 制品。每次构建都从远端 EulerMaker RPM 仓下载，解包并重打成
+# release tarball 后放入 AgentOS-Server 根目录。
+# CREDSVAULT_BASE 是 EulerMaker 的 Packages 目录，@ARCH@ 在构建时替换为
+# 归一化后的目标架构（x86_64/aarch64）。默认值在 configure_daily /
+# configure_release 中赋值，与其它 *_BASE 的配置方式保持一致。
+CREDSVAULT_BASE=""              # CredVault RPM Packages 索引基址（configure_* 设置）
+CREDSVAULT_ARCHIVE=""   # RPM 重打后的 release tarball（pack 使用）
+
 ETCD_ARCHIVE_ROOT=""            # 固定版本 etcd 下载目录（含目标架构压缩包及来源信息）
 ETCD_ARCHIVE=""
 
@@ -115,6 +123,7 @@ configure_daily() {
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
+  CREDSVAULT_BASE="https://eulermaker.openeuler.openatom.cn/api/ems5/repositories/openEuler-24.03-LTS-SP3:epol/openEuler%3A24.03-LTS-SP3/@ARCH@/Packages"
 
 }
 
@@ -124,6 +133,7 @@ configure_release() {
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
+  CREDSVAULT_BASE="https://eulermaker.openeuler.openatom.cn/api/ems5/repositories/openEuler-24.03-LTS-SP3:epol/openEuler%3A24.03-LTS-SP3/@ARCH@/Packages"
 
 }
 
@@ -461,6 +471,95 @@ if sys.version_info < (3, 11):
   done
 }
 
+credsvault_get_archive() {
+  local rpm="$1" arch="$2" tmp version release_dir archive required magic
+  magic="$(head -c 4 "${rpm}" | od -An -tx1 | tr -d ' \n')"
+  [[ "${magic}" == "edabeedb" ]] || { echo "error: invalid RPM (bad magic): ${rpm}" >&2; return 1; }
+  command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1 \
+    || { echo "error: rpm2cpio and cpio are required to repack ${rpm}" >&2; return 1; }
+
+  mkdir -p "${DOWNLOAD_DIR}/credsvault" || return 1
+  tmp="$(mktemp -d "${DOWNLOAD_DIR}/credsvault-rpm.XXXXXX")" || return 1
+  trap 'rm -rf "${tmp}"' RETURN
+
+  # rpm2cpio 在签名 key 未导入时会以非 0 退出，但仍会输出完整 payload；
+  # 因此以 payload 是否可被 cpio 解开为准。
+  rpm2cpio "${rpm}" > "${tmp}/payload.cpio" 2>/dev/null || true
+  if [[ ! -s "${tmp}/payload.cpio" ]] \
+      || ! ( cd "${tmp}" && cpio -idm --quiet < payload.cpio ); then
+    echo "error: failed to extract RPM payload: ${rpm}" >&2
+    return 1
+  fi
+  rm -f "${tmp}/payload.cpio"
+
+  [[ -d "${tmp}/opt/credsvault" ]] || { echo "error: RPM payload has no /opt/credsvault: ${rpm}" >&2; return 1; }
+  version="$(tr -d '[:space:]' < "${tmp}/opt/credsvault/VERSION" 2>/dev/null || true)"
+  case "${version}" in
+    ""|*/*|*..*) echo "error: CredVault RPM has a missing or invalid VERSION: ${rpm}" >&2; return 1 ;;
+  esac
+
+  release_dir="${tmp}/credsvault-${version}"
+  mkdir -p "${release_dir}" || return 1
+  cp -a "${tmp}/opt/credsvault/." "${release_dir}/" \
+    || { echo "error: failed to stage CredVault release from ${rpm}" >&2; return 1; }
+
+  [[ -d "${tmp}/etc/credsvault" ]] || { echo "error: RPM payload has no /etc/credsvault: ${rpm}" >&2; return 1; }
+  mkdir -p "${release_dir}/config" || return 1
+  cp -a "${tmp}/etc/credsvault/." "${release_dir}/config/" \
+    || { echo "error: failed to stage CredVault config templates: ${rpm}" >&2; return 1; }
+  rm -f "${release_dir}/config/systemd/README.md"
+
+  if [[ -f "${tmp}/usr/share/licenses/credsvault/LICENSE" ]]; then
+    cp -a "${tmp}/usr/share/licenses/credsvault/LICENSE" "${release_dir}/LICENSE" \
+      || { echo "error: failed to stage CredVault LICENSE: ${rpm}" >&2; return 1; }
+  fi
+
+  for required in bin/cvstore bin/cvproxyd bin/cvctl lib/sgvaultd.py requirements.lock VERSION \
+                  config/cvstore.sg.template.json config/cvproxyd.deploy.template.json \
+                  config/systemd/cvstore.service.tmpl config/systemd/cvproxyd.service.tmpl; do
+    [[ -e "${release_dir}/${required}" ]] || { echo "error: CredVault RPM is missing ${required}: ${rpm}" >&2; return 1; }
+  done
+
+  archive="${DOWNLOAD_DIR}/credsvault/credsvault-linux-${arch}.tar.gz"
+  tar -czf "${archive}" -C "${tmp}" "credsvault-${version}" \
+    || { echo "error: failed to create ${archive}" >&2; return 1; }
+  printf '%s\n' "${archive}"
+}
+
+build_credsvault() {
+  echo "==> build_credsvault"
+
+  local base index rpm_name rpm
+  local -a found=()
+  base="${CREDSVAULT_BASE//@ARCH@/${ARCH}}"
+  mkdir -p "${DOWNLOAD_DIR}/credsvault"
+  index="${DOWNLOAD_DIR}/credsvault/Packages.index.html"
+  if ! download_file "${base%/}/" "${index}"; then
+    return 1
+  fi
+
+  # 从 Packages 索引中取唯一的 credsvault-*.${ARCH}.rpm。
+  mapfile -t found < <(grep -oE "credsvault-[A-Za-z0-9._+-]+\\.${ARCH}\\.rpm" "${index}" | sort -u)
+  if [[ "${#found[@]}" -ne 1 ]]; then
+    echo "error: expected one credsvault-*.${ARCH}.rpm in ${base%/}, found ${#found[@]}" >&2
+    return 1
+  fi
+  rpm_name="${found[0]}"
+  rpm="${DOWNLOAD_DIR}/credsvault/${rpm_name}"
+  if ! download_file "${base%/}/${rpm_name}" "${rpm}"; then
+    return 1
+  fi
+
+  # 统一转换成 module.sh 认识的 release tarball，Server 包里不直接放 RPM。
+  CREDSVAULT_ARCHIVE="$(credsvault_get_archive "${rpm}" "${ARCH}")" || return 1
+  if ! tar -tzf "${CREDSVAULT_ARCHIVE}" >/dev/null 2>&1; then
+    echo "error: invalid CredVault archive: ${CREDSVAULT_ARCHIVE}" >&2
+    return 1
+  fi
+
+  echo "  archive: ${CREDSVAULT_ARCHIVE}"
+}
+
 pack() {
   echo "==> pack"
   prepare_core_wheel || return 1
@@ -562,6 +661,8 @@ pack() {
     [[ -e "${none_credential_router}" ]] || continue
     cp -p "${none_credential_router}" "${server_staging}/"
   done
+
+  cp -p "${CREDSVAULT_ARCHIVE}" "${server_staging}/"
 
   cp -a "${DEPLOY_DIR}/." "${server_staging}/deploy/"
   [[ -s "${JIUWENSWARM_DEPLOY_DIR:-}/conf/gateway-config.template.yaml" ]] || {
@@ -679,6 +780,7 @@ main() {
   build_conch                          # 下载并解压 OBS archive.tar.gz（conch 沙箱模块 rpm）
   build_erofs                          # 生成独立的 server 包 erofs/<variant>/erofs.ko
   build_credential_router             # 下载并解压 OBS archive.tar.gz（credential-router 平台相关 tar.gz）
+  build_credsvault                    # 校验/下载 CredVault 制品（tarball 或远端 RPM）
   pack                                 # 组装 client/server 两个 tgz 产物
   collect_buildinfo                    # 收集各子模块 buildinfo + agent-os 主仓 buildinfo(CI 生成) 一起打包到 AgentOS-Buildinfo.tgz
   echo "done"

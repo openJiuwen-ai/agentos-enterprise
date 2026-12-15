@@ -8,7 +8,7 @@ set -euo pipefail
 # 支持 openEuler 22.03/24.03 和 Ubuntu 22.04/24.04（x86_64 / aarch64）
 # 安装内容:
 #   1. 系统包: python3.11、iproute/iproute2 (ip)、iptables、curl、fuse3、bwrap、jq、
-#              kmod、containernetworking-plugins、procps、
+#              kmod、containernetworking-plugins、procps、rpm2cpio/cpio、
 #              NFS (openEuler: nfs-utils / Ubuntu: nfs-kernel-server)、autofs
 #   2. Conch 依赖（默认保留安装；可用 --skip-conch-deps 跳过）
 #   3. MooseFS: moosefs-master、moosefs-chunkserver、moosefs-client
@@ -176,6 +176,8 @@ install_system_openeuler() {
         "jq"
         "kmod"
         "containernetworking-plugins"
+        "rpm"
+        "cpio"
         "nfs-utils"
         "rpcbind"
         "autofs"
@@ -193,7 +195,7 @@ install_system_openeuler() {
     dnf install -y --disablerepo=moosefs "${pkgs[@]}" || {
         # bubblewrap 可能在某些 openEuler 版本中叫 bwrap
         warning "dnf install failed, trying with bwrap instead of bubblewrap"
-        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute" "bwrap" "jq" "kmod" "containernetworking-plugins" "nfs-utils" "rpcbind" "autofs" "acl")
+        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute" "bwrap" "jq" "kmod" "containernetworking-plugins" "rpm" "cpio" "nfs-utils" "rpcbind" "autofs" "acl")
         dnf install -y --disablerepo=moosefs "${pkgs[@]}" || error "Failed to install system packages via dnf"
     }
 
@@ -279,6 +281,8 @@ install_system_ubuntu() {
         "kmod"
         "containernetworking-plugins"
         "procps"
+        "rpm2cpio"
+        "cpio"
         "nfs-kernel-server"
         "nfs-common"
         "rpcbind"
@@ -293,7 +297,7 @@ install_system_ubuntu() {
     apt-get install -y "${pkgs[@]}" || {
         # bubblewrap 可能在某些 Ubuntu 版本中叫 bwrap
         warning "apt install failed, trying with bwrap instead of bubblewrap"
-        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute2" "bwrap" "jq" "gpg" "kmod" "containernetworking-plugins" "procps" "nfs-kernel-server" "nfs-common" "rpcbind" "autofs" "acl")
+        pkgs=("iptables" "ipset" "curl" "fuse3" "iproute2" "bwrap" "jq" "gpg" "kmod" "containernetworking-plugins" "procps" "rpm2cpio" "cpio" "nfs-kernel-server" "nfs-common" "rpcbind" "autofs" "acl")
         apt-get install -y "${pkgs[@]}" || error "Failed to install system packages via apt"
     }
 

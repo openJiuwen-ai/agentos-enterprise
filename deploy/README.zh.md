@@ -15,6 +15,7 @@ Python Gateway + Supervisor AgentServer + gVisor（runsc）工具沙箱接线、
 | `workspace-storage` | workspace 存储（autofs-nfs 兼容/回退后端，需显式选择） | NFS + autofs 共享挂载 + 每节点 agentos-workspace 服务（HTTP API / watchdog / autofs 缓存） |
 | `afs` | workspace 存储（默认后端） | Agent DX AFS 集群（afs-meta + afs-node，systemd 托管；二进制随 `--with-afs` ADX release 分发） |
 | `agent-runtime` | Agent 分布式运行时（具体选型: Agent DX 集群） | adxctl 安装/启停（systemd 托管；install 支持 adx-release 本地目录兜底） |
+| `credsvault` | 凭证隔离代理 | `cvstore` + `cvproxyd`；使用 AgentOS Python（不创建 venv）、SG/etcd 后端、MITM CA 和节点身份；提供 bwrap/gVisor 的 80/443 透明捕获 |
 | `agent-gateway` | A2X 注册中心 | a2x-registry 后端（sqlite 存储），优先 systemd 托管，抢占 ingress VIP 的节点启动 |
 | `jiuwenswarm` | Python Gateway 与应用配置 | Gateway 代码来自独立 openjiuwen-agent-gateway wheel，随本模块 `--no-deps` 安装；静态 Web 默认不启动 |
 | `skillscan` | 技能/包安全扫描 REST 服务 | `security_skill_scan`（由 `openjiuwen-security` 提供，systemd/nohup 双模式） |
@@ -42,6 +43,11 @@ deploy/
 │   ├── module.sh             # agent-runtime 钩子函数
 │   ├── agent_runtime_deploy.sh         # agent-runtime 部署脚本（Agent DX 安装/启停）
 │   └── adx-release/          # （可选）ADX 发布包目录，install 兜底安装源
+├── credsvault/
+│   ├── module.sh             # CredVault 安装/启停/状态/卸载钩子
+│   ├── configure.py          # 配置生成辅助（sandbox 网段、capture skip 合并）
+│   └── README.zh.md          # CredVault 模块说明（包结构、服务、部署配置）
+│   # systemd unit 模板随 CredVault release 包交付（config/systemd/*.service.tmpl）
 ├── afs/
 │   ├── module.sh             # afs 钩子（up/down/install/uninstall/status；install 校验 release 包 with_afs 并补装二进制；migrate 为 no-op）
 │   ├── afs_deploy.sh         # AFS 部署脚本（install/up/down/restart/uninstall/status/clean/user-init/user-delete）
@@ -71,8 +77,8 @@ deploy/
 核心机制：**模块注册 + 钩子函数 + 调度引擎**。
 
 1. **模块注册**：`agentos.sh` 按存储后端（`AGENTOS_STORAGE_BACKEND`，默认 `afs`）动态选择模块数组及其部署顺序：
-   - `afs`（默认）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan")`
-   - `autofs-nfs`（显式回退）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan")`（`workspace-storage` 顶替 `afs`；两后端互斥，切换流程见下文「afs」）
+   - `afs`（默认）：`MODULES=("etcd" "afs" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan" "credsvault")`
+   - `autofs-nfs`（显式回退）：`MODULES=("etcd" "workspace-storage" "jiuwenbox" "agent-runtime" "redis" "agent-gateway" "jiuwenswarm" "skillscan" "credsvault")`（`workspace-storage` 顶替 `afs`；两后端互斥，切换流程见下文「afs」）
    其中 `etcd`、`redis` 为**仅安装型模块**（`INSTALL_ONLY_MODULES`）：只参与 `install`/`uninstall`，`up`/`down`/`restart`/`status` 不调度（服务生命周期由 `etcd.sh` / `redis.sh` 的 `init`/`deinit` 管理）。
 2. **钩子约定**：每个模块在 `deploy/<module>/module.sh` 中实现 5 个钩子函数：
    - `<module>_up` — 启动/部署
