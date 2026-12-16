@@ -800,8 +800,8 @@ def _required_ips(
     required = {"127.0.0.1"}
     if node_ip:
         required.add(node_ip)
-    # Gateway 19000 与 Registry 4003 都通过统一入口对外服务；HA 使用独立 VIP
-    # 时，public/common 证书必须覆盖该地址，否则客户端主机名校验会在运行时失败。
+    # 仅 Master（含备用）承载统一入口；由 _validation 按节点角色决定是否
+    # 传入 ingress_vip，Worker 不要求 VIP SAN。
     if ingress_vip and profile in {"public", "common"}:
         required.add(ingress_vip)
     return required
@@ -1014,13 +1014,16 @@ def _resolve_node_ip(args: argparse.Namespace, report: Report) -> str:
         return ""
 
 
-def _resolve_ingress_vip(args: argparse.Namespace, report: Report) -> str:
-    """Return the unified ingress address used by Gateway and Registry.
+def _resolve_ingress_vip(
+    args: argparse.Namespace, report: Report, node_ip: str = ""
+) -> str:
+    """Return the unified ingress address required for this node's certs.
 
-    An unset or loopback entry address is a supported single-node setup, so it
-    adds no SAN requirement and emits no diagnostic. Only a configured value
-    that is not a usable IPv4 address fails, matching the IPv4 validation in
-    check-ingress-master.sh.
+    Platform only signs the ingress VIP into Master (including standby)
+    certificates; Workers do not serve the entry point, so they do not require
+    the VIP SAN. An unset or loopback entry address is a supported single-node
+    setup and adds no requirement. Only a configured value that is not a usable
+    IPv4 address fails, matching the IPv4 validation in check-ingress-master.sh.
     """
     try:
         cluster = deploy_config.load_config(Path(args.config))
@@ -1041,6 +1044,15 @@ def _resolve_ingress_vip(args: argparse.Namespace, report: Report) -> str:
     # 127.0.0.1 is already required for every profile and 0.0.0.0 is not a
     # reachable entry address, so neither adds a VIP SAN requirement.
     if parsed.is_loopback or parsed.is_unspecified:
+        return ""
+    if not node_ip:
+        return ""
+    try:
+        is_master = deploy_config.is_master_node(node_ip, cluster)
+    except (ValueError, KeyError) as exc:
+        report.fail("node-role", f"cannot determine node role for {node_ip}: {exc}")
+        return ""
+    if not is_master:
         return ""
     return str(parsed)
 
@@ -1103,9 +1115,9 @@ def _validation(args: argparse.Namespace) -> Validation | None:
     source = source.resolve()
     profiles = _select_profiles(args, report)
     node_ip = _resolve_node_ip(args, report)
-    # Only the profiles serving the unified entry point need the VIP SAN.
+    # Only Master nodes serving the unified entry point need the VIP SAN.
     ingress_vip = (
-        _resolve_ingress_vip(args, report)
+        _resolve_ingress_vip(args, report, node_ip)
         if {"public", "common"}.intersection(profiles)
         else ""
     )
