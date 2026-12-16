@@ -54,6 +54,24 @@ def test_certificate_consumers_include_registry_and_gateway_instances():
     assert 'jiuwenswarm-*' in body
 
 
+def test_certificate_prepare_units_discover_gateway_instances(tmp_path):
+    (tmp_path / 'jiuwenswarm-gateway.service').write_text('', encoding='utf-8')
+    (tmp_path / 'jiuwenswarm-gateway@team-a.service').write_text('', encoding='utf-8')
+    (tmp_path / 'jiuwenswarm-gateway-team-b.service').write_text('', encoding='utf-8')
+    body = function('_security_cert_prepare_units')
+    script = f'''set -euo pipefail
+{body}
+_security_cert_prepare_units {tmp_path.as_posix()}
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    units = result.stdout.split()
+    assert 'jiuwenswarm-gateway' in units
+    assert 'jiuwenswarm-gateway@team-a' in units
+    assert 'jiuwenswarm-gateway-team-b' in units
+    assert units.count('jiuwenswarm-gateway') == 1
+
+
 def test_running_named_gateway_instance_blocks_certificate_cleanup():
     script = '''
 systemctl() {

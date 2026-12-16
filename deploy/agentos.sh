@@ -260,14 +260,37 @@ _security_cert_helper() {
     python3 -B "${SCRIPT_DIR}/scripts/security_certs.py" "${cmd}" "$@"
 }
 
-# 开机 systemd 准备：agentos-certs-prepare.service + ADX unit drop-in。
-# 依赖 Platform 的稳定产物 platform-security-materialize.service；ADX 内部
-# unit 的变化只在本仓维护，Platform 不需要感知。
+# 开机 systemd 准备：agentos-certs-prepare.service + AgentOS unit drop-in。
+# 依赖 Platform 的稳定产物 platform-security-materialize.service；AgentOS
+# 内部 unit 的变化只在本仓维护，Platform 不需要感知。
+#
+# 所有会在开机时消费 /run/agentos/certs（或需确保证书已就绪）的 AgentOS unit：
+_security_cert_prepare_units() {
+    local unit_dir="${1:-/etc/systemd/system}"
+    local unit_file unit_name
+    printf '%s\n' \
+        agentos-etcd agentos-redis \
+        agentos-adx agentos-adx-node agentos-adx-ingress agentos-sandboxd \
+        agentos-afs-meta agentos-afs-node agentos-workspace \
+        agent-registry jiuwenbox \
+        agentos-skillscan cvstore cvproxyd
+    # jiuwenswarm gateway 的 unit 名由外部包/实例名决定，可能带实例后缀；
+    # 默认名保留兜底，同时枚举已存在的 jiuwenswarm-gateway*.service。
+    printf '%s\n' jiuwenswarm-gateway
+    for unit_file in "${unit_dir}"/jiuwenswarm-gateway*.service; do
+        [ -f "${unit_file}" ] || continue
+        unit_name=$(basename "${unit_file}" .service)
+        [ "${unit_name}" = "jiuwenswarm-gateway" ] && continue
+        printf '%s\n' "${unit_name}"
+    done
+}
+
 _install_security_prepare_unit() {
     local config cert_path deploy_dir unit_dir unit dropin
     local prepare_script="/usr/local/libexec/agentos-certs-prepare.sh"
     local prepare_tmp="${prepare_script}.tmp"
     local node_arg=""
+    local cert_units before_units=""
     config=$(_security_config_path) || return 0
     cert_path=$(_security_certificate_path "${config}") || return 0
     [ -z "${cert_path}" ] && return 0
@@ -277,6 +300,10 @@ _install_security_prepare_unit() {
     unit_dir="/etc/systemd/system"
     [ -d "${unit_dir}" ] || return 0
     [ -n "${BIND_IP}" ] && node_arg="--node-ip ${BIND_IP}"
+    cert_units=$(_security_cert_prepare_units "${unit_dir}" | tr '\n' ' ')
+    for unit in ${cert_units}; do
+        before_units="${before_units:+${before_units} }${unit}.service"
+    done
     install -d -m 0755 /usr/local/libexec
     cat > "${prepare_tmp}" <<EOF
 #!/bin/bash
@@ -303,7 +330,7 @@ EOF
 Description=AgentOS certificate prepare (platform /run material)
 Requires=platform-security-materialize.service
 After=platform-security-materialize.service
-Before=agentos-etcd.service agentos-redis.service agentos-adx.service agentos-adx-node.service agentos-adx-ingress.service
+Before=${before_units}
 
 [Service]
 Type=oneshot
@@ -314,7 +341,7 @@ ExecStart=${prepare_script}
 [Install]
 WantedBy=multi-user.target
 EOF
-    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+    for unit in ${cert_units}; do
         dropin="${unit_dir}/${unit}.service.d"
         mkdir -p "${dropin}"
         cat > "${dropin}/10-certs-prepare.conf" <<EOF
@@ -337,7 +364,7 @@ _remove_security_prepare_unit() {
     local unit dropin any=0
     [ -e "${unit_file}" ] && any=1
     [ -e "${prepare_script}" ] && any=1
-    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+    for unit in $(_security_cert_prepare_units "${unit_dir}"); do
         [ -e "${unit_dir}/${unit}.service.d/10-certs-prepare.conf" ] && any=1
     done
     [ "${any}" -eq 0 ] && return 0
@@ -345,7 +372,7 @@ _remove_security_prepare_unit() {
         systemctl disable --now agentos-certs-prepare.service >/dev/null 2>&1 || true
     fi
     rm -f "${unit_file}" "${prepare_script}"
-    for unit in agentos-etcd agentos-redis agentos-adx agentos-adx-node agentos-adx-ingress; do
+    for unit in $(_security_cert_prepare_units "${unit_dir}"); do
         dropin="${unit_dir}/${unit}.service.d"
         rm -f "${dropin}/10-certs-prepare.conf"
         rmdir "${dropin}" 2>/dev/null || true
@@ -1016,6 +1043,9 @@ deploy_up() {
     _reset_failed_cert_consumers
     info "Modules: $(modules_for_hook up)"
     run_hooks up
+    # 外部包可能在 up 阶段才生成带实例后缀的 jiuwenswarm gateway unit；
+    # 重新生成 cert-prepare 的 Before= 与 drop-in，保证下次开机排序生效。
+    _install_security_prepare_unit
     _print_summary up
 }
 
