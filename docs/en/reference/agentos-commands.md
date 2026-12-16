@@ -39,6 +39,7 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--ip IP` | Local non-loopback node IPv4 address for role selection and node configuration; listener and advertise addresses still follow their component settings. When `cluster.cluster_nodes` is configured, it must belong to that list. Otherwise it must be locally owned and non-unspecified. May be placed before or after the command |
+| `--etcd-inherit-node IP` | Supported by `init` only. On a multi-node upgrade or scale-out, specifies the node IP that holds the old etcd data (must be in `etcd_nodes`); pass the same value on every etcd node. When omitted, the previous behaviour is unchanged: nodes with a data directory recover with `existing`, and empty nodes bootstrap with `new` |
 | `-h`, `--help` | Show help |
 
 `cluster.cluster_nodes` is optional, but an AFS deployment requires a non-empty list of unique concrete non-loopback IPv4 addresses, and the local IP must belong to it; `--ip` cannot replace this field. When it is omitted and `--ip` is unset, query IPv4 routes to `master_nodes` followed by `etcd_nodes` and select the first locally owned, non-loopback, non-unspecified `src` address. These control-node lists provide route destinations; a worker's source address need not appear in them. If no suitable route source exists, check the peer routes or specify `--ip`. With `cluster_nodes` configured, automatic selection remains restricted to the intersection of that list and local interface addresses.

@@ -479,17 +479,20 @@ ELF 架构与实际版本，然后切换 `/opt/agentos/etcd/current` 到不可�
 | `down` | 停止并删除 unit（保留 `/var/lib/agentos/etcd` 数据） |
 | `status` | 报告 `agentos-etcd.service` 的 systemd 状态 + client 端口连通性（非 etcd 节点显示 N/A） |
 | `check` | 探测 etcd 集群是否可达（TCP 连通任一 etcd_node 的 client port 即通过） |
-| `clean` | 清理 etcd 数据目录（交互确认，`-y/--yes` 跳过） |
+| `clean` | 清理 etcd 数据目录（交互确认，`-y/--yes` 跳过）；仅用于显式重置、数据损坏修复或全新 bootstrap，拓扑增减节点保留数据请用 `--etcd-inherit-node` |
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `YR_ETCD_CLIENT_PORT` | etcd client 端口 | `32379` |
 | `YR_HEALTH_CHECK_RETRIES` | up 健康检查重试次数 | `30` |
+| `ETCD_JOIN_WAIT_SECONDS` | 非继承节点等待发现集群的秒数 | `300` |
+| `ETCD_JOIN_RETRY_SECONDS` | 等待/加入重试间隔（秒） | `3` |
+| `ETCD_INHERIT_WAIT_SECONDS` | 继承节点自举前发现窗口（秒） | `10` |
 
 etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/deploy/config.yaml`（由 `scripts/config.py` 解析）。
 
-- `init` 委托 `etcd.sh up`，保留已有数据（有数据用 existing 状态恢复，无数据全新 bootstrap）
-- `down` 保留数据，便于 `restart`；彻底清数据用独立 `./etcd.sh clean`
+- `init` 委托 `etcd.sh up`，保留已有数据（有数据用 existing 状态恢复；空数据在不传 `--etcd-inherit-node` 时全新 bootstrap）
+- `down` 保留数据，便于 `restart`；`./etcd.sh clean` 仅用于显式重置、数据损坏修复或全新 bootstrap，**不要**为拓扑增减节点而清数据（保留数据增减节点用 `--etcd-inherit-node`）
 - `up` 前置检查 etcd 可达性（`etcd.sh check`），不可达则报错引导先 `init`
 - **TLS**：`security.certificate_path` 非空时，`etcd.sh up` 使用 Platform 的 common 证书/私钥/CA 启动
   `https://` client/peer URL，并启用 `client-cert-auth` / `peer-client-cert-auth`；`check`/`status`
@@ -504,6 +507,40 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
   `JIUWENBOX_ETCD_TLS_CA/CERT/KEY`；部署脚本在三者都为空时，按 etcd 的方式从已导出的
   `AGENTOS_CERT_*` 或 `material.env` 填入 common 客户端证书。`agent-gateway` 的
   agent-registry 在 Registry TLS 打开时映射 `A2X_REGISTRY_ETCD_TLS_*` 并使用 `https://`。
+
+##### 升级/扩容与数据继承
+
+升级或扩容（`etcd_nodes` 追加节点）时，可显式指定唯一的**数据继承节点**，由它把新节点加入现有集群并保留数据：
+
+```bash
+./agentos.sh init --etcd-inherit-node <IP>   # 等价于 ./etcd.sh up --etcd-inherit-node <IP>
+./agentos.sh init --etcd-inherit-node=<IP>   # 也支持等号形式
+```
+
+- `<IP>` 必须是当前 `config.yaml` 的 `cluster.etcd_nodes` 成员；脚本按其在列表中的下标推导成员名 `etcd0/etcd1/...`。
+- 仅当传入该参数时才启用发现/加入逻辑；未传时完全保持原有行为（有 `member/` 用 existing，空数据用 new），**不会**自动继承数据。
+- 单节点部署无需指定：唯一 etcd 节点天然是数据节点。
+
+多节点行为：
+
+- 有数据的节点仍按 WAL 以 existing 恢复，不做发现/加入。
+- 空数据节点先通过其他 etcd 节点的 peer `/members` 发现已有集群；已在成员表则直接 existing 加入，不在则自动 `member add` 后 existing 加入。
+- 只有继承节点在完全发现不到集群时才允许 new 自举；其他空节点等待继承节点，超时报错，不会自举空集群。
+- 全新部署（所有节点都无数据）即使传了参数也能正常拉起：继承节点 new 自举后集群尚未形成 quorum，peer `/version` 返回 `etcdcluster=not_decided`，此时其余空节点会同样按 new 完成同一次 bootstrap（成员 ID 由 `initial-cluster` 确定性生成），而不是用 existing 加入——etcd 会以 `incompatible with current running cluster` 拒绝尚未形成集群的 existing 加入。
+
+启动顺序与拓扑约束：
+
+- 升级/扩容时先启动全部旧 etcd 节点，再启动新增节点。
+- 扩容新增节点只能追加在 `etcd_nodes` 末尾，保持旧节点顺序、成员名、IP、端口不变；改变顺序/名字会被成员表校验拒绝。
+- 所有参与本次部署的 etcd 节点必须传同一个 `--etcd-inherit-node` 值，尤其新增空节点；遗漏的节点会按旧逻辑自举新集群，属于**错误用法**。
+
+失败处理：
+
+- `member add` 依赖与所有 voting member 连通（`--strict-reconfig-check=true`）；旧节点未全部启动会重试并最终报错，先启动全部旧 etcd 成员再重试。
+- 多个 peer 返回不同 cluster-id、同名成员 peer URL 不一致、同名成员已有 client URL 但本机无数据时，`up` 会 fail-closed 拒绝启动。
+- 加入后 `up` 会校验本机 peer `/members` 的 cluster-id、成员和 peer URL；失败时查看 `journalctl -u agentos-etcd`。
+
+不在自动范围（需 etcd 快照恢复或手工 `etcdctl member remove/add`）：所有 etcd 数据目录都丢失、旧继承节点被移出新 `etcd_nodes`、成员记录残留但数据丢失。
 
 #### redis（外置）
 

@@ -630,6 +630,8 @@ run_restart_preflight_hooks() {
 # ===== 参数解析 =====
 CMD=""
 EXTRA_ARGS=()
+# 仅 init 使用的 etcd 数据继承节点，原样透传给 etcd.sh up --etcd-inherit-node
+ETCD_INHERIT_NODE=""
 
 # 只有第一个命令位置识别命令；create-user 的用户名等位置参数不能再被当作命令
 # （例如 `create-user check` 必须保留 check 作为用户名）。
@@ -662,6 +664,32 @@ parse_args() {
                 BIND_IP="${args[$((i+1))]}"
                 export BIND_IP
                 i=$((i+2))
+                ;;
+            --etcd-inherit-node=*)
+                if [ -n "${ETCD_INHERIT_NODE}" ]; then
+                    error "--etcd-inherit-node specified more than once (usage: ./agentos.sh init --etcd-inherit-node <IP>)"
+                fi
+                ETCD_INHERIT_NODE="${args[$i]#*=}"
+                if [ -z "${ETCD_INHERIT_NODE}" ]; then
+                    error "--etcd-inherit-node requires a value (usage: ./agentos.sh init --etcd-inherit-node <IP>)"
+                fi
+                i=$((i+1))
+                ;;
+            --etcd-inherit-node)
+                if [ $((i+1)) -ge ${#args[@]} ]; then
+                    error "--etcd-inherit-node requires a value (usage: ./agentos.sh init --etcd-inherit-node <IP>)"
+                fi
+                if [ -n "${ETCD_INHERIT_NODE}" ]; then
+                    error "--etcd-inherit-node specified more than once (usage: ./agentos.sh init --etcd-inherit-node <IP>)"
+                fi
+                ETCD_INHERIT_NODE="${args[$((i+1))]}"
+                if [ -z "${ETCD_INHERIT_NODE}" ]; then
+                    error "--etcd-inherit-node requires a value (usage: ./agentos.sh init --etcd-inherit-node <IP>)"
+                fi
+                i=$((i+2))
+                ;;
+            --etcd-inherit*)
+                error "Unrecognized etcd inheritance option: ${args[$i]} (expected --etcd-inherit-node <IP>)"
                 ;;
             -h|--help)
                 print_help
@@ -995,14 +1023,19 @@ deploy_up() {
 # etcd / redis 是全集群前置依赖，作为一次性 bootstrap 步骤独立于日常 up/down。
 # 可在所有节点统一执行：etcd 仅 etcd_nodes 节点、redis 仅 master 节点实际启动，其余为 no-op。
 # 保留已有数据实现平滑升级：etcd 按数据目录自动选 existing/new；redis 保留 AOF 数据与口令。
-# 如需彻底清理数据（拓扑变更等），请显式执行 ./etcd.sh clean 或 ./redis.sh clean。
+# 拓扑变更/全集群重建需保留数据时，用 init --etcd-inherit-node <IP>（所有 etcd 节点传同一个值）；
+# clean 仅用于显式重置、数据损坏修复或全新 bootstrap。
 deploy_init() {
     echo ""
     info "Initializing etcd + redis (bootstrap)"
     _prepare_node_config
     _prepare_security_certs
     [ -r "${ETCD_SH}" ] || error "etcd script not found or not readable: ${ETCD_SH}"
-    bash "${ETCD_SH}" up || error "etcd init failed"
+    local -a etcd_args=()
+    if [ -n "${ETCD_INHERIT_NODE}" ]; then
+        etcd_args+=(--etcd-inherit-node "${ETCD_INHERIT_NODE}")
+    fi
+    bash "${ETCD_SH}" up ${etcd_args[@]+"${etcd_args[@]}"} || error "etcd init failed"
     [ -r "${REDIS_SH}" ] || error "redis script not found or not readable: ${REDIS_SH}"
     bash "${REDIS_SH}" up || error "redis init failed"
     success "etcd + redis init completed"
@@ -1473,12 +1506,17 @@ Options:
                    指定后所有子组件（agent-runtime/moosefs/conch/jiuwenbox/gateway/jiuwenswarm/etcd）
                    的 local-ip 探测统一使用该 IP，避免自动探测不准导致 down/up 的 IP 对不上。
                    不指定时统一选址；缺少 cluster_nodes 时使用到 master/etcd 的路由源 IP。
+  --etcd-inherit-node IP
+                   仅 init 使用：指定 etcd 数据继承节点，值必须属于 config.yaml 的 etcd_nodes。
+                   全集群重建/拓扑变更时所有 etcd 节点传同一个值，空数据节点从其集群加入；
+                   未指定则不继承（空数据节点仍按 new 自举）；单 etcd 节点无需指定。
   -h, --help      显示帮助信息
 
 etcd / redis 数据清理（独立操作，需交互确认；-y 跳过确认）:
   ./etcd.sh clean    彻底删除 /var/lib/agentos/etcd 数据
   ./redis.sh clean   彻底删除 /var/lib/agentos/redis 数据
-  适用场景: 拓扑变更（增减节点）、数据损坏修复、全新 re-bootstrap
+  适用场景: 显式重置、数据损坏修复、全新 re-bootstrap
+  拓扑变更需保留数据时用 ./agentos.sh init --etcd-inherit-node <IP>
 
 Config:
   security    deploy/config.yaml 的 security.certificate_path 是请求认证（严格模式）
@@ -1547,6 +1585,9 @@ Examples:
   # 2. bootstrap etcd + redis（非对应角色节点自动跳过）
   ./agentos.sh init
 
+  # 2.1 拓扑变更/全集群重建时保留 etcd 数据（所有 etcd 节点传同一个继承节点）
+  ./agentos.sh init --etcd-inherit-node 192.168.1.10
+
   # 3. 部署全部应用组件（自动前置检查 etcd / redis 可达）
   ./agentos.sh up
 
@@ -1606,7 +1647,8 @@ Examples:
   - 直接修改持久配置也受支持；两份配置均已修改且不一致时，须先统一，服务不会先行启停
   - up/restart 不安装 whl 包，请先执行 install
   - up 前需先执行 init：etcd / redis 作为一次性 bootstrap 独立于 up/down（up 会前置检查可达性）
-  - init 保留已有 etcd / redis 数据实现平滑升级（etcd 自动选择 new/existing 状态）
+  - init 保留已有 etcd / redis 数据实现平滑升级（etcd 自动选择 new/existing 状态）；
+    拓扑变更要保留数据时用 --etcd-inherit-node（所有 etcd 节点传同一个值）
   - down 不停 etcd / redis，两者作为持久基础设施；拆除用 deinit（保留数据），彻底清数据用 ./etcd.sh clean / ./redis.sh clean
   - init/deinit 委托 deploy/etcd.sh 与 deploy/redis.sh，各自逻辑只在一处维护
   - gateway 依赖 jiuwenswarm 部署后产生的 FUNCTION_ID/FRONTEND_PORT，同一进程内自动传递
@@ -1620,6 +1662,9 @@ main() {
         print_help
     fi
     parse_args "$@"
+    if [ -n "${ETCD_INHERIT_NODE}" ] && [ "${CMD}" != "init" ]; then
+        error "--etcd-inherit-node is only supported by 'init'"
+    fi
     case "${CMD}" in
         init|up|restart) ;; # Reconcile the inventory before validating --ip.
         check) if [ -n "${BIND_IP}" ]; then _validate_check_bind_ip; fi ;;

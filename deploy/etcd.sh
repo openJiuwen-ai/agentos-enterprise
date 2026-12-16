@@ -11,7 +11,7 @@ set -euo >/dev/null 2>&1
 #   - 优先使用发布包安装的独立 etcd；兼容已有部署的 yr 包路径
 #
 # 用法:
-#   ./etcd.sh up      # 生成并启动 etcd unit（非 etcd 节点跳过）
+#   ./etcd.sh up [--etcd-inherit-node <IP>]   # 生成并启动 etcd unit（非 etcd 节点跳过；可指定数据继承节点）
 #   ./etcd.sh down    # 停止并删除 etcd unit（保留 /var/lib/agentos/etcd 数据）
 #   ./etcd.sh check   # 探测 etcd 集群是否可达（供 agentos.sh up 前置检查）
 #   ./etcd.sh clean   # 清理 etcd 数据（危险操作，需交互确认）
@@ -58,6 +58,25 @@ AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE="${AGENT_RUNTIME_ETCD_DATA_DIR}/agentos-peer
 ETCD_PEER_SCHEME_RECORD=0
 YR_ETCD_CLIENT_PORT="${YR_ETCD_CLIENT_PORT:-32379}"
 YR_HEALTH_CHECK_RETRIES="${YR_HEALTH_CHECK_RETRIES:-30}"
+
+# ===== etcd 数据继承 =====
+# 全集群 uninstall 后重新部署时，老数据节点按旧 WAL 恢复；新增空节点若仍用 state=new
+# 会自举出另一个空集群（cluster-id 不同，互不合并），表现为 etcd 数据丢失。
+# --etcd-inherit-node 指定“数据继承节点”：空数据节点从该节点所在集群加入（state=existing），
+# 而不是新建集群。未指定时保持原有行为（有 member/ 用 existing，空数据用 new）。
+ETCD_INHERIT_NODE=""
+ETCD_STARTUP_STATE_OVERRIDE=""
+ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE=""
+ETCD_STARTUP_JOINED=0
+ETCD_EXPECTED_CLUSTER_ID=""
+ETCD_DISCOVERED_CLUSTER_ID=""
+ETCD_DISCOVERED_MEMBERS_FILE=""
+# 发现阶段第一个成功响应 /members 的 peer IP；用于探测该集群是否已经形成
+# （peer /version 的 etcdcluster 是否已决定）。
+ETCD_DISCOVERED_PEER=""
+ETCD_JOIN_WAIT_SECONDS="${ETCD_JOIN_WAIT_SECONDS:-300}"
+ETCD_JOIN_RETRY_SECONDS="${ETCD_JOIN_RETRY_SECONDS:-3}"
+ETCD_INHERIT_WAIT_SECONDS="${ETCD_INHERIT_WAIT_SECONDS:-10}"
 
 # ===== 日志函数 =====
 info()    { echo -e "\033[36m=== $@ ===\033[0m"; }
@@ -271,6 +290,576 @@ _yr_etcdctl_path() {
     return 1
 }
 
+# ===== up 参数与数据继承/加入发现 =====
+_etcd_up_usage() {
+    cat << EOF
+Usage: ./$(basename "$0") up [--etcd-inherit-node <IP>]
+  生成并启动 ${AGENT_RUNTIME_ETCD_SVC}.service（非 etcd 节点跳过）。
+  有 member/ 数据时用 --initial-cluster-state existing 从 WAL 恢复；空数据默认 new 自举。
+  --etcd-inherit-node <IP>  指定数据继承节点（值必须属于 etcd_nodes）。
+                            全集群重建/拓扑变更时，所有 etcd 节点传同一个值；
+                            空数据节点会从该节点所在集群加入，而不是新建空集群。
+                            未指定时保持原有行为（空数据节点按 new 自举）。
+  -h, --help                显示本帮助
+EOF
+}
+
+# 解析 up 的参数。必须在任何 systemd/config 检查之前调用，保证非法参数尽早失败。
+_etcd_parse_up_args() {
+    local seen_inherit=0 arg value
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        case "${arg}" in
+            -h|--help)
+                _etcd_up_usage
+                exit 0
+                ;;
+            --etcd-inherit-node)
+                if [ "${seen_inherit}" -eq 1 ]; then
+                    _etcd_up_usage >&2
+                    error "--etcd-inherit-node specified more than once"
+                fi
+                if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                    _etcd_up_usage >&2
+                    error "--etcd-inherit-node requires a value"
+                fi
+                ETCD_INHERIT_NODE="$2"
+                seen_inherit=1
+                shift 2
+                ;;
+            --etcd-inherit-node=*)
+                if [ "${seen_inherit}" -eq 1 ]; then
+                    _etcd_up_usage >&2
+                    error "--etcd-inherit-node specified more than once"
+                fi
+                value="${arg#*=}"
+                if [ -z "${value}" ]; then
+                    _etcd_up_usage >&2
+                    error "--etcd-inherit-node requires a non-empty value"
+                fi
+                ETCD_INHERIT_NODE="${value}"
+                seen_inherit=1
+                shift
+                ;;
+            *)
+                _etcd_up_usage >&2
+                error "Unknown option for up: ${arg}"
+                ;;
+        esac
+    done
+}
+
+# etcd peer URL scheme：严格模式（TLS）为 https，否则 http。
+_etcd_peer_scheme() {
+    if [ "${ETCD_TLS_ENABLED:-0}" = "1" ]; then
+        printf 'https\n'
+    else
+        printf 'http\n'
+    fi
+}
+
+# 拉取指定 peer 的 /members。成功时 stdout 输出两行：cluster-id、响应体文件路径。
+# 文件名按 ip 唯一；同一 ip 再次调用允许覆盖，便于重试时拿最新成员表。
+_etcd_fetch_peer_members() {
+    local ip="$1" tmpdir="$2" scheme safe_ip body headers cluster_id
+    scheme=$(_etcd_peer_scheme)
+    safe_ip="${ip//:/_}"
+    body="${tmpdir}/members-${safe_ip}.json"
+    headers="${tmpdir}/members-${safe_ip}.headers"
+    if ! curl -sS -f --max-time 5 \
+        ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} \
+        -D "${headers}" -o "${body}" \
+        "${scheme}://${ip}:32380/members" >/dev/null 2>&1; then
+        return 1
+    fi
+    cluster_id=$(grep -i '^x-etcd-cluster-id:' "${headers}" 2>/dev/null \
+        | head -n1 | awk '{print $2}' | tr -d '\r' || true)
+    [ -n "${cluster_id}" ] || return 1
+    printf '%s\n%s\n' "${cluster_id}" "${body}"
+}
+
+# 校验发现的 cluster-id 是否唯一；多于一个立即报错（不加入任一个）。
+_etcd_check_cluster_ids() {
+    local id seen="" first=""
+    local -a unique=()
+    [ $# -gt 0 ] || return 1
+    for id in "$@"; do
+        [ -n "${id}" ] || continue
+        case " ${seen} " in
+            *" ${id} "*) continue ;;
+        esac
+        seen="${seen} ${id}"
+        unique+=("${id}")
+    done
+    [ "${#unique[@]}" -gt 0 ] || return 1
+    if [ "${#unique[@]}" -gt 1 ]; then
+        error "discovered etcd peers belong to different clusters (cluster IDs: $(IFS=,; echo "${unique[*]}")); refusing to join any of them"
+    fi
+    first="${unique[0]}"
+    printf '%s\n' "${first}"
+}
+
+# 探测发现到的 peer 是否属于“已形成”的集群（cluster version 已决定）。
+# 返回：0=已形成（可安全用 existing 加入）；1=尚未形成（etcdcluster 缺失/为
+# not_decided：全新 bootstrap 但还没凑齐 quorum）；2=无法判断（/version 不可达）。
+# etcd 的 isCompatibleWithCluster 在远端成员 cluster version 无法解析时会判定
+# "incompatible with current running cluster" 并拒绝 existing 启动；此时 quorum
+# 永远凑不齐，必须按同一次全新 bootstrap 处理。
+_etcd_cluster_version_decided() {
+    local ip="$1" scheme body version curl_ok=0 i
+    [ -n "${ip}" ] || return 2
+    scheme=$(_etcd_peer_scheme)
+    for i in 1 2 3; do
+        if body=$(curl -sS -f --max-time 5 \
+            ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} \
+            "${scheme}://${ip}:32380/version" 2>/dev/null); then
+            curl_ok=1
+            break
+        fi
+        sleep 1
+    done
+    [ "${curl_ok}" = "1" ] || return 2
+    version=$(printf '%s\n' "${body}" \
+        | sed -nE 's/.*"etcdcluster"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+        | head -n1)
+    case "${version}" in
+        ""|not_decided) return 1 ;;
+    esac
+    return 0
+}
+
+# 遍历 etcd_nodes（排除本机），收集各 peer 的成员表并校验 cluster-id 一致性。
+# 成功时设置 ETCD_DISCOVERED_CLUSTER_ID / ETCD_DISCOVERED_MEMBERS_FILE 并返回 0；
+# 无任何可用 peer 时返回 1。
+_etcd_discover_cluster() {
+    local tmpdir="$1" self_ip nodes node out cid file ids_out i
+    local -a ids=() bodies=() peers=()
+    self_ip=$(_yr_cfg etcd-advertise-ip 2>/dev/null || true)
+    [ -n "${self_ip}" ] || return 1
+    self_ip=$(_etcd_concrete_address "${self_ip}" 2>/dev/null || printf '%s' "${self_ip}")
+    nodes=$(_yr_cfg etcd-nodes 2>/dev/null || true)
+    [ -n "${nodes}" ] || return 1
+    ETCD_DISCOVERED_PEER=""
+
+    for node in ${nodes}; do
+        node=$(_etcd_concrete_address "${node}" 2>/dev/null || printf '%s' "${node}")
+        [ "${node}" = "${self_ip}" ] && continue
+        if out=$(_etcd_fetch_peer_members "${node}" "${tmpdir}"); then
+            cid=$(printf '%s\n' "${out}" | sed -n '1p')
+            file=$(printf '%s\n' "${out}" | sed -n '2p')
+            ids+=("${cid}")
+            bodies+=("${file}")
+            peers+=("${node}")
+        fi
+    done
+    [ "${#ids[@]}" -gt 0 ] || return 1
+
+    if ! ids_out=$(_etcd_check_cluster_ids "${ids[@]}"); then
+        # 不一致的 cluster-id 是致命错误（不能像“暂时无 peer”一样重试）。
+        printf '%s\n' "${ids_out}" >&2
+        return 2
+    fi
+    ETCD_DISCOVERED_CLUSTER_ID="${ids_out}"
+    for i in "${!ids[@]}"; do
+        if [ "${ids[$i]}" = "${ETCD_DISCOVERED_CLUSTER_ID}" ]; then
+            ETCD_DISCOVERED_MEMBERS_FILE="${bodies[$i]}"
+            ETCD_DISCOVERED_PEER="${peers[$i]}"
+            break
+        fi
+    done
+    [ -n "${ETCD_DISCOVERED_MEMBERS_FILE}" ] || return 1
+    return 0
+}
+
+# 解析 etcd /members JSON，输出 KEY=VALUE 行（值不含换行，空值也输出 key=）。
+# nodes_list 为配置里的 etcd_nodes（空格分隔），仅用于给“已 add 但未启动、name 还是空”
+# 的其他成员按 peer URL 回填它启动后会使用的 etcd<idx>；并发扩容时可能同时存在多个。
+_etcd_members_summary() {
+    local json_file="$1" self_name="$2" expected_peer="$3" nodes_list="${4:-}"
+    "$(_yr_python)" - "${json_file}" "${self_name}" "${expected_peer}" "${nodes_list}" <<'PY'
+import json
+import sys
+from urllib.parse import urlsplit
+
+path, self_name, expected_peer, nodes_list = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+node_index = {}
+for idx, node in enumerate(nodes_list.split()):
+    node_index[node.strip("[]")] = idx
+with open(path, encoding="utf-8") as handle:
+    data = json.load(handle)
+# peer 端口的 /members 返回 v2 格式的裸数组（仅 id/name/peerURLs）；
+# v3 client API 返回 {"members": [...]}。两种格式都要支持。
+if isinstance(data, list):
+    members = data
+elif isinstance(data, dict):
+    members = data.get("members") or []
+else:
+    members = []
+parts = []
+self_peer_urls = []
+self_client_urls = []
+first_peer_url = ""
+first_client_url = ""
+member_count = 0
+for member in members:
+    name = (member.get("name") or "").strip()
+    peer_urls = [url for url in (member.get("peerURLs") or []) if url]
+    client_urls = [url for url in (member.get("clientURLs") or []) if url]
+    if not peer_urls:
+        sys.stderr.write(
+            "invalid etcd member without peerURLs: " + json.dumps(member) + "\n"
+        )
+        sys.exit(1)
+    # member add 之后、该成员启动之前，成员表里的 name 为空；本机成员是刚 add
+    # 的那个，用 expected_peer 识别并回填本机名字，才能拼出 initial-cluster。
+    if not name and expected_peer and expected_peer in peer_urls:
+        name = self_name
+    if not name:
+        # 并发扩容时其他新成员也可能同样只有空 name：按 peer URL 的 host 在
+        # etcd_nodes 中定位下标，回填它启动后会使用的 etcd<idx>（initial-cluster
+        # 只用于拼接成员地址，etcd 按 peerURL 匹配已有成员，name 取实际值最稳妥）。
+        host = (urlsplit(peer_urls[0]).hostname or "").strip("[]")
+        idx = node_index.get(host)
+        if idx is not None:
+            name = "etcd%d" % idx
+    if not name:
+        sys.stderr.write(
+            "invalid etcd member without name (not this node): " + json.dumps(member) + "\n"
+        )
+        sys.exit(1)
+    member_count += 1
+    parts.append(name + "=" + peer_urls[0])
+    if not first_peer_url:
+        first_peer_url = peer_urls[0]
+    if not first_client_url and client_urls:
+        first_client_url = client_urls[0]
+    if name == self_name:
+        self_peer_urls = peer_urls
+        self_client_urls = client_urls
+print("initial_cluster=" + ",".join(parts))
+print("member_count=" + str(member_count))
+print("self_present=" + ("1" if self_peer_urls else "0"))
+print("self_peer_urls=" + " ".join(self_peer_urls))
+print("self_client_urls=" + " ".join(self_client_urls))
+print("first_client_url=" + first_client_url)
+print("first_peer_url=" + first_peer_url)
+PY
+}
+
+# 根据成员表信息决定复用已有成员（reuse）还是新增成员（add）。
+_etcd_member_action() {
+    local expected_peer="$1" self_present="$2" self_peer_urls="$3"
+    local self_client_urls="$4" self_name="$5" url found=0
+    if [ "${self_present}" != "1" ]; then
+        printf 'add\n'
+        return 0
+    fi
+    for url in ${self_peer_urls}; do
+        [ "${url}" = "${expected_peer}" ] && found=1
+    done
+    if [ "${found}" != "1" ]; then
+        error "etcd member ${self_name} already exists with peer URLs '${self_peer_urls}', expected '${expected_peer}': node name/IP or etcd_nodes order changed"
+    fi
+    if [ -n "${self_client_urls}" ]; then
+        error "etcd member ${self_name} already started (client URLs: ${self_client_urls}) but local etcd data is empty; restore the data or remove/re-add the member manually"
+    fi
+    printf 'reuse\n'
+}
+
+# 未发现集群时的动作：继承节点允许 state=new 首建，其余节点必须继续等待。
+_etcd_no_cluster_action() {
+    if [ "$1" = "1" ]; then
+        printf 'new\n'
+    else
+        printf 'wait\n'
+    fi
+}
+
+# peer URL 与其 client endpoint 的端口映射（默认 32380 → 32379）。
+_etcd_client_endpoint_from_peer() {
+    local peer_url="$1"
+    case "${peer_url}" in
+        *:32380) printf '%s:%s\n' "${peer_url%:32380}" "${YR_ETCD_CLIENT_PORT:-32379}" ;;
+        *)       printf '%s\n' "${peer_url}" ;;
+    esac
+}
+
+# 解析 --etcd-inherit-node 的 IP 在 etcd_nodes 中的下标，输出成员名 etcd<idx>。
+_etcd_resolve_inherit_member() {
+    local target="$1" nodes node index=0
+    local -a candidates=()
+    nodes=$(_yr_cfg etcd-nodes) || error "Failed to read etcd_nodes from config"
+    [ -n "${nodes}" ] || error "etcd_nodes is empty in config"
+    for node in ${nodes}; do
+        candidates+=("${node}")
+        if [ "${node}" = "${target}" ]; then
+            printf 'etcd%s\n' "${index}"
+            return 0
+        fi
+        index=$((index + 1))
+    done
+    error "--etcd-inherit-node value '${target}' is not in etcd_nodes (candidates: ${candidates[*]}); example: ./etcd.sh up --etcd-inherit-node ${candidates[0]:-<ip>}"
+}
+
+# 加入模式启动后校验本机 peer /members：cluster-id 一致、本机成员存在且 peerURL 匹配。
+_etcd_verify_join() {
+    [ "${ETCD_STARTUP_JOINED:-0}" = "1" ] || return 0
+    local advertise_ip scheme peer_url self_name tmpdir i out cid file summary
+    local self_present="" self_peer_urls=""
+    advertise_ip=$(_yr_cfg etcd-advertise-ip) || return 1
+    advertise_ip=$(_etcd_concrete_address "${advertise_ip}" 2>/dev/null) || return 1
+    self_name=$(_yr_cfg etcd-name) || return 1
+    scheme=$(_etcd_peer_scheme)
+    peer_url="${scheme}://${advertise_ip}:32380"
+    tmpdir=$(mktemp -d) || return 1
+
+    for i in $(seq 1 "${YR_HEALTH_CHECK_RETRIES:-30}"); do
+        if out=$(_etcd_fetch_peer_members "${advertise_ip}" "${tmpdir}"); then
+            cid=$(printf '%s\n' "${out}" | sed -n '1p')
+            file=$(printf '%s\n' "${out}" | sed -n '2p')
+            if [ "${cid}" = "${ETCD_EXPECTED_CLUSTER_ID:-}" ]; then
+                summary=$(_etcd_members_summary "${file}" "${self_name}" "${peer_url}" \
+                    "$(_yr_cfg etcd-nodes 2>/dev/null || true)" 2>/dev/null || true)
+                self_present=$(printf '%s\n' "${summary}" | sed -n 's/^self_present=//p' | tail -n1)
+                self_peer_urls=$(printf '%s\n' "${summary}" | sed -n 's/^self_peer_urls=//p' | tail -n1)
+                if [ "${self_present}" = "1" ]; then
+                    case " ${self_peer_urls} " in
+                        *" ${peer_url} "*)
+                            rm -rf "${tmpdir}"
+                            return 0
+                            ;;
+                    esac
+                fi
+            fi
+        fi
+        sleep 1
+    done
+    rm -rf "${tmpdir}"
+    return 1
+}
+
+# 核心决策：根据是否指定继承节点、本机数据与集群发现结果，决定本次启动的
+# --initial-cluster-state / --initial-cluster（写入全局 override 供 unit 生成使用）。
+_etcd_prepare_startup() {
+    ETCD_STARTUP_STATE_OVERRIDE=""
+    ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE=""
+    ETCD_STARTUP_JOINED=0
+    ETCD_EXPECTED_CLUSTER_ID=""
+    ETCD_DISCOVERED_PEER=""
+
+    [ -n "${ETCD_INHERIT_NODE:-}" ] || return 0
+
+    local inherit_member self_name is_inherit=0
+    if ! inherit_member=$(_etcd_resolve_inherit_member "${ETCD_INHERIT_NODE}"); then
+        printf '%s\n' "${inherit_member}" >&2
+        exit 1
+    fi
+    inherit_member=$(printf '%s\n' "${inherit_member}" | tail -n1)
+    self_name=$(_yr_cfg etcd-name) || error "Failed to derive etcd node name"
+    [ "${inherit_member}" = "${self_name}" ] && is_inherit=1
+
+    # 已有数据：直接按 existing 恢复，不做发现/加入（参数值已通过 etcd_nodes 校验）。
+    if [ -d "${AGENT_RUNTIME_ETCD_DATA_DIR}/member" ]; then
+        info "existing etcd data found at ${AGENT_RUNTIME_ETCD_DATA_DIR}; starting with existing state (inherit node not needed)"
+        return 0
+    fi
+
+    command -v curl >/dev/null 2>&1 \
+        || error "curl is required for --etcd-inherit-node cluster discovery"
+
+    local advertise_ip scheme peer_url
+    advertise_ip=$(_yr_cfg etcd-advertise-ip) || error "Failed to derive etcd advertise IP"
+    advertise_ip=$(_etcd_concrete_address "${advertise_ip}") \
+        || error "cannot resolve wildcard etcd advertise IP to a local address: ${advertise_ip}"
+    scheme=$(_etcd_peer_scheme)
+    peer_url="${scheme}://${advertise_ip}:32380"
+
+    local tmpdir
+    tmpdir=$(mktemp -d) || error "failed to create temp directory for etcd discovery"
+    # 只清理本次创建的目录（在注册时展开路径，避免函数返回后 local 变量失效）。
+    trap "rm -rf -- '${tmpdir}'" EXIT
+
+    local action action_out wait_seconds interval i waited=0 discovered=0 discover_rc=0
+    wait_seconds="${ETCD_JOIN_WAIT_SECONDS:-300}"
+    [ "${is_inherit}" = "1" ] && wait_seconds="${ETCD_INHERIT_WAIT_SECONDS:-10}"
+    interval="${ETCD_JOIN_RETRY_SECONDS:-3}"
+    [ "${interval}" -ge 1 ] 2>/dev/null || interval=1
+
+    while :; do
+        discover_rc=0
+        if _etcd_discover_cluster "${tmpdir}"; then
+            discovered=1
+            break
+        else
+            discover_rc=$?
+        fi
+        # 多个 peer 报告不同 cluster-id：立即失败，不加入任何一个。
+        [ "${discover_rc}" -eq 2 ] && exit 1
+        if ! action_out=$(_etcd_no_cluster_action "${is_inherit}"); then
+            printf '%s\n' "${action_out}" >&2
+            exit 1
+        fi
+        action="${action_out}"
+        if [ "${action}" = "new" ]; then
+            if [ "${waited}" -ge "${wait_seconds}" ]; then
+                warning "no existing etcd cluster discovered within ${wait_seconds}s; bootstrapping a NEW cluster with the configured topology (state=new). This is expected only on first-time cluster bring-up; if old etcd data exists, start the old etcd members first and re-run with --etcd-inherit-node ${ETCD_INHERIT_NODE}"
+                ETCD_STARTUP_STATE_OVERRIDE="new"
+                return 0
+            fi
+            info "no existing etcd cluster discovered yet; waiting for peers before first-time bootstrap (${waited}/${wait_seconds}s)"
+        else
+            if [ "${waited}" -ge "${wait_seconds}" ]; then
+                error "no reachable etcd peer discovered within ${wait_seconds}s; start the inherit node ${ETCD_INHERIT_NODE} (and all old etcd members) first, then re-run"
+            fi
+            info "waiting for etcd cluster via inherit node ${ETCD_INHERIT_NODE} (${waited}/${wait_seconds}s)"
+        fi
+        sleep "${interval}"
+        waited=$((waited + interval))
+    done
+    [ "${discovered}" = "1" ] || return 1
+
+    ETCD_EXPECTED_CLUSTER_ID="${ETCD_DISCOVERED_CLUSTER_ID}"
+    [ -n "${ETCD_EXPECTED_CLUSTER_ID}" ] \
+        || error "failed to determine etcd cluster ID from discovered members"
+
+    local members_file="${ETCD_DISCOVERED_MEMBERS_FILE}"
+    local summary key value initial_cluster="" member_count=0 self_present=0
+    local self_peer_urls="" self_client_urls="" first_client_url="" first_peer_url=""
+    local nodes_list
+    nodes_list=$(_yr_cfg etcd-nodes 2>/dev/null || true)
+    if ! summary=$(_etcd_members_summary "${members_file}" "${self_name}" "${peer_url}" \
+        "${nodes_list}"); then
+        error "failed to parse etcd member list from ${members_file}"
+    fi
+    while IFS='=' read -r key value; do
+        case "${key}" in
+            initial_cluster)   initial_cluster="${value}" ;;
+            member_count)      member_count="${value}" ;;
+            self_present)      self_present="${value}" ;;
+            self_peer_urls)    self_peer_urls="${value}" ;;
+            self_client_urls)  self_client_urls="${value}" ;;
+            first_client_url)  first_client_url="${value}" ;;
+            first_peer_url)    first_peer_url="${value}" ;;
+        esac
+    done <<< "${summary}"
+
+    if ! action_out=$(_etcd_member_action "${peer_url}" "${self_present}" \
+        "${self_peer_urls}" "${self_client_urls}" "${self_name}"); then
+        printf '%s\n' "${action_out}" >&2
+        exit 1
+    fi
+    action="${action_out}"
+
+    if [ "${action}" = "reuse" ]; then
+        # 本机在成员表中但本地无数据：只有“已形成”的集群才能用 existing 加入。
+        # 全新部署时继承节点刚以 state=new 自举、尚未凑齐 quorum，peer /version 的
+        # etcdcluster 为 not_decided；etcd 的 isCompatibleWithCluster 会判定
+        # "incompatible with current running cluster" 并拒绝 existing 启动，而 quorum
+        # 又必须靠这些节点起来才能形成，会永久卡住。此时本机同样按 state=new 完成
+        # 同一次 bootstrap（成员 ID 由 initial-cluster 确定性生成，与继承节点一致）。
+        local version_state=0
+        _etcd_cluster_version_decided "${ETCD_DISCOVERED_PEER}" || version_state=$?
+        case "${version_state}" in
+            1)
+                warning "discovered etcd cluster is not established yet (peer ${ETCD_DISCOVERED_PEER} reports etcdcluster=not_decided); bootstrapping with state=new to complete the same fresh cluster"
+                return 0
+                ;;
+            0) ;;
+            *)
+                error "cannot determine whether discovered etcd cluster ${ETCD_EXPECTED_CLUSTER_ID} is established (peer ${ETCD_DISCOVERED_PEER}:32380/version unreachable); refusing to guess new/existing"
+                ;;
+        esac
+        ETCD_STARTUP_STATE_OVERRIDE="existing"
+        ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE="${initial_cluster}"
+        ETCD_STARTUP_JOINED=1
+        info "etcd member ${self_name} found in cluster ${ETCD_EXPECTED_CLUSTER_ID}; starting with existing state (no member add)"
+        return 0
+    fi
+
+    local etcdctl endpoint add_waited=0 add_err
+    etcdctl=$(_yr_etcdctl_path) \
+        || error "Cannot locate etcdctl binary; required to join the existing etcd cluster"
+    if [ -n "${first_client_url}" ]; then
+        endpoint="${first_client_url}"
+    elif [ -n "${first_peer_url}" ]; then
+        endpoint=$(_etcd_client_endpoint_from_peer "${first_peer_url}")
+    else
+        error "cannot derive an etcd endpoint from the discovered member list"
+    fi
+
+    while :; do
+        if ETCDCTL_API=3 "${etcdctl}" --endpoints="${endpoint}" \
+            ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} \
+            member add "${self_name}" --peer-urls="${peer_url}" \
+            >/dev/null 2>"${tmpdir}/member-add.err"; then
+            break
+        fi
+        add_err=$(cat "${tmpdir}/member-add.err" 2>/dev/null || true)
+        [ -n "${add_err}" ] && printf '%s\n' "${add_err}" >&2
+        if [ "${add_waited}" -ge "${ETCD_JOIN_WAIT_SECONDS:-300}" ]; then
+            error "etcdctl member add ${self_name} failed after ${add_waited}s${add_err:+: ${add_err}}; start ALL old etcd members first (--strict-reconfig-check=true requires connectivity to every voting member), then re-run"
+        fi
+        info "etcdctl member add failed; retrying in ${interval}s (${add_waited}/${ETCD_JOIN_WAIT_SECONDS:-300}s)"
+        sleep "${interval}"
+        add_waited=$((add_waited + interval))
+    done
+
+    # 加入后重新发现成员表，直到包含本机且 cluster-id 未变。
+    local refresh_waited=0 refresh_rc=0
+    while :; do
+        refresh_rc=0
+        if _etcd_discover_cluster "${tmpdir}"; then
+            if [ "${ETCD_DISCOVERED_CLUSTER_ID}" != "${ETCD_EXPECTED_CLUSTER_ID}" ]; then
+                error "etcd cluster ID changed after member add (expected ${ETCD_EXPECTED_CLUSTER_ID}, got ${ETCD_DISCOVERED_CLUSTER_ID}); refusing to continue"
+            fi
+            if ! summary=$(_etcd_members_summary "${ETCD_DISCOVERED_MEMBERS_FILE}" \
+                "${self_name}" "${peer_url}" \
+                "$(_yr_cfg etcd-nodes 2>/dev/null || true)"); then
+                error "failed to parse etcd member list after member add"
+            fi
+            initial_cluster=""
+            member_count=0
+            self_present=0
+            self_peer_urls=""
+            self_client_urls=""
+            while IFS='=' read -r key value; do
+                case "${key}" in
+                    initial_cluster)  initial_cluster="${value}" ;;
+                    member_count)     member_count="${value}" ;;
+                    self_present)     self_present="${value}" ;;
+                    self_peer_urls)   self_peer_urls="${value}" ;;
+                    self_client_urls) self_client_urls="${value}" ;;
+                esac
+            done <<< "${summary}"
+            if [ "${self_present}" = "1" ]; then
+                break
+            fi
+        else
+            refresh_rc=$?
+        fi
+        [ "${refresh_rc}" -eq 2 ] && exit 1
+        if [ "${refresh_waited}" -ge "${ETCD_JOIN_WAIT_SECONDS:-300}" ]; then
+            error "etcd member ${self_name} did not appear in the cluster member list within ${refresh_waited}s after member add"
+        fi
+        info "etcd member ${self_name} not visible in member list yet; retrying in ${interval}s (${refresh_waited}/${ETCD_JOIN_WAIT_SECONDS:-300}s)"
+        sleep "${interval}"
+        refresh_waited=$((refresh_waited + interval))
+    done
+
+    if ! action_out=$(_etcd_member_action "${peer_url}" "${self_present}" \
+        "${self_peer_urls}" "${self_client_urls}" "${self_name}"); then
+        printf '%s\n' "${action_out}" >&2
+        exit 1
+    fi
+    [ "${action_out}" = "reuse" ] \
+        || error "unexpected etcd member state after member add for ${self_name} (${action_out})"
+
+    ETCD_STARTUP_STATE_OVERRIDE="existing"
+    ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE="${initial_cluster}"
+    ETCD_STARTUP_JOINED=1
+    info "etcd member ${self_name} added to cluster ${ETCD_EXPECTED_CLUSTER_ID}; starting with existing state"
+}
+
 # ===== 旧 openyuanrong 在 etcd 中写入的业务数据前缀 =====
 # yr stop --force 不会优雅退出清理 etcd 数据，down 后按前缀删除避免残留。
 # 不动 etcd 自身集群元数据（member/ 等），仅清业务层数据。
@@ -288,6 +877,9 @@ AGENT_RUNTIME_ETCD_DATA_PREFIXES=("/datasystem/" "/scheduler/" "/yr/")
 _yr_generate_etcd_unit() {
     local etcd_bin node_name initial_cluster advertise_ip cluster_state single_node wildcard_resolved=0
     local etcd_nodes etcd_member_count=0 _node
+    # 数据继承/加入模式由 _etcd_prepare_startup 写入；为空时保持原有 new/existing 逻辑。
+    local startup_state_override="${ETCD_STARTUP_STATE_OVERRIDE:-}"
+    local startup_initial_cluster="${ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE:-}"
     etcd_bin=$(_yr_etcd_bin_path) \
         || error "Cannot locate etcd; run agentos.sh install or set ETCD_BIN_PATH"
     node_name=$(_yr_cfg etcd-name) || error "Failed to derive etcd node name"
@@ -367,9 +959,19 @@ _yr_generate_etcd_unit() {
         cluster_state="existing"
         info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=existing (data preserved)"
     else
-        cluster_state="new"
-        ETCD_PEER_SCHEME_RECORD=1
-        info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=new (clean bootstrap)"
+        if [ -n "${startup_state_override}" ]; then
+            # override 的 initial-cluster 来自真实成员表，已含实际 scheme，不能再做 http→https 替换。
+            cluster_state="${startup_state_override}"
+            if [ -n "${startup_initial_cluster}" ]; then
+                initial_cluster="${startup_initial_cluster}"
+            fi
+            ETCD_PEER_SCHEME_RECORD=1
+            info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=${cluster_state} (inherited cluster membership)"
+        else
+            cluster_state="new"
+            ETCD_PEER_SCHEME_RECORD=1
+            info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=new (clean bootstrap)"
+        fi
     fi
 
     # 客户端监听保留回环 + 节点 IP：节点 IP 服务跨机/配置中的 etcd_nodes，
@@ -457,6 +1059,9 @@ EOF
 # --initial-cluster-state（new/existing），实现不删数据的平滑重启。
 # 彻底清理数据需显式执行 ./etcd.sh clean。
 etcd_up() {
+    # 参数必须在任何 systemd/config 检查之前解析：未知/缺值/重复参数尽早失败。
+    _etcd_parse_up_args "$@"
+
     [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
     _yr_has_systemd || error "systemd not available; etcd.sh requires systemd"
 
@@ -469,6 +1074,9 @@ etcd_up() {
     _etcd_tls_material
     _etcd_stage_tls_material
     mkdir -p "${AGENT_RUNTIME_ETCD_DATA_DIR}"
+
+    # 数据继承/加入决策必须在生成 unit 之前完成（可能改写 state / initial-cluster）。
+    _etcd_prepare_startup
 
     ETCD_PEER_SCHEME_RECORD=0
     local unit_before
@@ -510,6 +1118,9 @@ etcd_up() {
     done
     _etcd_port_open "${advertise_ip}" \
         || error "${AGENT_RUNTIME_ETCD_SVC} client port not listening (${advertise_ip}:${YR_ETCD_CLIENT_PORT}), see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
+    # 加入模式启动后需确认本机已真正进入目标集群（cluster-id/成员/peerURL）。
+    _etcd_verify_join \
+        || error "${AGENT_RUNTIME_ETCD_SVC} joined cluster but verification failed, see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
     # 启动成功后再落 scheme 标记：启动失败或来源未知时不写入，下次仍走兼容路径。
     local scheme="http"
     if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
@@ -543,8 +1154,8 @@ etcd_down() {
 }
 
 # ===== clean: 清理 etcd 数据（显式操作，需交互确认） =====
-# 平滑升级场景下 up 保留数据，clean 仅在需要彻底重置 etcd 时显式调用。
-# 例如：etcd 拓扑变更（增减节点）、数据损坏修复、全新 bootstrap。
+# 平滑升级场景下 up 保留数据，clean 仅用于显式重置/数据损坏/全新 bootstrap。
+# 拓扑变更（增减节点）若需保留数据，应使用 up --etcd-inherit-node <IP>。
 # 清空数据目录后，下次 up 会以 --initial-cluster-state new 全新启动。
 etcd_clean() {
     while [ $# -gt 0 ]; do
@@ -569,8 +1180,8 @@ EOF
 
     # 交互确认（-y/--yes 跳过）
     info "WARNING: This will DELETE all etcd data at ${AGENT_RUNTIME_ETCD_DATA_DIR}"
-    info "This is needed only for: topology change, data corruption, or fresh re-bootstrap."
-    info "For smooth restart, use 'down' + 'up' (data preserved)."
+    info "This is needed only for: data corruption or a full re-bootstrap."
+    info "For topology changes that must keep data, run 'up --etcd-inherit-node <IP>' instead."
     local confirm
     read -r -p "Type 'yes' to confirm deletion: " confirm
     if [ "${confirm}" != "yes" ]; then
@@ -772,16 +1383,18 @@ agentos-etcd 独立启停脚本，从 agent-runtime 部署脚本的 etcd 逻辑�
   - etcd 二进制路径从 yr config dump 探测，回退 yr 包内 third_party/etcd/etcd
 
 Commands:
-  up              生成并启动 agentos-etcd.service（非 etcd 节点跳过）
+  up [--etcd-inherit-node <IP>]
+                  生成并启动 agentos-etcd.service（非 etcd 节点跳过）
                   保留已有数据，自动选择 --initial-cluster-state（有数据用 existing，无数据用 new）
+                  指定继承节点时，空数据节点从该节点所在集群加入而非新建空集群
   down            停止并删除 agentos-etcd.service（保留 /var/lib/agentos/etcd 数据）
                   便于 restart 反复使用；清数据仅由显式 clean 完成
   check           探测 etcd 集群是否可达（TCP 连通任一 etcd_node 的 client port 即通过）
                   供 agentos.sh up 前置检查调用；可达返回 0，全部不可达返回 1
   status          查询本机 etcd 服务状态（供 agentos.sh status 委托调用）
   clean           清理 etcd 数据目录（交互确认，-y/--yes 跳过确认）
-                  适用场景：etcd 拓扑变更、数据损坏修复、全新 re-bootstrap
-                  平滑重启不需 clean，down + up 即可保留数据恢复
+                  适用场景：显式重置、数据损坏修复、全新 re-bootstrap
+                  拓扑变更保留数据请用 --etcd-inherit-node；平滑重启不需 clean，down + up 即可
   clean-yr-data   清理旧 openyuanrong 在 etcd 中残留的业务数据（仅在确认已迁移到 ADX 后使用）
                   默认删除 /datasystem/、/scheduler/、/yr/ 前缀；/sn/（jiuwenswarm 在用）
                   需 --include-sn 显式纳入；交互确认（-y/--yes 跳过）
@@ -794,16 +1407,20 @@ Environment:
   ETCDCTL_PATH               显式指定 etcdctl 二进制
   PYTHON_VERSION          Python 版本（默认 3.11）
   YR_HEALTH_CHECK_RETRIES    up 健康检查重试次数（默认 30，每次 1s）
+  ETCD_JOIN_WAIT_SECONDS     空数据节点等待发现/加入集群的总时长（默认 300s）
+  ETCD_JOIN_RETRY_SECONDS    发现/加入失败后的重试间隔（默认 3s）
+  ETCD_INHERIT_WAIT_SECONDS  继承节点自举前等待其他节点的时长（默认 10s）
 
 Examples:
   # 平滑重启（保留数据）
   ./etcd.sh down
   ./etcd.sh up
 
-  # 修改 config.yaml 中的 etcd_nodes 后，需清理数据重新 bootstrap
+  # 拓扑变更/全集群重建（保留旧数据）：所有 etcd 节点传同一个继承节点
   ./etcd.sh down
-  ./etcd.sh clean -y
-  ./etcd.sh up
+  ./etcd.sh up --etcd-inherit-node 192.168.1.10
+  # 若要保留数据，所有 etcd 节点必须传同一个继承节点；
+  # 未传则各空数据节点仍按 new 自举，可能形成与旧数据不同的空集群。
 EOF
     exit 0
 }
