@@ -32,7 +32,8 @@ import security_certs as security_certs  # noqa: E402
 import config as deploy_config  # noqa: E402
 
 NODE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 10]), "big")))
-BRIDGE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 20]), "big")))
+MASTER_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 20]), "big")))
+BRIDGE_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 21]), "big")))
 INGRESS_VIP = str(ipaddress.IPv4Address(int.from_bytes(bytes([198, 51, 100, 30]), "big")))
 LOOPBACK_IP = str(ipaddress.IPv4Address(int.from_bytes(bytes([127, 0, 0, 1]), "big")))
 TRACE_IP_A = str(ipaddress.IPv4Address(int.from_bytes(bytes([192, 0, 2, 1]), "big")))
@@ -227,20 +228,23 @@ class CertificateFixture(unittest.TestCase):
         *,
         certificate_path: str | None = None,
         cluster_nodes: list[str] | None = None,
+        master_nodes: list[str] | None = None,
         ingress_vip: str | None = None,
     ) -> Path:
         certs = _yaml_path(self.source) if certificate_path is None else certificate_path
         nodes = cluster_nodes or [NODE_IP]
+        masters = master_nodes or nodes
         # An explicit empty string must stay empty so "no VIP configured" is testable.
         vip = nodes[0] if ingress_vip is None else ingress_vip
         node_lines = "\n".join(f'    - "{node}"' for node in nodes)
+        master_lines = "\n".join(f'    - "{node}"' for node in masters)
         config = self.root / "config.yaml"
         config.write_text(
             f"""cluster:
   etcd_nodes:
 {node_lines}
   master_nodes:
-{node_lines}
+{master_lines}
   cluster_nodes:
 {node_lines}
   ingress_virtual_ip: "{vip}"
@@ -299,6 +303,36 @@ class CheckTests(CertificateFixture):
         self._install_profile("internal")
         self._install_profile("common")
         config = self._write_config(ingress_vip=INGRESS_VIP)
+        result = self._check(config)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("common:san", result.stdout)
+        self.assertIn(INGRESS_VIP, result.stdout)
+
+    def test_worker_does_not_require_ingress_vip_in_common_or_public_san(self) -> None:
+        self._install_profile("internal")
+        self._install_profile("common")
+        self._install_profile("public", eku=("serverAuth",))
+        config = self._write_config(
+            cluster_nodes=[NODE_IP, MASTER_IP],
+            master_nodes=[MASTER_IP],
+            ingress_vip=INGRESS_VIP,
+        )
+        result = self._run(
+            "check", "--config", config, "--profiles", "internal,common,public",
+            "--local-ips", NODE_IP,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[PASS] common:san", result.stdout)
+        self.assertNotIn(INGRESS_VIP, result.stdout)
+
+    def test_master_still_requires_ingress_vip_in_multi_node_cluster(self) -> None:
+        self._install_profile("internal")
+        self._install_profile("common")
+        config = self._write_config(
+            cluster_nodes=[NODE_IP, MASTER_IP],
+            master_nodes=[NODE_IP],
+            ingress_vip=INGRESS_VIP,
+        )
         result = self._check(config)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("common:san", result.stdout)
