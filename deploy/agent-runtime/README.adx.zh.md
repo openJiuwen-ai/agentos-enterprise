@@ -300,9 +300,12 @@ workspace 在宿主挂载 NFS/autofs，再通过 ADX Local bind 挂入；
 
 ### 工具空闲暂停
 
-`runtime.tool_idle_action: pause` 让 runsc 工具环境在连续空闲 `idle_timeout`
-（暂停场景默认 3600 秒，`TOOL_SANDBOX_IDLE_TIMEOUT` 显式设置时以它为准）后暂停，
-并在下一次数据面调用时自动唤醒；进程状态来自节点本地 checkpoint，
+随安装包提供的 [`deploy/jiuwenswarm/.env.custom`](../jiuwenswarm/.env.custom) 预填了初始策略：
+runsc 工具环境空闲 3600 秒后暂停，checkpoint 保留 86400 秒，暂停操作超时 300 秒，
+使用 `configured` 存储，并启用故障恢复。可以直接修改这些值；模板阈值与
+`tool_lifecycle()` 在 pause 模式下缺少空闲阈值时的 3600 秒兜底一致。
+
+暂停后，工具环境在下一次数据面调用时自动唤醒；进程状态来自节点本地 checkpoint，
 `pause_policy.retention` 控制恢复点的保留时间。被动命令观察、健康检查和指标探测
 不会唤醒环境。`runtime.tool_failover: true` 在执行异常退出时从最近恢复点恢复，
 只在 `pause` 动作下生效（`delete` 不产生检查点）。两者都只保证单节点；跨节点恢复

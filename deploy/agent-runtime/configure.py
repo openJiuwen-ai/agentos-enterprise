@@ -720,6 +720,12 @@ def _tool_lifecycle_env_overrides(values, sandbox):
     if failover_raw and failover_raw not in ("true", "false"):
         raise ValueError("TOOL_SANDBOX_FAILOVER must be true or false")
     failover = failover_raw == "true" if failover_raw else bool(sandbox.get("failover", False))
+    if action == "pause" and sandbox.get("runtime", "runsc") != "runsc":
+        logging.warning("TOOL_SANDBOX_IDLE_ACTION=pause requires runsc; using delete for %s", sandbox["runtime"])
+        action = "delete"
+    if action == "pause" and sandbox.get("idle_timeout") == 0:
+        logging.warning("TOOL_SANDBOX_IDLE_TIMEOUT=0 disables idle reclaim; idle pause is not applied")
+        action = "delete"
     if action != "pause":
         # Idle deletion leaves neither a checkpoint nor a failover restore source.
         for key in ("idle_action", "pause_policy", "failover"):

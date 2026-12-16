@@ -23,6 +23,7 @@ PAUSE_POLICY = {
 def settings(tmp_path):
     return {
         "profile": "agentos", "python": "/business/bin/python", "ca_file": str(tmp_path / "trust.pem"),
+        "business_env_file": str(tmp_path / "operator.env"),
         "tenant": "test", "namespace": "test", "ingress_url": "http://ingress.test:8080",
         "workspace_root": str(tmp_path / "users"), "gateway": {"home": str(tmp_path / "home")},
         "runtime": {"agent_runtime": "supervisor", "tool_runtime": "runsc", "python_mounts": [],
@@ -152,6 +153,45 @@ def test_dotenv_overrides_compose_lifecycle(tmp_path):
         "timeoutSeconds": 120,
         "storage": "local",
     }
+
+
+def test_shipped_dotenv_matches_tool_lifecycle(settings):
+    template = Path(__file__).resolve().parents[2] / "deploy/jiuwenswarm/.env.custom"
+    settings["business_env_file"] = str(template)
+    settings["runtime"].update(tool_idle_action="pause", tool_failover=True, tool_pause_policy=PAUSE_POLICY)
+    expected = tool_lifecycle(settings["runtime"])
+    configure.normalize_tool_inputs(settings)
+    actual = configure.gateway_config({"sandbox": {}}, settings, deployment_owned=True)["sandbox"]
+    assert {key: actual[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("runtime,idle_timeout,pauses", [
+    ("runsc", 3600, True),
+    ("conch", 3600, False),
+    ("runsc", 0, False),
+])
+def test_shipped_dotenv_lifecycle(tmp_path, runtime, idle_timeout, pauses):
+    from dotenv import dotenv_values
+
+    template = Path(__file__).resolve().parents[2] / "deploy/jiuwenswarm/.env.custom"
+    # Read the shipped threshold unchanged for normal runsc and conch.
+    values = dotenv_values(template, interpolate=False)
+    if idle_timeout == 0:
+        values["TOOL_SANDBOX_IDLE_TIMEOUT"] = "0"
+    path = _env_file(tmp_path, **{
+        key: value for key, value in values.items()
+        if key.startswith(("TOOL_SANDBOX_IDLE_", "TOOL_SANDBOX_PAUSE_"))
+        or key == "TOOL_SANDBOX_FAILOVER"
+    })
+    config = {"sandbox": {"runtime": runtime}}
+    actual = configure.migrate_tool_environment(config, path)["sandbox"]
+    assert actual["idle_timeout"] == idle_timeout
+    if pauses:
+        assert actual["idle_action"] == "pause"
+        assert actual["pause_policy"] == PAUSE_POLICY
+        assert actual["failover"] is True
+    else:
+        assert not {"idle_action", "pause_policy", "failover"}.intersection(actual)
 
 
 def test_dotenv_delete_removes_lifecycle(tmp_path):
