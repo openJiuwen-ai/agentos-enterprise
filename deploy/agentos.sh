@@ -433,11 +433,6 @@ _security_warn_etcd_tls_gaps() {
                     warning "agent-gateway etcd mTLS is not configured (common certificate material missing)"
                 fi
                 ;;
-            jiuwenswarm)
-                # 当前 jiuwenswarm 自身的 etcd 客户端只建 httpx.AsyncClient，
-                # 不加载 CA/客户端证书；即使 endpoint 配成 https 也无法通过 mTLS。
-                warning "jiuwenswarm does not support etcd mTLS in this release; its cron etcd store will fail against mTLS etcd (client loads no CA/client certificate)"
-                ;;
         esac
     done
 }
