@@ -299,6 +299,25 @@ class CheckTests(CertificateFixture):
         self.assertIn("[PASS] common:chain", result.stdout)
         self.assertIn("[SKIP] internal:decrypt", result.stdout)
 
+    def test_ip_only_san_passes_without_dns_san_warning(self) -> None:
+        self._install_profile(
+            "internal",
+            sans=[f"IP:{LOOPBACK_IP}", f"IP:{NODE_IP}"],
+            eku=("serverAuth", "clientAuth"),
+        )
+        self._install_profile(
+            "common",
+            sans=[f"IP:{LOOPBACK_IP}", f"IP:{NODE_IP}"],
+            eku=("serverAuth", "clientAuth"),
+        )
+        config = self._write_config(ingress_vip="")
+        result = self._check(config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[PASS] internal:san", result.stdout)
+        self.assertIn("[PASS] common:san", result.stdout)
+        self.assertNotIn("san-dns", result.stdout)
+        self.assertNotIn("optional DNS SAN", result.stdout)
+
     def test_ha_ingress_vip_must_be_covered_by_common_san(self) -> None:
         self._install_profile("internal")
         self._install_profile("common")

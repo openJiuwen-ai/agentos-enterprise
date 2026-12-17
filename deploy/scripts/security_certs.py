@@ -816,15 +816,12 @@ def _check_san(
     ingress_vip: str = "",
 ) -> None:
     found_ips: set[str] = set()
-    found_dns: set[str] = set()
     for kind, value in info.sans:
         if kind.lower().startswith("ip"):
             try:
                 found_ips.add(str(ipaddress.ip_address(value)))
             except ValueError:
                 continue
-        elif kind.lower() == "dns":
-            found_dns.add(value.lower())
 
     required = _required_ips(profile, node_ip, bridge_ip, ingress_vip)
     missing = required - found_ips
@@ -838,10 +835,6 @@ def _check_san(
         )
     else:
         report.ok(f"{profile}:san", "IP SAN covers " + ", ".join(sorted(required)))
-
-    for name in ("external", "host.docker.internal"):
-        if name not in found_dns:
-            report.warn(f"{profile}:san-dns", f"optional DNS SAN missing: {name}")
 
 
 def _check_key_match(
