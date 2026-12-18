@@ -285,9 +285,30 @@ _security_cert_prepare_units() {
     done
 }
 
+# 生成 systemd wrapper 时固化解释器绝对路径：Deployer 只会在 install/init/up
+# 进程环境提供 PYTHON_BIN/PATH，systemd 启动后的默认 PATH 不含 python3.11，
+# 不能到运行时再解析（否则会回退到系统的 python3）。
+_security_cert_python_bin() {
+    local candidate resolved
+    for candidate in "${PYTHON_BIN:-}" "python${PYTHON_VERSION:-3.11}" python3.11 python3; do
+        [ -n "${candidate}" ] || continue
+        resolved=$(command -v -- "${candidate}" 2>/dev/null || true)
+        case "${resolved}" in
+            /*)
+                if [ -x "${resolved}" ]; then
+                    printf '%s\n' "${resolved}"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
 _install_security_prepare_unit() {
-    local config cert_path deploy_dir unit_dir unit dropin
-    local prepare_script="/usr/local/libexec/agentos-certs-prepare.sh"
+    local config cert_path deploy_dir unit dropin python_bin
+    local unit_dir="${1:-/etc/systemd/system}"
+    local prepare_script="${2:-/usr/local/libexec/agentos-certs-prepare.sh}"
     local prepare_tmp="${prepare_script}.tmp"
     local node_arg=""
     local cert_units before_units=""
@@ -297,26 +318,19 @@ _install_security_prepare_unit() {
     command -v systemctl >/dev/null 2>&1 || return 0
     deploy_dir="${HOME:-/root}/.agentos/deploy"
     [ -f "${deploy_dir}/agentos.sh" ] || deploy_dir="${SCRIPT_DIR}"
-    unit_dir="/etc/systemd/system"
     [ -d "${unit_dir}" ] || return 0
+    python_bin=$(_security_cert_python_bin) \
+        || error "Cannot resolve Python interpreter for agentos-certs-prepare.service"
     [ -n "${BIND_IP}" ] && node_arg="--node-ip ${BIND_IP}"
     cert_units=$(_security_cert_prepare_units "${unit_dir}" | tr '\n' ' ')
     for unit in ${cert_units}; do
         before_units="${before_units:+${before_units} }${unit}.service"
     done
-    install -d -m 0755 /usr/local/libexec
+    install -d -m 0755 "$(dirname "${prepare_script}")"
     cat > "${prepare_tmp}" <<EOF
 #!/bin/bash
 set -euo pipefail
-PY="\${PYTHON_BIN:-}"
-if [ -z "\${PY}" ]; then
-    if command -v python3.11 >/dev/null 2>&1; then
-        PY=python3.11
-    else
-        PY=python3
-    fi
-fi
-exec "\${PY}" -B "${deploy_dir}/scripts/security_certs.py" prepare \\
+exec "${python_bin}" -B "${deploy_dir}/scripts/security_certs.py" prepare \\
   --config "${config}" \\
   ${node_arg} \\
   --local-ips "$(_get_local_ips || true)" \\
@@ -358,8 +372,8 @@ EOF
 
 # 与 _install_security_prepare_unit 对称：卸载/关闭认证时删除 unit、drop-in 与 wrapper。
 _remove_security_prepare_unit() {
-    local unit_dir="/etc/systemd/system"
-    local prepare_script="/usr/local/libexec/agentos-certs-prepare.sh"
+    local unit_dir="${1:-/etc/systemd/system}"
+    local prepare_script="${2:-/usr/local/libexec/agentos-certs-prepare.sh}"
     local unit_file="${unit_dir}/agentos-certs-prepare.service"
     local unit dropin any=0
     [ -e "${unit_file}" ] && any=1
