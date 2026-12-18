@@ -12,6 +12,7 @@ AgentOS configuration has two layers: `deploy/config.yaml` declares the cluster 
 | `cluster_nodes` | Concrete IPv4 addresses of all deployment nodes; required and nonempty for the default AFS backend, without duplicates and including the local IP |
 | `master_nodes` | Master nodes (1 single-machine / 2 HA). gateway / registry start only on the node holding the VIP |
 | `ingress_virtual_ip` | Unified ingress and ingress-role address; Registry binds to it, while Gateway listens on all interfaces by default and advertises it. On a single node use the machine's LAN IP; multi-node uses a dedicated VIP |
+| `agent_memory.remote_url` | Optional shared Agent Memory HTTP service URL (empty by default = disabled; non-loopback hosts must use `https://`, without credentials, query, or fragment). When set, `up` syncs `memory.plugin.remote_url` to the Swarm template and existing user configs and adds the non-loopback origin to AgentServer `allowed_internal_origins` |
 
 Address fields must contain real, reachable IPs. Loopback and unspecified addresses are unsuitable for node inventory or external ingress, and default AFS rejects invalid node addresses. Gateway listener addresses are configured separately below.
 
@@ -36,6 +37,7 @@ cluster:
 | agent-runtime | `.env.custom` and `config.yaml` | `PYTHON_VERSION` (default 3.11), tool inputs below, and `trace_otlp_endpoints` for tracing; see the [ADX runtime guide](../../../deploy/agent-runtime/README.adx.zh.md) |
 | etcd | env vars | `YR_ETCD_CLIENT_PORT` (default 32379) |
 | agent-gateway | env vars | `A2X_REGISTRY_PORT` (default 4003), `A2X_REGISTRY_TLS_*` (mTLS enabled when all three are set) |
+| agent-memory (optional) | `/etc/agentos/agent-memory/config.yaml` + env vars | Opt in via `AGENTOS_MODULES` (before `jiuwenswarm`); defaults to `127.0.0.1:8137` (behind a TLS reverse proxy) and `AGENT_MEMORY_AUTH_MODE=required`, with secrets injected via `/etc/agentos/agent-memory/env` (`0600`); KV/grant/delegation/audit persist to SQLite, while 0.2.0 `key_store` and standalone fulltext index are in-memory (re-issue principal keys after restart) |
 | jiuwenswarm | `deploy/jiuwenswarm/.env.custom` | see below |
 
 ## jiuwenswarm key configuration (.env.custom)

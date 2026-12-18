@@ -12,6 +12,7 @@ AgentOS 的配置分两层：`deploy/config.yaml` 声明集群拓扑；各模块
 | `cluster_nodes` | 所有部署节点的具体 IPv4 名单；默认 AFS 后端必填、非空且不得重复，本机 IP 必须在名单中 |
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway / registry 只在持有 VIP 的节点启动 |
 | `ingress_virtual_ip` | 统一入口及入口角色判定使用的 IP；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。单机填本机局域网 IP；多机填专用 VIP |
+| `agent_memory.remote_url` | 可选共享 Agent Memory HTTP 服务地址（默认空=关闭；非回环地址必须使用 `https://`，禁止内嵌凭据/query/fragment）。配置后 `up` 自动同步 Swarm 模板与存量用户的 `memory.plugin.remote_url`，并把非回环 origin 加入 AgentServer 沙箱 `allowed_internal_origins` |
 
 地址字段均须为可达的真实 IP。回环与通配地址不能作为节点清单或外部入口地址，默认 AFS 会拒绝无效节点地址；Gateway 监听地址由下表单独配置。
 
@@ -36,6 +37,7 @@ cluster:
 | agent-runtime | `.env.custom` + config.yaml | `PYTHON_VERSION`（默认 3.11）、下表工具参数；tracing 使用 config.yaml 顶层 `trace_otlp_endpoints`，详见 [ADX 运行时部署](../../../deploy/agent-runtime/README.adx.zh.md) |
 | etcd | 环境变量 | `YR_ETCD_CLIENT_PORT`（默认 32379） |
 | agent-gateway | 环境变量 | `A2X_REGISTRY_PORT`（默认 4003）、`A2X_REGISTRY_TLS_*`（三者齐全开启 mTLS） |
+| agent-memory（可选） | `/etc/agentos/agent-memory/config.yaml` + 环境变量 | 通过 `AGENTOS_MODULES` 显式加入（置于 `jiuwenswarm` 之前）；默认 `127.0.0.1:8137`（前接 TLS 反代）、`AGENT_MEMORY_AUTH_MODE=required`，密钥经 `/etc/agentos/agent-memory/env`（0600）注入；KV/授权/委托/审计默认 SQLite 落盘，0.2.0 单机 `key_store` 与全文索引为内存态（重启后需重签用户 key） |
 | jiuwenswarm | `deploy/jiuwenswarm/.env.custom` | 见下表 |
 
 ## jiuwenswarm 关键配置（.env.custom）
