@@ -72,6 +72,67 @@ _security_cert_prepare_units {tmp_path.as_posix()}
     assert units.count('jiuwenswarm-gateway') == 1
 
 
+@pytest.mark.parametrize('source', ['python_bin_env', 'path'])
+def test_certificate_prepare_unit_pins_python_interpreter(tmp_path, source):
+    deployer_bin = tmp_path / 'deployer-bin'
+    deployer_bin.mkdir()
+    python311 = deployer_bin / 'python3.11'
+    python311.write_text('#!/bin/bash\necho PY311\n', encoding='utf-8')
+    python311.chmod(0o755)
+    system_bin = tmp_path / 'system-bin'
+    system_bin.mkdir()
+    python39 = system_bin / 'python3'
+    python39.write_text('#!/bin/bash\necho PY39 >&2\nexit 1\n', encoding='utf-8')
+    python39.chmod(0o755)
+    home = tmp_path / 'home'
+    deploy = home / '.agentos' / 'deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'agentos.sh').write_text('', encoding='utf-8')
+    unit_dir = tmp_path / 'systemd'
+    unit_dir.mkdir()
+    prepare_script = tmp_path / 'libexec' / 'agentos-certs-prepare.sh'
+    install_path = (
+        f'{deployer_bin}:{system_bin}:/usr/bin:/bin'
+        if source == 'path'
+        else f'{system_bin}:/usr/bin:/bin'
+    )
+    python_bin_line = f'PYTHON_BIN={python311}' if source == 'python_bin_env' else 'unset PYTHON_BIN'
+    script = f'''set -euo pipefail
+HOME={home}
+PYTHON_VERSION=3.11
+MODULES=(agent-runtime etcd)
+BIND_IP=
+AGENTOS_CERT_RUNTIME_DIR={tmp_path / 'run'}
+error() {{ echo "ERROR:$*" >&2; exit 1; }}
+warning() {{ echo "WARN:$*" >&2; }}
+_security_config_path() {{ echo "{tmp_path / 'config.yaml'}"; }}
+_security_certificate_path() {{ echo "/external/certs"; }}
+_get_local_ips() {{ echo "127.0.0.1"; }}
+_security_cert_prepare_units() {{ printf '%s\\n' agentos-etcd; }}
+systemctl() {{ return 0; }}
+{python_bin_line}
+PATH={install_path}
+''' + function('_security_cert_python_bin') + '\n' + function('_install_security_prepare_unit') + f'''
+_install_security_prepare_unit "{unit_dir}" "{prepare_script}"
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    wrapper = prepare_script.read_text(encoding='utf-8')
+    assert str(python311) in wrapper
+    unit_file = unit_dir / 'agentos-certs-prepare.service'
+    assert f'ExecStart={prepare_script}' in unit_file.read_text(encoding='utf-8')
+    run = subprocess.run(
+        [str(prepare_script)],
+        env={'PATH': str(system_bin), 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == 'PY311'
+    assert 'PY39' not in run.stderr
+
+
 def test_running_named_gateway_instance_blocks_certificate_cleanup():
     script = '''
 systemctl() {
