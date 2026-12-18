@@ -1,6 +1,6 @@
 # agentos 命令参考
 
-`deploy/agentos.sh` 是统一部署入口，按 `MODULES` 数组声明的顺序编排各组件。当前注册模块：`etcd`、`workspace-storage` / `afs`（按存储后端二选一）、`jiuwenbox`、`agent-runtime`、`redis`、`agent-gateway`、`jiuwenswarm`。
+`deploy/agentos.sh` 是统一部署入口，按 `MODULES` 数组声明的顺序编排各组件。当前注册模块：`etcd`、`workspace-storage` / `afs`（按存储后端二选一）、`jiuwenbox`、`agent-runtime`、`redis`、`agent-gateway`、`jiuwenswarm`、`skillscan`、[system-mcp-server](../how-to/system-mcp-server.md)。
 
 ## 生命周期
 

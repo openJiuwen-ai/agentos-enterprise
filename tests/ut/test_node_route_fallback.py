@@ -81,6 +81,63 @@ class NodeRouteFallbackTests(unittest.TestCase):
             with self.subTest(requested=requested), self.assertRaises(ValueError):
                 config.select_adx_node_ip(LEGACY, f"{WORKER} {LOOPBACK} {UNSPECIFIED}", requested)
 
+    def test_invalid_node_address_stops_up_before_mcp_preparation(self):
+        source = (ROOT / "deploy/agentos.sh").read_text(encoding="utf-8")
+
+        def shell_function(name):
+            start = source.index(name + "() {")
+            return source[start:source.index("\n}", start) + 2]
+
+        # Actual deployment functions and config.py; later hooks are isolated so
+        # the test cannot start or stop system services.
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            config_path = temp / "config.yaml"
+            config_path.write_text(json.dumps({"cluster": dict(LEGACY, cluster_nodes=[WORKER])}))
+            destination = temp / "persistent/config.yaml"
+            destination.parent.mkdir()
+            destination.write_text(config_path.read_text())
+            destination.with_name(".config.yaml.last-sync").write_text(config_path.read_text())
+            called = temp / "mcp-called"
+            prefix = f'''set -euo pipefail
+SCRIPT_DIR={str(ROOT / "deploy").replace(chr(92), "/")!r}
+BIND_IP="$1"
+LOCAL_IPS="$2"
+_get_local_ips() {{ printf '%s\\n' "$LOCAL_IPS"; }}
+python3() {{ command "$TEST_PYTHON" "$@" --destination "$TEST_DEST"; }}
+info() {{ :; }}
+error() {{ exit 1; }}
+_prepare_security_certs() {{ :; }}
+ensure_agentos_user() {{ :; }}
+ensure_etcd_ready() {{ :; }}
+ensure_redis_ready() {{ :; }}
+modules_include() {{ [ "$2" = system-mcp-server ]; }}
+modules_for_hook() {{ :; }}
+_reset_failed_cert_consumers() {{ :; }}
+run_hooks() {{ touch "$TEST_CALLED"; }}
+_install_security_prepare_unit() {{ :; }}
+_print_summary() {{ :; }}
+MODULES=(system-mcp-server)
+'''
+            # Supply the temporary inventory while keeping the real config.py.
+            node_fn = shell_function("_prepare_node_config").replace(
+                '${SCRIPT_DIR}/config.yaml', str(config_path).replace("\\", "/")
+            )
+            script = prefix + node_fn + "\n" + shell_function("deploy_up") + "\ndeploy_up\n"
+            env = dict(os.environ, TEST_PYTHON=sys.executable,
+                       TEST_DEST=str(destination), TEST_CALLED=str(called))
+            for requested in (LOOPBACK, UNSPECIFIED):
+                with self.subTest(requested=requested):
+                    result = subprocess.run(["bash", "-c", script, "test", requested,
+                                             f"{WORKER} {LOOPBACK} {UNSPECIFIED}"],
+                                            capture_output=True, text=True, env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(called.exists())
+            result = subprocess.run(["bash", "-c", script, "test", WORKER, WORKER],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(called.is_file())
+
     def test_present_inventory_selects_its_only_local_match_without_a_route_lookup(self):
         inventory = dict(LEGACY, cluster_nodes=[MASTER, WORKER])
         with mock.patch.object(config.subprocess, "run") as lookup:

@@ -1,6 +1,6 @@
 # agentos Command Reference
 
-`deploy/agentos.sh` is the unified deployment entry point; it orchestrates components in the order declared by the `MODULES` array. Currently registered modules: `etcd`, `workspace-storage` / `afs` (one storage backend), `jiuwenbox`, `agent-runtime`, `redis`, `agent-gateway`, `jiuwenswarm`.
+`deploy/agentos.sh` is the unified deployment entry point; it orchestrates components in the order declared by the `MODULES` array. Currently registered modules: `etcd`, `workspace-storage` / `afs` (one storage backend), `jiuwenbox`, `agent-runtime`, `redis`, `agent-gateway`, `jiuwenswarm`, `skillscan`, [system-mcp-server](../how-to/system-mcp-server.md).
 
 ## Lifecycle
 
