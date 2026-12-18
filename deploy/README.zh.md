@@ -451,6 +451,7 @@ Agent 分布式运行时模块，具体选型为 **Agent DX 集群**（通过 `a
 
 运行策略使用 `agent-runtime/defaults/` 中的固定 YAML，用户只配置集群 IP。
 脚本准备私有环境绑定，由 ADX 原生变量展开，详见 [ADX 部署说明](agent-runtime/README.adx.zh.md)。
+Workspace owner 软亲和默认开启；执行 `up`/`restart` 前设置 `AGENTOS_WORKSPACE_AFFINITY_ENABLED=false` 可关闭（显式设置需要支持 `workspace_affinity.enabled` 的 ADX 包）。
 `master-nodes` 查询全部 Master IP；`coordinator-ip` 查询首个 Master IP，用于 Worker 引导连接。
 
 `up` 默认 systemd 托管（`--no-systemd` 切进程模式）；`down` 停止本机组件；

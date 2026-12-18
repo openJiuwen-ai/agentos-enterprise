@@ -19,6 +19,7 @@ Python 继续使用 `PYTHON_VERSION`（兼容旧 `YR_PYTHON_VERSION`）；
 AgentServer 资源使用 `AGENTOS_BUILTIN_AGENT_CPU/MEMORY`。命令行显式指定的解释器仍可用
 `ADX_BUSINESS_PYTHON` 覆盖。节点入口、Python 挂载、凭据路径与镜像目录由部署上下文生成。
 workspace 根目录与运行账号沿用 Workspace 组件的 `WORKSPACE_ACCESS_ROOT/WORKSPACE_USER`。
+Workspace owner 软亲和默认开启；执行 `up` 或 `restart` 前设置 `AGENTOS_WORKSPACE_AFFINITY_ENABLED=false` 可关闭（显式开启用 `true`）。未设置时不下发 `enabled`，兼容旧版 ADX；显式设置需要支持 `workspace_affinity.enabled` 的 ADX 包。
 
 业务参数优先级为：非空 `.env.custom` > 已安装 `.env` > 部署默认值。
 安装时将本次安装包的 deploy 目录复制到 `~/.agentos/deploy`，替换原部署目录。

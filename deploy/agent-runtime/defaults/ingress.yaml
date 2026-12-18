@@ -21,6 +21,7 @@ service_overrides:
       server_name: "${ADX_TLS_SERVER_NAME}"
       # Workspace 亲和：按 /home/agentos/users/<owner> 查本机 Workspace API 取归属节点。
       # 每节点 API 共享 etcd 归属，查询本机即可回答全部 owner；解析失败按 fail_open 降级。
+      # 默认开启；执行 up/restart 前设置 AGENTOS_WORKSPACE_AFFINITY_ENABLED=false 可关闭。
       workspace_affinity:
         root: /home/agentos/users
         endpoints:

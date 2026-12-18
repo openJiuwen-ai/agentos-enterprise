@@ -573,3 +573,34 @@ def test_operator_inputs_accept_unconfigured_gateway_sandbox(settings, tmp_path,
     deploy.normalize_tool_inputs(settings)
     assert settings["runtime"]["tool_runtime"] == "conch"
     assert settings["runtime"]["tool_image"] == "custom:conch"
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, None),
+    ("true", True),
+    ("false", False),
+    ("1", True),
+    ("0", False),
+])
+def test_ingress_workspace_affinity_env(tmp_path, monkeypatch, value, expected):
+    monkeypatch.setattr(ingress, "load_settings", lambda _: {"runtime": {}})
+    if value is None:
+        monkeypatch.delenv("AGENTOS_WORKSPACE_AFFINITY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("AGENTOS_WORKSPACE_AFFINITY_ENABLED", value)
+    output = tmp_path / "ingress.yaml"
+    ingress.write_ingress_config(output, tmp_path / "deployment.env")
+    affinity = yaml.safe_load(output.read_text())["service_overrides"]["apiserver"]["config"]["workspace_affinity"]
+    assert affinity["root"] == "/home/agentos/users"
+    if expected is None:
+        assert "enabled" not in affinity
+    else:
+        assert affinity["enabled"] is expected
+
+
+@pytest.mark.parametrize("value", ["maybe", "2"])
+def test_ingress_rejects_invalid_workspace_affinity_env(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(ingress, "load_settings", lambda _: {"runtime": {}})
+    monkeypatch.setenv("AGENTOS_WORKSPACE_AFFINITY_ENABLED", value)
+    with pytest.raises(ValueError, match="AGENTOS_WORKSPACE_AFFINITY_ENABLED"):
+        ingress.write_ingress_config(tmp_path / "ingress.yaml", tmp_path / "deployment.env")

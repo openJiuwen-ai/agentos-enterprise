@@ -455,6 +455,13 @@ def write_ingress_config(output, environment_file):
         config["service_overrides"]["apiserver"]["config"]["allowed_local_rootfs_dirs"] = (
             literal_deployment_value(allowed_dirs)
         )
+    affinity_enabled = os.environ.get("AGENTOS_WORKSPACE_AFFINITY_ENABLED", "").strip().lower()
+    if affinity_enabled:
+        if affinity_enabled not in ("true", "false", "1", "0"):
+            raise ValueError("AGENTOS_WORKSPACE_AFFINITY_ENABLED must be true/false or 1/0")
+        config["service_overrides"]["apiserver"]["config"]["workspace_affinity"]["enabled"] = (
+            affinity_enabled in ("true", "1")
+        )
     if _tls_mode(environment_file) != "mtls":
         _strip_network_tls(config["service_overrides"]["apiserver"]["config"])
         ingress_config = config["service_overrides"]["ingress"]["config"]
