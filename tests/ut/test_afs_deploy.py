@@ -1421,6 +1421,45 @@ class AfsDeployHelpersTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("access_path", result.stderr)
 
+    def test_workspace_api_commands_use_internal_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ca, cert, key = (Path(tmp) / name for name in ("ca.crt", "server.crt", "server.key"))
+            for path in (ca, cert, key):
+                path.touch()
+            for command in ("user-exists", "user-delete"):
+                result = self._run_strict(
+                    'curl() { echo "$*" >> "$TRACE"; printf "{}\\n200"; }\n'
+                    f'main {command} alice\n',
+                    AFS_CREATE_MODE="api", TRACE=Path(tmp) / command,
+                    FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+                    AGENTOS_CERT_CA=ca, AGENTOS_CERT_INTERNAL_CERT=cert, AGENTOS_CERT_INTERNAL_KEY=key,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = (Path(tmp) / command).read_text()
+                self.assertIn(f"https://{LOOPBACK}:18889/v1/workspaces/alice", args)
+                self.assertIn(f"--cacert {ca}", args)
+                self.assertIn(f"--cert {cert}", args)
+                self.assertIn(f"--key {key}", args)
+
+    def test_workspace_lookup_invalid_config_is_not_absence(self):
+        result = self._run_strict("main user-exists alice\n", AFS_CREATE_MODE="invalid")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("AFS_CREATE_MODE", result.stderr)
+        self.assertNotIn("AFS_WORKSPACE=absent", result.stdout)
+
+    def test_workspace_lookup_missing_identity_is_not_absence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "curl"
+            result = self._run_strict(
+                'curl() { touch "$TRACE"; }\nmain user-exists alice\n',
+                AFS_CREATE_MODE="api", TRACE=trace,
+                FAKE_SECURITY_CERTIFICATE_PATH="/secure/external",
+                AGENTOS_CERT_RUNTIME_DIR=tmp,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(trace.exists())
+            self.assertNotIn("AFS_WORKSPACE=absent", result.stdout)
+
     def test_user_exists_api_present_reports_access_path(self):
         """user-exists api 分支：200 → present + access_path（供 --force 前置校验）。"""
         with tempfile.TemporaryDirectory() as tmp:

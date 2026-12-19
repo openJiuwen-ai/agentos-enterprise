@@ -300,10 +300,13 @@ class LocalImageTests(unittest.TestCase):
     def test_registered_dormant_workspace_is_discovered_without_autofs_readdir(self):
         config, settings = self.historical_settings({"type": "yuanrong", "executor": "conch", "image": "private:conch"})
         settings["profile"] = "agentos"
-        response = io.BytesIO(json.dumps({"items": [{"owner": "alice"}], "total": 1}).encode())
-        with patch.object(Path, "glob", return_value=[]), patch("urllib.request.urlopen", return_value=response), \
+        with patch.object(Path, "iterdir", return_value=[]), patch("http.client.HTTPConnection") as client, \
                 patch.object(images, "docker") as docker:
+            response = client.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"items": [{"owner": "alice"}], "total": 1}'
             result = images.requested_conch_images(settings)
+            client.return_value.request.assert_called_once_with("GET", "/v1/workspaces")
         self.assertEqual(result, {"private:conch": {"template_name": "private:conch"}})
         docker.assert_not_called()
         self.assertIn("private:conch", config.read_text())

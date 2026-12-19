@@ -31,8 +31,11 @@ success() { echo -e "\033[32m✅ $@\033[0m" >&2; }
 warning() { echo -e "\033[33m⚠️  $@\033[0m" >&2; }
 # _AFS_ERROR_EMITTED: error() 已给出人话错误时，ERR trap 不再重复打印调用栈噪音
 _AFS_ERROR_EMITTED=""
-error()   { _AFS_ERROR_EMITTED="yes"; echo -e "\033[31m❌ $@\033[0m" >&2; exit 1; }
-# 同 error，但用指定退出码（如 user-exists 的 2 = 判不出来）。
+error() {
+    # user-exists reserves exit 1 for a confirmed absence.
+    if [ "${CMD:-}" = "user-exists" ]; then error_exit 2 "$@"; fi
+    error_exit 1 "$@"
+}
 error_exit() { local c="$1"; shift; _AFS_ERROR_EMITTED="yes"; echo -e "\033[31m❌ $@\033[0m" >&2; exit "${c}"; }
 
 # ===== 未捕获失败的兜底诊断 =====
@@ -157,7 +160,6 @@ _afs_load_config() {
     : "${AFS_META_REST_PORT:="7401"}"
     : "${AFS_NODE_GRPC_PORT:="7500"}"
     : "${AFS_NODE_REST_PORT:="7501"}"
-    # workspace API listen：AFS 实现为 plain HTTP 无认证，默认收口 127.0.0.1；
     : "${AFS_WORKSPACE_API_LISTEN:="127.0.0.1:18889"}"
     : "${AFS_WORKSPACE_API_ENABLED:="yes"}"   # 与 afs.conf 同步：API 已落地，默认开
     : "${AFS_EGRESS_ROOT:="/home/agentos/users"}"
@@ -561,6 +563,22 @@ _afs_tls_enabled() {
     [ -n "${AGENTOS_CERT_CA:-}" ] \
         && [ -n "${AGENTOS_CERT_INTERNAL_CERT:-}" ] \
         && [ -n "${AGENTOS_CERT_INTERNAL_KEY:-}" ]
+}
+
+_afs_workspace_base_url() {
+    local scheme=http
+    if _afs_tls_enabled; then scheme=https; fi
+    printf '%s://%s' "${scheme}" "${AFS_WORKSPACE_API_LISTEN}"
+}
+
+_afs_curl() {
+    local url="$1"
+    shift
+    local -a args=()
+    if [[ "${url}" == https://* ]]; then
+        args=(--cacert "${AGENTOS_CERT_CA}" --cert "${AGENTOS_CERT_INTERNAL_CERT}" --key "${AGENTOS_CERT_INTERNAL_KEY}")
+    fi
+    curl -q --noproxy '*' "${args[@]}" "$@" "${url}"
 }
 
 # ===== 渲染 =====
@@ -1368,13 +1386,17 @@ afs_do_install() {
 _afs_wait_http() {
     local url="$1" tries="${2:-30}"
     local i
+    if ! command -v curl >/dev/null 2>&1 && [[ "${url}" == https://* ]]; then
+        warning "AFS mTLS readiness checks require curl"
+        return 1
+    fi
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         warning "AFS readiness checks require curl or wget; neither is installed"
         return 1
     fi
     for i in $(seq 1 "${tries}"); do
         if command -v curl >/dev/null 2>&1; then
-            curl -fsS --max-time 2 "${url}" >/dev/null 2>&1 && return 0
+            _afs_curl "${url}" -fsS --max-time 2 >/dev/null 2>&1 && return 0
         elif command -v wget >/dev/null 2>&1; then
             wget -q -T 2 -O /dev/null "${url}" >/dev/null 2>&1 && return 0
         fi
@@ -1552,7 +1574,7 @@ afs_do_up() {
     # workspace API 探活（AFS_WORKSPACE_API_ENABLED=yes 时；路由 /healthz 已落地）。
     # listen 取 AFS_WORKSPACE_API_LISTEN 的 host:port（默认 127.0.0.1:18889）。
     if [ "${AFS_WORKSPACE_API_ENABLED}" = "yes" ]; then
-        _afs_wait_http "http://${AFS_WORKSPACE_API_LISTEN}/healthz" 20 \
+        _afs_wait_http "$(_afs_workspace_base_url)/healthz" 20 \
             || error "afs-node workspace API /healthz not ready at ${AFS_WORKSPACE_API_LISTEN} (check 'systemctl status agentos-afs-node' and node.toml [ownerfs_workspace_api])"
     fi
 
@@ -1775,7 +1797,7 @@ afs_do_status() {
     # workspace API（enabled 时；路由 /healthz 已落地）。node 未跑时不出行（与
     # afs-meta/afs-node 行口径一致），enabled 且 node active 但探不活必须 failed。
     if [ "${AFS_WORKSPACE_API_ENABLED}" = "yes" ] && systemctl is-active --quiet agentos-afs-node 2>/dev/null; then
-        _afs_wait_http "http://${AFS_WORKSPACE_API_LISTEN}/healthz" 1 \
+        ( _afs_resolve_tls_mode && _afs_wait_http "$(_afs_workspace_base_url)/healthz" 1 ) \
             && echo "afs|workspace-api|running|/healthz ok at ${AFS_WORKSPACE_API_LISTEN}" \
             || { echo "afs|workspace-api|failed|/healthz not ready at ${AFS_WORKSPACE_API_LISTEN}"; rc=1; }
     fi
@@ -1830,12 +1852,12 @@ _afs_create_workspace() {
         printf '%s\n%s\n' "${fuse_dir}" "${_AFS_CREATE_ACCESS_PATH%/}"
         return 0
     fi
-    local api_url="http://${AFS_WORKSPACE_API_LISTEN}/v1/workspaces" body resp
+    local api_url="$(_afs_workspace_base_url)/v1/workspaces" body resp
     body="{\"owner\":\"${owner}\"}"
     [ -n "${AFS_WORKSPACE_DEFAULT_UID}" ] && body="{\"owner\":\"${owner}\",\"uid\":${AFS_WORKSPACE_DEFAULT_UID},\"gid\":${AFS_WORKSPACE_DEFAULT_GID:-${AFS_WORKSPACE_DEFAULT_UID}}}"
     command -v curl >/dev/null 2>&1 \
         || error "AFS_CREATE_MODE=api requires curl (POST ${api_url})"
-    resp=$(curl -fsS --max-time 30 -H "Content-Type: application/json" -d "${body}" "${api_url}" 2>&1) \
+    resp=$(_afs_curl "${api_url}" -fsS --max-time 30 -H "Content-Type: application/json" -d "${body}" 2>&1) \
         || error "workspace API create failed for '${owner}' (POST ${api_url}): ${resp}"
     # 解析 access_path + node_id（python 解析最稳，脚本自身已依赖 python 推导角色）
     local access_path node_id
@@ -1927,10 +1949,10 @@ afs_do_user_exists() {
     fi
     if [ "${AFS_CREATE_MODE}" = "api" ]; then
         # 归属对端的 root 不在本机 FUSE 里，须问 meta。
-        local api_url="http://${AFS_WORKSPACE_API_LISTEN}/v1/workspaces/${owner}" code body
+        local api_url="$(_afs_workspace_base_url)/v1/workspaces/${owner}" code body
         command -v curl >/dev/null 2>&1 \
             || error "AFS_CREATE_MODE=api requires curl (GET ${api_url})"
-        body=$(curl -sS -w '\n%{http_code}' --max-time 10 "${api_url}" 2>/dev/null) || body=$'\n000'
+        body=$(_afs_curl "${api_url}" -sS -w '\n%{http_code}' --max-time 10 2>/dev/null) || body=$'\n000'
         code="${body##*$'\n'}"
         case "${code}" in
             200)
@@ -1993,10 +2015,10 @@ afs_do_user_delete() {
     # ---- api 模式: DELETE /v1/workspaces/<owner>?force=true ----
     # force=true: 非空 workspace 一并删除（数据入 .ownerfs-trash）；不带 force 只删
     # 空 workspace，非空返回错误。create-user --force 语义对应 force=true。
-    local api_url="http://${AFS_WORKSPACE_API_LISTEN}/v1/workspaces/${owner}?force=true" resp
+    local api_url="$(_afs_workspace_base_url)/v1/workspaces/${owner}?force=true" resp
     command -v curl >/dev/null 2>&1 \
         || error "AFS_CREATE_MODE=api requires curl (DELETE ${api_url})"
-    resp=$(curl -fsS --max-time 60 -X DELETE "${api_url}" 2>&1) \
+    resp=$(_afs_curl "${api_url}" -fsS --max-time 60 -X DELETE 2>&1) \
         || error "workspace API delete failed for '${owner}' (DELETE ${api_url}): ${resp}"
     success "workspace removed via API (data archived to .ownerfs-trash): ${resp}"
     return 0
@@ -2080,8 +2102,11 @@ EOF
 }
 
 main() {
-    _afs_load_config
     parse_args "$@"
+    _afs_load_config
+    if [[ "${CMD}" == user-* && "${AFS_CREATE_MODE}" == api ]]; then
+        _afs_resolve_tls_mode
+    fi
     case "${CMD}" in
         install)   afs_do_install ;;
         up)        afs_do_up ;;

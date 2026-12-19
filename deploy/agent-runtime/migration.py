@@ -262,15 +262,30 @@ def configuration_paths(settings: dict) -> list:
     """Include dormant autofs users recorded by the local Workspace service."""
     import json
     from pathlib import Path
-    import urllib.request
+    import http.client
+    import ssl
+    from contextlib import closing
     root = Path(settings['workspace_root'])
     # Enumerate names without statting each autofs child. A stale NFS handle
     # belongs to one user and must not abort node-wide configuration discovery.
     paths = {child / '.jiuwenswarm/config/config.yaml' for child in root.iterdir()} if root.is_dir() else set()
     if settings.get('profile') == 'agentos':
+        tls = settings.get('workspace_api_tls')
+        if tls:
+            context = ssl.create_default_context(cafile=tls['cafile'])
+            context.load_cert_chain(tls['certfile'], tls['keyfile'])
+            connection = http.client.HTTPSConnection('127.0.0.1', 18889, timeout=3, context=context)
+        else:
+            connection = http.client.HTTPConnection('127.0.0.1', 18889, timeout=3)
         try:
-            with urllib.request.urlopen('http://127.0.0.1:18889/v1/workspaces', timeout=3) as response:
-                records = json.load(response)
+            with closing(connection):
+                connection.request('GET', '/v1/workspaces')
+                with connection.getresponse() as response:
+                    if response.status in (401, 403):
+                        raise RuntimeError(f'Workspace inventory authentication failed: HTTP {response.status}')
+                    if response.status != 200:
+                        raise ValueError(f'Workspace inventory returned HTTP {response.status}')
+                    records = json.load(response)
             if isinstance(records, dict):
                 records = records.get('items', records.get('workspaces', []))
             for record in records:
@@ -278,7 +293,9 @@ def configuration_paths(settings: dict) -> list:
                 if (isinstance(owner, str) and owner not in ('.', '..')
                         and re.fullmatch(r'[A-Za-z0-9_.@+-]+', owner)):
                     paths.add(root / owner / '.jiuwenswarm/config/config.yaml')
-        except (OSError, ValueError, TypeError):
+        except ssl.SSLError:
+            raise
+        except (OSError, ValueError, TypeError, http.client.HTTPException):
             # Installation may precede Workspace service startup. Visible homes
             # participate now; the up preflight enumerates the service again.
             logger.warning('Workspace inventory unavailable; migrating visible user configurations only')

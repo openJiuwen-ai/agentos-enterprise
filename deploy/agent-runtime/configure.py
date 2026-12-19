@@ -276,6 +276,12 @@ def deployment_context(document, variables):
         "shared_workspace_sqlite": agentos,
     }.items():
         settings.setdefault(key, value)
+    if variables.get("AGENTOS_STORAGE_BACKEND") == "afs" and variables.get("ADX_TLS_MODE") == "mtls":
+        settings["workspace_api_tls"] = {
+            "cafile": variables["ADX_TLS_CA"],
+            "certfile": variables["ADX_TLS_CERT"],
+            "keyfile": variables["ADX_TLS_KEY"],
+        }
     options = settings.setdefault("gateway", {})
     agentos = settings["profile"] == "agentos"
     for key, value in {
@@ -1503,6 +1509,8 @@ def load_identity(path=None, bindings=None):
 def load_settings(path=None, bindings=None):
     variables = dict(os.environ)
     if bindings:
+        # Pre-mTLS Workspace deployments have no backend in the file. Ignore the new install's backend.
+        variables.pop("AGENTOS_STORAGE_BACKEND", None)
         variables.update(read_environment(bindings))
         variables.setdefault("ADX_CONFIG_DIR", str(Path(bindings).parent))
     settings = resolve_settings(read_yaml(path) if path is not None else {}, variables)
