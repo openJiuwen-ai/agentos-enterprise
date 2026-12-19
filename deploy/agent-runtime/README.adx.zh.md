@@ -6,7 +6,9 @@ AgentServer 默认使用 Supervisor；工具后端沿用
 切换后端时需同时选择该后端支持的镜像或已注册绑定。
 ADX 通用组件的旧配置默认行为保持不变，本目录显式生成 AgentOS 所需策略。
 
-Gateway 的 WebChannel 默认监听 `0.0.0.0:19000`，支持远程客户端直连。
+无证书时 Gateway 的 WebChannel 默认监听 `0.0.0.0:19000`。启用证书后，HTTPS/WSS 绑定
+`127.0.0.1`，同端口的 HTTP/WS 兼容入口默认绑定 `ADX_NODE_IP`，可在 `.env.custom`
+用 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 指定本机 IPv4 地址或设为 `off` 关闭。
 AgentOS 前端由管理面提供，Swarm 静态 Web 服务（`jiuwenswarm-web`）默认不部署；
 仅显式执行 Swarm 制品的 `deploy.sh up web` 做浏览器直访调试时，
 才会在 `0.0.0.0:5173` 启动并代理到 `127.0.0.1:19000`。

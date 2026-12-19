@@ -464,6 +464,7 @@ _prepare_security_certs() {
         info "Request authentication disabled (security.certificate_path empty); skipping certificate preparation"
         _remove_security_prepare_unit
         unset AGENTOS_CERT_CA AGENTOS_CERT_INTERNAL_CERT AGENTOS_CERT_INTERNAL_KEY
+        unset AGENTOS_CERT_PUBLIC_CERT AGENTOS_CERT_PUBLIC_KEY
         return 0
     fi
     _install_security_prepare_unit

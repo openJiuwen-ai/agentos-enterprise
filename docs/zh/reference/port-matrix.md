@@ -5,7 +5,7 @@
 | 组件 | systemd 单元 | 端口 | 绑定地址 | 协议 | 接口语义 |
 |---|---|---|---|---|---|
 | Gateway | jiuwenswarm-gateway | **19001** | 0.0.0.0（默认，可配置） | 以交付 Gateway 协议为准 | Gateway 客户端入口 |
-| Gateway Web/WS | jiuwenswarm-gateway | **19000** | 0.0.0.0（默认，可配置） | HTTP/WebSocket（证书模式下 HTTPS/WSS） | Gateway WebChannel；不是静态前端 |
+| Gateway Web/WS | jiuwenswarm-gateway | **19000** | 无证书时默认 0.0.0.0。启用证书后为 127.0.0.1 和节点业务 IP | 回环 HTTPS/WSS，业务 IP 上的兼容 HTTP/WS 可关闭 | [Gateway WebChannel 配置](cluster-config.md) |
 | JiuwenSwarm 静态 Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | 仅显式 `up web` 调试时启动；AgentOS 默认不部署（前端由管理面提供） |
 | 业务 SSH（按需） | 由业务组件决定 | **2223** | 由业务组件决定 | SSH | 部署配置提供 SSH_PORT 默认值；实际入口与启用状态以交付组件为准 |
 | A2X 注册中心 | agent-gateway 模块 | **4003** | 主机ip | HTTP/REST | agent-registry |
