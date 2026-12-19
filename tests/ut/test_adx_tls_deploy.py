@@ -211,6 +211,104 @@ class AdxTlsDeployTests(unittest.TestCase):
         )
         self.assertEqual(coordinator["tls"], {"mode": "network", "peers": {}})
 
+    def test_prepare_resolves_workspace_tls_before_building_application_settings(self):
+        for backend, strict in (("afs", True), ("", True), (None, True), ("afs", False), ("autofs-nfs", True)):
+            with self.subTest(backend=backend, strict=strict), tempfile.TemporaryDirectory() as directory:
+                config = Path(directory) / "config.yaml"
+                config.write_text(json.dumps(dict(self.config(strict), cluster={"master_nodes": [NODE_IP]})))
+                env = dict(self.material_env(), AGENTOS_STORAGE_BACKEND=backend or "")
+                context = {}
+
+                application_settings = self.module.application_settings
+
+                def resolve(values):
+                    context.update(application_settings(values))
+                    return context
+
+                with mock.patch.dict(os.environ, env), mock.patch.object(
+                    self.module, "application_settings", side_effect=resolve
+                ):
+                    if backend is None:
+                        os.environ.pop("AGENTOS_STORAGE_BACKEND")
+                    with self.assertRaisesRegex(ValueError, "client credential is missing"):
+                        self.module.prepare_environment(
+                            config, Path(directory) / "deployment.env", NODE_IP, "python3", directory,
+                            sandbox_bridge=False,
+                        )
+                expected = {"cafile": str(self.ca), "certfile": str(self.cert), "keyfile": str(self.key)}
+                self.assertEqual(context.get("workspace_api_tls"), expected if strict and backend != "autofs-nfs" else None)
+
+    def test_workspace_affinity_and_inventory_follow_afs_tls(self):
+        application = self.module.application_module()
+        for backend, mode, scheme in (
+            ("afs", "mtls", "https"),
+            ("afs", "network", "http"),
+            ("autofs-nfs", "mtls", "http"),
+        ):
+            values = {
+                "ADX_CONFIG_DIR": self.directory.name,
+                "ADX_TLS_MODE": mode,
+                "AGENTOS_STORAGE_BACKEND": backend,
+                "ADX_TLS_CA": str(self.ca),
+                "ADX_TLS_CERT": str(self.cert),
+                "ADX_TLS_KEY": str(self.key),
+            }
+            environment = Path(self.directory.name) / "deployment.env"
+            self.module.write_environment(environment, values)
+            settings = application.load_settings(bindings=environment)
+            output = Path(self.directory.name) / "ingress.yaml"
+            self.module.write_ingress_config(output, environment)
+            default = Path(self.directory.name) / "default-ingress.yaml"
+            self.module.write_default_config(default, "ingress", environment)
+            for path in (output, default):
+                api = self.module.read_yaml(path)["service_overrides"]["apiserver"]["config"]
+                self.assertEqual(api["workspace_affinity"]["endpoints"], [f"{scheme}://127.0.0.1:18889"])
+            settings["workspace_root"] = self.directory.name
+            with mock.patch("http.client.HTTPConnection") as plain, mock.patch("http.client.HTTPSConnection") as secure:
+                expected, other = (secure, plain) if scheme == "https" else (plain, secure)
+                response = expected.return_value.getresponse.return_value.__enter__.return_value
+                response.status = 200
+                response.read.return_value = b'[{"owner":"alice"}]'
+                paths = application.migration_module().configuration_paths(settings)
+                expected.return_value.request.assert_called_once_with("GET", "/v1/workspaces")
+                other.assert_not_called()
+                self.assertIn(Path(self.directory.name) / "alice/.jiuwenswarm/config/config.yaml", paths)
+
+    def test_legacy_bindings_without_storage_backend_keep_http_workspace_api(self):
+        application = self.module.application_module()
+        environment = Path(self.directory.name) / "legacy.env"
+        self.module.write_environment(environment, {
+            "ADX_TLS_MODE": "mtls", "ADX_TLS_CA": str(self.ca),
+            "ADX_TLS_CERT": str(self.cert), "ADX_TLS_KEY": str(self.key),
+        })
+        for backend in (None, "afs"):
+            with self.subTest(backend=backend), mock.patch.dict(os.environ):
+                if backend is None:
+                    os.environ.pop("AGENTOS_STORAGE_BACKEND", None)
+                else:
+                    os.environ["AGENTOS_STORAGE_BACKEND"] = backend
+                settings = application.load_settings(bindings=environment)
+                self.assertNotIn("workspace_api_tls", settings)
+
+    def test_inventory_authentication_errors_abort_but_service_startup_can_wait(self):
+        migration = self.module.application_module().migration_module()
+        settings = {
+            "profile": "agentos", "workspace_root": str(Path(self.directory.name) / "empty"),
+            "workspace_api_tls": {"cafile": str(self.ca), "certfile": str(self.cert), "keyfile": str(self.key)},
+        }
+        with mock.patch("http.client.HTTPSConnection") as secure, mock.patch("http.client.HTTPConnection") as plain:
+            connection = secure.return_value
+            for status in (401, 403):
+                connection.getresponse.return_value.__enter__.return_value.status = status
+                with self.assertRaisesRegex(RuntimeError, str(status)):
+                    migration.configuration_paths(settings)
+            connection.request.side_effect = ssl.SSLCertVerificationError("untrusted issuer")
+            with self.assertRaises(ssl.SSLError):
+                migration.configuration_paths(settings)
+            connection.request.side_effect = ConnectionRefusedError()
+            self.assertEqual(migration.configuration_paths(settings), [])
+            plain.assert_not_called()
+
     def test_ingress_config_strips_tls_env_in_network_mode(self):
         environment = self._env_file("network")
         output = Path(self.directory.name) / "ingress-network.yaml"

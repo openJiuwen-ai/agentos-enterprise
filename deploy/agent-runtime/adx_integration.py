@@ -346,6 +346,12 @@ def _tls_peers(environment):
     return peers
 
 
+def _apply_workspace_tls(config, settings):
+    if settings.get("workspace_api_tls"):
+        affinity = config["service_overrides"]["apiserver"]["config"]["workspace_affinity"]
+        affinity["endpoints"] = [url.replace("http://", "https://", 1) for url in affinity["endpoints"]]
+
+
 def write_default_config(output, profile, environment=None):
     """Render a fixed profile, stripping Conch when the module is not deployed."""
     if profile not in ("node", "ingress", "coordinator"):
@@ -374,6 +380,8 @@ def write_default_config(output, profile, environment=None):
             "tls", {}
         )["peers"] = peers
     elif profile == "ingress":
+        if not network_mode:
+            _apply_workspace_tls(config, load_settings(environment))
         config["service_overrides"]["ingress"].setdefault("config", {}).setdefault(
             "tls", {}
         )["peers"] = peers
@@ -442,6 +450,7 @@ def write_runsc_node_config(output, socket, environment=None):
 def write_ingress_config(output, environment_file):
     config = read_yaml(DEFAULTS / "ingress.yaml")
     settings = load_settings(environment_file)
+    _apply_workspace_tls(config, settings)
     runtime = settings.get("runtime", {})
     allowed_dirs = runtime.get("allowed_local_rootfs_dirs")
     if allowed_dirs is None:
@@ -565,6 +574,7 @@ def deployment_variables(config, node_ip, python, config_dir):
     config_dir = str(config_dir)
     package = os.environ.get("ADX_PACKAGE_DIR", "/opt/adx/current")
     values = {
+        "AGENTOS_STORAGE_BACKEND": os.environ.get("AGENTOS_STORAGE_BACKEND") or "afs",
         "ADX_LOCAL_IMAGE_BINDINGS_FILE": str(Path(config_dir) / "local-images.json"),
         "ADX_NODE_IP": node_ip,
         "ADX_CLUSTER_NODES": json.dumps(nodes),
@@ -1065,6 +1075,7 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
     values = deployment_variables(config, node_ip, python, config_dir)
     # Carry the inventory selected by the launcher to all configuration consumers.
     values["ADX_CLUSTER_CONFIG"] = str(Path(config_path).resolve())
+    configure_control_plane_tls(config, values, config_dir, node_ip)
     settings = application_settings(values)
     if not Path(settings["token_file"]).is_file():
         raise ValueError("ADX client credential is missing; run the agent-runtime deployment for this node")
@@ -1087,8 +1098,6 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         values["ADX_SUPERVISOR_LEGACY_CIDRS"] = json.dumps(legacy, separators=(",", ":"))
         print("Supervisor address pool: " + pool)
     values["ADX_NODE_CONTEXT_FILE"] = "/etc/agentos/sandboxd/node-context.json"
-    # Internal control-plane mTLS only; the public ingress 8443 listener stays disabled.
-    configure_control_plane_tls(config, values, config_dir, node_ip)
     if settings["ingress_url"].startswith("https://"):
         ensure_ingress_certificate(config_dir, node_ip)
         certificate = Path(config_dir) / "tls/ingress-public.pem"

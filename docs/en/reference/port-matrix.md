@@ -11,7 +11,7 @@
 | A2X Registry | agent-gateway module | **4003** | host IP | HTTP/REST | agent-registry |
 | ADX Data-Plane Ingress | agentos-adx-ingress | **8080** | sandbox bridge IP | HTTP | Sandbox-side entry |
 | ADX Data-Plane Ingress (local) | agentos-adx-ingress | **8080** | 127.0.0.1 | HTTP | Local full-route entry |
-| Workspace API | agentos-workspace | **18889** | 127.0.0.1 | HTTP | Public API |
+| Workspace API | agentos-afs-node / agentos-workspace | **18889** | 127.0.0.1 | HTTPS (mTLS) for AFS with certificates, HTTP for AFS without certificates or autofs-nfs | Workspace management API |
 | Third-party agent instances (reserved) | — | **19101–19200** | host IP | — | Reserved range: northbound listen ports allocated for third-party agent instances; conflicts arise if other services occupy the range |
 | JiuwenSwarm A2A Service | jiuwenswarm-gateway | **19100** | 127.0.0.1 | HTTP | A2A protocol service (disabled by default; fixed port excluded from allocation) |
 | a2x-registry (standalone) | — | **8000** | 0.0.0.0 | HTTP/REST | Standalone default port; fixed to 4003 in the AgentOS integrated deployment |
