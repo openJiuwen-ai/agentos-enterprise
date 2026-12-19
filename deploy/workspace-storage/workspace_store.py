@@ -46,6 +46,8 @@ DEFAULT_WORKSPACE_USER = "agentos"
 DEFAULT_MODE = "0700"
 # 目录创建允许的 mode：只允许属主可写，组/其他用户最多只读。
 ALLOWED_MODES = ("0700", "0750", "0755")
+FALLBACK_UID = 1000
+FALLBACK_GID = 1000
 
 _OWNER_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _MODE_PATTERN = re.compile(r"^(?:[0-7]{3}|0[0-7]{3})$")
@@ -151,15 +153,17 @@ def resolve_default_ids(
     override_uid: int | None = None,
     override_gid: int | None = None,
 ) -> tuple[int, int]:
-    """未指定完整的数字身份时，在归属节点解析工作区账号。"""
-    if override_uid is not None and override_gid is not None:
-        return int(override_uid), int(override_gid)
-    user = user or DEFAULT_WORKSPACE_USER
-    try:
-        entry = pwd.getpwnam(user)
-    except KeyError as exc:
-        raise OwnerNodeUnavailableError(f"workspace user {user!r} not found") from exc
-    uid, gid = entry.pw_uid, entry.pw_gid
+    """解析默认 uid/gid；显式覆盖优先，账号不存在回落 1000。"""
+    uid, gid = FALLBACK_UID, FALLBACK_GID
+    if user:
+        try:
+            entry = pwd.getpwnam(user)
+        except KeyError:
+            logger.warning(
+                "workspace user %r not found, fallback to %s:%s", user, uid, gid
+            )
+        else:
+            uid, gid = entry.pw_uid, entry.pw_gid
     if override_uid is not None:
         uid = int(override_uid)
     if override_gid is not None:
@@ -281,7 +285,9 @@ class WorkspaceStore:
         self.internal_retries = max(0, int(internal_retries))
         self.probe_timeout = float(probe_timeout)
         self.workspace_user = workspace_user or DEFAULT_WORKSPACE_USER
-        self.default_uid, self.default_gid = default_uid, default_gid
+        self.default_uid, self.default_gid = resolve_default_ids(
+            self.workspace_user, default_uid, default_gid
+        )
         self._initialize_application = initialize_application
         self._background_cleanup = background_cleanup
         self._clock = clock
@@ -510,14 +516,8 @@ class WorkspaceStore:
         gid = validate_id(gid, "gid")
         mode = validate_mode(mode)
         validate_workspace_permissions(uid, gid, mode)
-        if uid is not None and gid is not None:
-            effective_uid, effective_gid = uid, gid
-        else:
-            effective_uid, effective_gid = resolve_default_ids(
-                self.workspace_user,
-                self.default_uid if uid is None else uid,
-                self.default_gid if gid is None else gid,
-            )
+        effective_uid = self.default_uid if uid is None else int(uid)
+        effective_gid = self.default_gid if gid is None else int(gid)
         path = self.owner_path(owner)
 
         try:

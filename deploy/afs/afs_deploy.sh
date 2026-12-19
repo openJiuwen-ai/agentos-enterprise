@@ -1333,12 +1333,14 @@ afs_do_install() {
     # 客户端的 CAP_DAC_OVERRIDE 不参与，缺 x 位会让远端读写用户 home 得到 EACCES。
     # 只授 --x（可穿不可列）；chmod 会把 ACL mask 收回 ---（条目失效），故每次 install 后重设。
     local _afs_agentos_uid
-    _afs_agentos_uid="$(id -u agentos)" || error "Missing agentos account"
-    if command -v setfacl >/dev/null 2>&1; then
-        setfacl -m "u:${_afs_agentos_uid}:--x" "${AFS_OWNERFS_DATA_DIR}" 2>/dev/null \
-            || warning "setfacl on ${AFS_OWNERFS_DATA_DIR} failed: cross-node home access needs CAP_DAC_OVERRIDE"
-    else
-        warning "setfacl not found (install 'acl'): cross-node home access needs CAP_DAC_OVERRIDE"
+    _afs_agentos_uid="$(id -u agentos 2>/dev/null || true)"
+    if [ -n "${_afs_agentos_uid}" ]; then
+        if command -v setfacl >/dev/null 2>&1; then
+            setfacl -m "u:${_afs_agentos_uid}:--x" "${AFS_OWNERFS_DATA_DIR}" 2>/dev/null \
+                || warning "setfacl on ${AFS_OWNERFS_DATA_DIR} failed: cross-node home access needs CAP_DAC_OVERRIDE"
+        else
+            warning "setfacl not found (install 'acl'): cross-node home access needs CAP_DAC_OVERRIDE"
+        fi
     fi
     # outlet_import_root（拓扑层父目录，普通目录）
     install -d -m 755 "${AFS_OUTLET_IMPORT_ROOT}"
@@ -1821,11 +1823,7 @@ _afs_create_workspace() {
     local owner="$1"
     _AFS_CREATE_ACCESS_PATH="${AFS_EGRESS_ROOT}/${owner}"
     if [ "${AFS_CREATE_MODE}" = "fuse" ]; then
-        local fuse_dir uid gid
-        uid="${AFS_WORKSPACE_DEFAULT_UID:-$(id -u agentos)}" \
-            || error "Cannot resolve agentos UID for FUSE workspace; set AFS_WORKSPACE_DEFAULT_UID"
-        gid="${AFS_WORKSPACE_DEFAULT_GID:-$(id -g agentos)}" \
-            || error "Cannot resolve agentos GID for FUSE workspace; set AFS_WORKSPACE_DEFAULT_GID"
+        local fuse_dir
         fuse_dir="$(_afs_fuse_mount)/${owner}"
         _afs_ownerfs_mount_ok \
             || error "OwnerFs FUSE not mounted at $(_afs_fuse_mount) (afs-node / fuse mount not ready?); refusing to create workspace '${owner}' on an unmounted tmpfs dir"
@@ -1835,8 +1833,9 @@ _afs_create_workspace() {
         fi
         # Fix ownership of empty dirs (FUSE mkdir uses the invoker's uid; moved data keeps
         # its original agentos ownership via mv/rsync, only bare workspaces need this)
-        if [ "$(stat -c %u:%g "$fuse_dir")" != "$uid:$gid" ]; then
-            chown "$uid:$gid" "$fuse_dir" || error "Cannot set owner of $fuse_dir to $uid:$gid"
+        if [ "$(stat -c %u "${fuse_dir}" 2>/dev/null || echo 0)" != "${AGENTOS_SYS_UID:-1000}" ]; then
+            chown "${AGENTOS_SYS_UID:-1000}:${AGENTOS_SYS_GID:-1000}" "${fuse_dir}" 2>/dev/null \
+                || warning "chown ${fuse_dir} to agentos failed"
         fi
         local i ready=0
         for i in $(seq 1 "${AFS_EGRESS_PUBLISH_WAIT}"); do
@@ -1855,6 +1854,7 @@ _afs_create_workspace() {
     fi
     local api_url="$(_afs_workspace_base_url)/v1/workspaces" body resp
     body="{\"owner\":\"${owner}\"}"
+    [ -n "${AFS_WORKSPACE_DEFAULT_UID}" ] && body="{\"owner\":\"${owner}\",\"uid\":${AFS_WORKSPACE_DEFAULT_UID},\"gid\":${AFS_WORKSPACE_DEFAULT_GID:-${AFS_WORKSPACE_DEFAULT_UID}}}"
     command -v curl >/dev/null 2>&1 \
         || error "AFS_CREATE_MODE=api requires curl (POST ${api_url})"
     resp=$(_afs_curl "${api_url}" -fsS --max-time 30 -H "Content-Type: application/json" -d "${body}" 2>&1) \

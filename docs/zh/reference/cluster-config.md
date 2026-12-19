@@ -28,10 +28,6 @@ cluster:
   ingress_virtual_ip: "192.168.100.1"
 ```
 
-在每个节点的 `deploy/config.yaml` 中，`agentos_user.uid` 和 `agentos_user.gid` 仅用于安装时创建缺失的 `agentos` 账号。UID 默认为 2000，GID 默认与 UID 相同。编号冲突会导致安装失败。
-
-已有账号保留原 UID 和 GID。若缺少 `agentos` 组，安装脚本会用账号当前的主 GID 补建该组。若该组已存在但不是账号的主组，安装会失败。请执行 `usermod -g agentos agentos` 后重试。跨节点共享工作区前，请确认各节点的实际 UID 和 GID 一致。运行时账号缺失会报错。
-
 ## 模块配置文件一览
 
 | 模块 | 配置方式 | 关键项 |

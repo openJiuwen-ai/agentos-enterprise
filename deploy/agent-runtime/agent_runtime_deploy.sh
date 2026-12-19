@@ -525,7 +525,7 @@ _adx_use_bundled_sandboxd() {
 _adx_install_bundled_sandboxd() {
     local previous
     previous=$(_adx_config_hash /etc/agentos/sandboxd/sandboxd.toml)
-    id -u agentos >/dev/null 2>&1 || error "Missing agentos account; run agentos.sh install first"
+    id -u agentos >/dev/null 2>&1 || useradd agentos || error "Cannot create the AgentOS workspace user"
     _adx_prepare_runsc_bridge_netfilter
     "${ADX_BUSINESS_PYTHON}" "${SCRIPT_DIR}/network.py" remove \
         || error "Cannot remove old AgentOS host rules"

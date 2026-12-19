@@ -28,10 +28,6 @@ cluster:
   ingress_virtual_ip: "192.168.100.1"
 ```
 
-The installer uses `agentos_user.uid` and `agentos_user.gid` in each node's `deploy/config.yaml` only when creating a missing `agentos` account. The UID defaults to 2000 and the GID defaults to the UID. ID conflicts cause installation to fail.
-
-Existing accounts keep their UID and GID. If the `agentos` group is missing, the installer creates it with the account's current primary GID. If the group exists but is not the account's primary group, installation fails. Run `usermod -g agentos agentos` and retry. Verify that the actual UID and GID match across nodes before sharing workspaces. Missing accounts cause runtime errors.
-
 ## Module configuration overview
 
 | Module | Configuration | Key items |

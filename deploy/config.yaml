@@ -38,11 +38,6 @@ cluster:
   # 统一入口虚拟 IP（抢占成功后启动 gateway/registry/web-server）
   ingress_virtual_ip: "127.0.0.1"
 
-# 仅安装时创建缺失的 agentos。默认 UID 2000，GID 默认与 UID 相同。已有账号保持不变。
-# agentos_user:
-#   uid: 2000
-#   gid: 2000
-
 # 请求认证（严格模式）开关：只配置证书路径，由 agentos.sh 统一读取。
 #   certificate_path 非空 = 开启：证书由 Platform 签发，材料已由 Platform
 #     materialize 到 /run/mindagent-platform-tls/：

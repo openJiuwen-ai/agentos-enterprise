@@ -140,9 +140,11 @@ def build_components(listen: str, internal_listen: str = ""):  # pragma: no cove
     )
 
     user = _env("WORKSPACE_USER", ws.DEFAULT_WORKSPACE_USER)
-    override_uid = _env_optional_int("WORKSPACE_DEFAULT_UID")
-    override_gid = _env_optional_int("WORKSPACE_DEFAULT_GID")
-    default_uid, default_gid = api.resolve_default_ids(user, override_uid, override_gid)
+    default_uid, default_gid = api.resolve_default_ids(
+        user,
+        _env_optional_int("WORKSPACE_DEFAULT_UID"),
+        _env_optional_int("WORKSPACE_DEFAULT_GID"),
+    )
     logger = logging.getLogger("workspace_service")
     logger.info(
         "workspace default uid/gid resolved from user=%s: %s:%s",
@@ -169,8 +171,8 @@ def build_components(listen: str, internal_listen: str = ""):  # pragma: no cove
         ),
         probe_timeout=_env_float("WORKSPACE_PROBE_TIMEOUT", ws.DEFAULT_PROBE_TIMEOUT),
         workspace_user=user,
-        default_uid=override_uid,
-        default_gid=override_gid,
+        default_uid=default_uid,
+        default_gid=default_gid,
         initialize_application=application_initializer(),
     )
 
