@@ -1501,6 +1501,47 @@ class AfsDeployHelpersTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2,
                          f"API 异常应为 exit 2，实际 {result.returncode}")
 
+    def test_create_workspace_fuse_resolves_owner_per_id(self):
+        for uid, gid, expected in [
+            ("2400", "2500", "2400:2500"), ("2400", "", "2400:2001"),
+            ("", "2500", "2000:2500"), ("", "", "2000:2001"),
+        ]:
+            with self.subTest(uid=uid, gid=gid), tempfile.TemporaryDirectory() as tmp:
+                result = self._run_strict(
+                    "_afs_load_config\n"
+                    + self._fuse_mocks(tmp)
+                    + f'AFS_OWNERFS_MOUNT="{_posix(tmp)}"\n'
+                    + 'AFS_EGRESS_PUBLISH_WAIT=0\n'
+                    + 'id() {\n'
+                    + '    case "$*" in\n'
+                    + '        "-u agentos") [ -z "$AFS_WORKSPACE_DEFAULT_UID" ] && echo 2000 ;;\n'
+                    + '        "-g agentos") [ -z "$AFS_WORKSPACE_DEFAULT_GID" ] && echo 2001 ;;\n'
+                    + '        *) return 1 ;;\n'
+                    + '    esac\n'
+                    + '}\n'
+                    + 'stat() { echo 0:0; }\n'
+                    + 'chown() { echo "$1" >&2; }\n'
+                    + '_afs_create_workspace alice\n',
+                    AFS_WORKSPACE_DEFAULT_UID=uid, AFS_WORKSPACE_DEFAULT_GID=gid,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stderr.splitlines())
+
+    def test_create_workspace_fuse_requires_resolvable_owner(self):
+        for uid, missing in [("", "UID"), ("2400", "GID")]:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                result = self._run_strict(
+                    "_afs_load_config\n"
+                    + self._fuse_mocks(tmp)
+                    + f'AFS_OWNERFS_MOUNT="{_posix(tmp)}"\n'
+                    + "id() { return 1; }\n"
+                    + "_afs_create_workspace alice\n",
+                    AFS_WORKSPACE_DEFAULT_UID=uid,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"AFS_WORKSPACE_DEFAULT_{missing}", result.stderr)
+                self.assertFalse((Path(tmp) / "alice").exists())
+
     def test_create_workspace_fuse_outputs_two_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             fuse = _posix(Path(tmp) / "fuse")
@@ -1511,6 +1552,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 + f'AFS_OWNERFS_MOUNT="{fuse}"\n'
                 + f'AFS_EGRESS_ROOT="{egress}"\n'
                 + 'mkdir -p "${AFS_OWNERFS_MOUNT}" "${AFS_EGRESS_ROOT}"\n'
+                + 'id() { command id "$1"; }\n'
                 + '_afs_create_workspace alice\n',
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1527,6 +1569,7 @@ class AfsDeployHelpersTest(unittest.TestCase):
             "_afs_load_config\n"
             "mountpoint() { return 1; }\n"
             "findmnt() { echo ext4; }\n"
+            "id() { command id \"$1\"; }\n"
             "_afs_create_workspace alice\n",
         )
         self.assertNotEqual(result.returncode, 0)

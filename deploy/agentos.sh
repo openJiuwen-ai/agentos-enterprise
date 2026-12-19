@@ -689,7 +689,7 @@ parse_args() {
 
     while [ $i -lt ${#args[@]} ]; do
         case "${args[$i]}" in
-            up|down|restart|install|uninstall|init|deinit|status|check|preflight|create-user|migrate)
+            up|down|restart|install|uninstall|init|deinit|status|check|preflight|prepare-user|create-user|migrate)
                 _take_command "${args[$i]}"
                 i=$((i+1))
                 ;;
@@ -774,20 +774,19 @@ _persist_deploy_dir() {
 }
 
 # ===== agentos 用户保障（宿主大前提）=====
-# up 时确保 agentos 用户存在（已存在则跳过，否则 useradd agentos）。
-# 失败即打断 up（agentos 用户是沙箱默认 policy 的运行用户，缺失会导致沙箱起不来）。
+prepare_agentos_user() {
+    python3 "${SCRIPT_DIR}/scripts/agentos_user.py" || error "Failed to prepare agentos account"
+}
+
 ensure_agentos_user() {
-    info "Ensuring agentos user"
-    bash -c 'id -u agentos >/dev/null 2>&1 || useradd agentos' \
-        || error "Failed to create agentos user"
+    AGENTOS_SYS_UID=$(id -u agentos) || error "Missing agentos account; run install first"
+    AGENTOS_SYS_GID=$(id -g agentos) || error "Cannot resolve agentos primary group"
 }
 
 # ===== create-user: 在 /home/agentos/users 下创建用户家目录并初始化 .jiuwenswarm =====
 # agentos 仓部署关闭用户认证，create-user 仅负责建目录 + 拷模板，不创建 API key。
 AGENTOS_HOME_BASE="${AGENTOS_HOME_BASE:-/home/agentos/users}"
 AGENTOS_SWARM_TEMPLATE_DIR="${AGENTOS_SWARM_TEMPLATE_DIR:-}"
-AGENTOS_SYS_UID="${AGENTOS_SYS_UID:-1000}"
-AGENTOS_SYS_GID="${AGENTOS_SYS_GID:-1000}"
 
 # 用户名校验：3-32 位小写字母/数字/下划线/连字符（对齐管理面 _validate_username 规则）
 _validate_username() {
@@ -797,16 +796,10 @@ _validate_username() {
     fi
 }
 
-# 递归 chown 家目录到 agentos 用户；默认跟随本机 agentos 用户的真实 uid/gid
-# （useradd 未指定 -u 时各环境可能不同，写死 1000 会与进程运行用户错位），
-# 可用 AGENTOS_SYS_UID/AGENTOS_SYS_GID 显式覆盖
 _chown_user_home() {
     local home_dir="$1"
-    local uid gid
-    uid=$(id -u agentos 2>/dev/null || echo "${AGENTOS_SYS_UID}")
-    gid=$(id -g agentos 2>/dev/null || echo "${AGENTOS_SYS_GID}")
-    if ! chown -R "${uid}:${gid}" "${home_dir}" 2>/dev/null; then
-        warning "chown ${home_dir} to ${uid}:${gid} failed (need root?)"
+    if ! chown -R "${AGENTOS_SYS_UID}:${AGENTOS_SYS_GID}" "${home_dir}" 2>/dev/null; then
+        error "chown ${home_dir} to agentos failed (need root?)"
     fi
 }
 
@@ -1035,10 +1028,10 @@ _reset_failed_cert_consumers() {
 deploy_up() {
     echo ""
     info "Starting full deployment (up)"
+    ensure_agentos_user
     _prepare_node_config
     info "Deployment node IP: ${BIND_IP}"
     _prepare_security_certs
-    ensure_agentos_user
     ensure_etcd_ready
     ensure_redis_ready
     # EROFS 只服务于 ADX（agent-runtime）。裁剪部署未包含 agent-runtime 时，
@@ -1150,6 +1143,7 @@ deploy_check() {
 deploy_install() {
     echo ""
     info "Starting full install (local only)"
+    prepare_agentos_user
     info "Modules: ${MODULES[*]}"
     info "Python version: ${PYTHON_VERSION}"
     # 仅当 install 阶段包含 agent-runtime 时准备 EROFS 产物；裁剪部署不应被
@@ -1530,11 +1524,12 @@ Commands (Required):
               → rsync 本节点归属用户 → 写 etcd 归属记录（一次完成，幂等可重跑）
               AFS 后端不参与数据搬迁：已有目录由 afs-node 启动扫描原地认领
               （[ownerfs] adopt_on_startup，零拷贝），本命令只跑 agent-runtime 配置迁移
+  prepare-user   安装前准备 agentos 账号，已有账号直接复用
   create-user <username> [--force]
               在 /home/agentos/users/<username> 下创建用户家目录并初始化 .jiuwenswarm
               - 创建家目录（0700）和 workspace（0700）
               - 拷贝 .jiuwenswarm 模板（源: AGENTOS_SWARM_TEMPLATE_DIR，默认 ~/.jiuwenswarm）
-              - 递归 chown 到 agentos 用户（UID/GID 1000）
+              - 递归 chown 到 agentos 用户（使用实际 UID/GID）
               - 用户名格式: 3-32 位小写字母/数字/下划线/连字符
               - 已存在默认跳过，--force 删除重建
               - 不创建 API key，用户需自行编辑 config/config.yaml 或 config/.env 配置
@@ -1711,6 +1706,7 @@ main() {
     esac
     [ -n "${BIND_IP}" ] && info "BIND_IP=${BIND_IP}"
     case "${CMD}" in
+        prepare-user) prepare_agentos_user ;;
         create-user)
             # create-user 不依赖任何部署模块，无需 load_modules
             deploy_create_user ;;
