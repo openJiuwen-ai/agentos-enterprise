@@ -137,7 +137,7 @@ ipset 和 bridge netfilter 仍保留。这些配置不宣称提供 IPv6 或完�
 
 ### 集群配置
 
-安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。回环地址不能作为外部入口。
+安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。回环地址不能作为外部入口。
 
 **示例一：单机部署**（各字段均填本机局域网 IP，外部通过该 IP 访问 Gateway）：
 
@@ -186,7 +186,7 @@ cluster:
 | `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）；启用 AFS 时必填。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段，填 `127.0.0.1` 会让其他节点无法连接 |
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway/registry 实际只在持有 VIP 的节点启动 |
-| `ingress_virtual_ip` | 统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 默认监听所有接口并通告该地址。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
+| `ingress_virtual_ip` | 统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
 
 角色判定：本机是否持有 `ingress_virtual_ip`（绑定在本机网卡）决定是否为 ingress master——持有者启动 Gateway/Registry（静态 Web 仅显式启用时参与）；master_nodes 内但不持 VIP 的备节点跳过这些服务（systemd `ExecStartPre` 门控，属正常待命，`status` 显示 `n/a`）。
 
@@ -198,7 +198,13 @@ cluster:
 
 新用户模板保持 `<目录>/config/config.yaml`、`<目录>/config/.env` 布局。create-user 和 Workspace API 使用同一个初始化入口；已有文件和值、所有者与权限保留。没有应用描述文件时，默认模板目录为 `~/.jiuwenswarm`。
 
-`.env.custom` 的监听与会话字段留空表示未显式覆盖，先使用已安装 `.env` 的有效值，再使用运行时默认值。无已安装值和显式覆盖时，Gateway 客户端入口监听 `0.0.0.0:19001`，HTTP/WebSocket 入口监听 `0.0.0.0:19000`，Python 为 3.11，静态 Web 配置端口为 5173。这样升级不会用包内默认端口覆盖已安装的非默认端口。静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
+通常，非空 `.env.custom` 的优先级高于已安装 `.env`，其次为部署默认值。Gateway TUI/ACP 默认监听 `0.0.0.0:19001`。`WEB_PORT` 默认 19000，升级保留原端口。Python 默认 3.11。
+
+- 未配置证书时，HTTP/WS 只监听 `WEB_HOST`（默认 `0.0.0.0`），忽略兼容地址。
+- 启用证书时，HTTPS/WSS 固定监听 `127.0.0.1`。部署保留切换前的 `WEB_HOST`，关闭证书后恢复原单监听配置。旧客户端通过本机业务 IP 上的同端口 HTTP/WS 连接。`AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 留空时每次取本节点的 `ADX_NODE_IP`，也可指定本机具体 IPv4。多机环境需确保旧客户端访问持有 VIP 的 master 的业务 IP，并调整仅探测 VIP 的旧版运维脚本。
+- 兼容入口与 TLS 入口提供相同的接口，明文链路不校验 TLS 客户端证书。请限制业务网络来源。旧客户端完成迁移后，在各 master 的 `~/.agentos/deploy/jiuwenswarm/.env.custom` 设置 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off`，通过 `agentos.sh restart` 重新渲染。仅重启 systemd 服务不会更新配置。
+
+静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
 
 静态 Web 使用 `WEB_STATIC_HOST` / `WEB_STATIC_PORT` 配置，生成的 `.env` 中也保留其前端监听映射，供显式启动时使用。模型、向量模型、etcd、实例名、扩展目录与 SessionMap 使用各自配置入口。运行脚本统一使用 `PYTHON_VERSION`。
 
@@ -363,12 +369,12 @@ security:
   - `AGENTOS_CERT_COMMON_{DIR,CERT,KEY}`
   - `AGENTOS_CERT_PROFILES`、`AGENTOS_CERT_NODE_IP`、`AGENTOS_CERT_SANDBOX_BRIDGE_IP`
 
-- **Gateway systemd 映射**：`deploy/jiuwenswarm/agentos_handler.sh` 把 `AGENTOS_CERT_PUBLIC_*` 映射为 `AGENT_GATEWAY_WEB_TLS_CERT_FILE`/`AGENT_GATEWAY_WEB_TLS_KEY_FILE`；`AGENTOS_CERT_CA` + `AGENTOS_CERT_COMMON_*` 映射为 etcd 三项，且仅在 `ETCD_ENDPOINTS` 含 `https://` 时注入。Registry 启用 mTLS 时，`AGENTOS_CERT_CA` + `AGENTOS_CERT_INTERNAL_*` 注入 `AGENT_GATEWAY_REGISTRY_TLS_*`。auth_service 采用同样的显式 scheme 契约：`AGENTOS_AUTH_SERVICE_URL` 为 HTTP 时清空 `AGENT_GATEWAY_AUTH_SERVICE_TLS_*`；为 HTTPS 时要求 `AGENTOS_CERT_CA` 并映射 internal 客户端身份，材料与 scheme 矛盾时 fail-closed，不做运行时降级。该判断以 Gateway 实际加载的 `gateway.agentos.auth_service_url` 为准：`configure.py variables` 会用渲染后的配置覆盖 `DEPLOY_VARS[AGENTOS_AUTH_SERVICE_URL]`，避免 `.env.custom` 或 check_handler 默认值与渲染配置分歧，导致 https endpoint 被清空 TLS 材料。ADX 仍保持现有传输，只有对应 ingress URL 切 HTTPS 时才注入 `AGENT_GATEWAY_ADX_TLS_*`。19000 默认使用**可选 mTLS**：客户端不带证书仍可连接，带了证书则由 `AGENTOS_CERT_CA` 校验；设置 `AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=required` 可强制客户端证书，设置 `off` 可退回单向 TLS。19001 的 TUI/ACP 入口保持明文，不参与本部署的 TLS 管理。
+- **Gateway systemd 映射**：`deploy/jiuwenswarm/agentos_handler.sh` 把 `AGENTOS_CERT_PUBLIC_*` 映射为 `AGENT_GATEWAY_WEB_TLS_CERT_FILE`/`AGENT_GATEWAY_WEB_TLS_KEY_FILE`；`AGENTOS_CERT_CA` + `AGENTOS_CERT_COMMON_*` 映射为 etcd 三项，且仅在 `ETCD_ENDPOINTS` 含 `https://` 时注入。Registry 启用 mTLS 时，`AGENTOS_CERT_CA` + `AGENTOS_CERT_INTERNAL_*` 注入 `AGENT_GATEWAY_REGISTRY_TLS_*`。auth_service 采用同样的显式 scheme 契约：`AGENTOS_AUTH_SERVICE_URL` 为 HTTP 时清空 `AGENT_GATEWAY_AUTH_SERVICE_TLS_*`；为 HTTPS 时要求 `AGENTOS_CERT_CA` 并映射 internal 客户端身份，材料与 scheme 矛盾时 fail-closed，不做运行时降级。该判断以 Gateway 实际加载的 `gateway.agentos.auth_service_url` 为准：`configure.py variables` 会用渲染后的配置覆盖 `DEPLOY_VARS[AGENTOS_AUTH_SERVICE_URL]`，避免 `.env.custom` 或 check_handler 默认值与渲染配置分歧，导致 https endpoint 被清空 TLS 材料。ADX 仍保持现有传输，只有对应 ingress URL 切 HTTPS 时才注入 `AGENT_GATEWAY_ADX_TLS_*`。回环 HTTPS/WSS 入口默认使用**可选 mTLS**：客户端不带证书仍可连接，带了证书则由 `AGENTOS_CERT_CA` 校验；设置 `AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=required` 可强制客户端证书，设置 `off` 可退回单向 TLS。19001 的 TUI/ACP 入口保持明文，不参与本部署的 TLS 管理。
 - **证书准备时机**：`install` 先做只读预检；`init`/`up` 前由 `security_certs.py prepare` 统一准备。启用严格模式时安装 `agentos-certs-prepare.service`（内部执行 `/usr/local/libexec/agentos-certs-prepare.sh`）并给 `agentos-etcd/redis/adx/adx-node/adx-ingress` 加 drop-in：开机先准备证书，再启动 etcd/redis/ADX unit；Platform 侧只提供 `platform-security-materialize.service`，不感知 AgentOS 内部 unit。主机重启后 `/run` 证书清空，由该 unit 重建；手工部署仍只用 `install`/`init`/`up`，不新增命令。可选的 5173 前端不在本部署的 TLS 管理范围内。
 - **A2X Registry mTLS**：未显式配置 `A2X_REGISTRY_TLS_ENABLED` 时，`agentos.sh` 按严格模式派生：`security.certificate_path` 非空则设为 `1`，否则设为 `0`。显式输入兼容大小写不敏感的 `1/true/yes/on` 与 `0/false/no/off`，由 `agentos.sh` 统一规范化为 `0/1` 后再 export；其他取值在部署入口直接报错（不提供 `auto`）。严格模式下规范化结果为 `0` 会直接报错，不允许静默降级。开关为 `1` 时，`agent-gateway` 模块使用 `common` 证书/私钥和 `ca.crt` 开启 mTLS，Registry 的 etcd 后端同时映射 `A2X_REGISTRY_ETCD_TLS_*` 并使用 `https://` endpoint。Gateway 侧使用 `internal` 客户端证书注入 `AGENT_GATEWAY_REGISTRY_TLS_*`，托管 endpoint 的 scheme 由配置渲染按开关双向对齐；外部 endpoint 不改写，但与开关矛盾的 scheme（开关开启时的 `http://`、开关关闭时的 `https://`）会在部署期被拒绝。Registry 是 mTLS-only，Platform/Manager 等 4003 调用方也必须同步配置客户端证书。
 
   `agent-runtime`/`afs`/`etcd.sh`/`redis.sh` 等部署脚本应直接读取这些路径，不再自行解密或解析 `cert.json`。
-- **SAN 契约**：`public`/`internal`/`common` 证书 SAN 都必须包含节点 IP 与回环地址；多机对外使用 `ingress_virtual_ip` 时，Platform 签发的 `public`/`common` 证书还必须覆盖该 VIP，否则 Gateway 19000 与 Registry mTLS 的客户端校验会失败。`security_certs.py check/prepare` 在所选档位包含 `public`/`common` 时读取 `cluster.ingress_virtual_ip` 并要求 SAN 覆盖该地址，缺失时在部署阶段 fail-closed；未配置、回环或通配的入口地址不产生任何要求（与 `check-ingress-master.sh` 的单机兼容一致），只有配置了非 IPv4 取值才判失败。沙箱入口 `10.88.0.1:8080` 保持 HTTP。不要求 `external`、`host.docker.internal` 等 DNS SAN，也不产生相关告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
+- **SAN 契约**：`public`/`internal`/`common` 证书 SAN 都必须包含节点 IP 与回环地址；多机对外使用 `ingress_virtual_ip` 时，Platform 签发的 `public`/`common` 证书还必须覆盖该 VIP，以满足入口证书预检和 Registry mTLS 的客户端校验。`security_certs.py check/prepare` 在所选档位包含 `public`/`common` 时读取 `cluster.ingress_virtual_ip` 并要求 SAN 覆盖该地址，缺失时在部署阶段 fail-closed；未配置、回环或通配的入口地址不产生任何要求（与 `check-ingress-master.sh` 的单机兼容一致），只有配置了非 IPv4 取值才判失败。沙箱入口 `10.88.0.1:8080` 保持 HTTP。不要求 `external`、`host.docker.internal` 等 DNS SAN，也不产生相关告警。节点 IP 由 `--ip`/`cluster_nodes`/本机地址推导；多节点环境无法唯一确定时 `check` 失败并要求显式 `--ip`。
 - **生命周期**：`install` 在持久化部署树后先做证书只读预检（严格模式），再执行模块 install；启用 AFS 时由 AFS `install` 在 ADX 发布包解包后准备证书并渲染 Plain/mTLS；`init`/`up` 前 `prepare`；`deinit`/`uninstall` 在确认所有证书消费服务（etcd/redis/workspace/ADX/AFS/agent-registry/jiuwenbox/jiuwenswarm，含 Gateway）均已停止后才 `clean`；仍有服务运行时保留材料并提示先 `down`。`down` 不删除（etcd/redis 可能仍在运行并使用 `common` 证书）。重复 `init`/`up` 幂等，内容未变化时不重写证书。
 - **重启语义**：`init` 会为 etcd/redis unit 设置开机自启。主机重启时 systemd 按
   `platform-security-materialize.service` → `agentos-certs-prepare.service` →

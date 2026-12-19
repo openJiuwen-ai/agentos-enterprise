@@ -11,7 +11,7 @@ AgentOS configuration has two layers: `deploy/config.yaml` declares the cluster 
 | `etcd_nodes` | etcd cluster node IPs (1 node single-machine / 3 nodes HA, odd for raft consensus). Must be real IPs reachable between nodes — etcd's advertise address comes from this field |
 | `cluster_nodes` | Concrete IPv4 addresses of all deployment nodes; required and nonempty for the default AFS backend, without duplicates and including the local IP |
 | `master_nodes` | Master nodes (1 single-machine / 2 HA). gateway / registry start only on the node holding the VIP |
-| `ingress_virtual_ip` | Unified ingress and ingress-role address; Registry binds to it, while Gateway listens on all interfaces by default and advertises it. On a single node use the machine's LAN IP; multi-node uses a dedicated VIP |
+| `ingress_virtual_ip` | Determines the ingress role and advertised address. Registry binds to this address. Gateway Web listeners are configured separately. Use the machine's LAN IP on a single node or a dedicated VIP for multiple nodes |
 
 Address fields must contain real, reachable IPs. Loopback and unspecified addresses are unsuitable for node inventory or external ingress, and default AFS rejects invalid node addresses. Gateway listener addresses are configured separately below.
 
@@ -49,7 +49,8 @@ Existing accounts keep their UID and GID. If the `agentos` group is missing, the
 | `MODEL_PROVIDER` / `MODEL_NAME` / `API_BASE` / `API_KEY` | LLM endpoint configuration (`API_KEY`: replace with your own key) |
 | `EMBED_MODEL` / `EMBED_API_BASE` / `EMBED_API_KEY` | embedding model endpoint configuration |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | Gateway TUI/ACP listen address / port; `0.0.0.0:19001` without an installed value or explicit override |
-| `WEB_HOST` / `WEB_PORT` | Gateway HTTP/WebSocket listen address / port; `0.0.0.0:19000` without an installed value or explicit override |
+| `WEB_HOST` / `WEB_PORT` | A single HTTP/WS listener without certificates, defaulting to `0.0.0.0:19000`. With certificates, HTTPS/WSS binds to `127.0.0.1` on the configured `WEB_PORT` |
+| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | With certificates, legacy clients can use HTTP/WS on the same port. Leave empty for the current node's business IPv4 address (`ADX_NODE_IP`), specify a local IPv4 address or set `off` to disable |
 | `WEB_STATIC_HOST` / `WEB_STATIC_PORT` | Optional static Web listener settings, default port 5173; started only by explicitly running Swarm `deploy.sh up web` |
 | `ETCD_ENDPOINTS` | Cron etcd endpoints; left empty it is derived from `config.yaml` |
 | `TOOL_SANDBOX_ENABLE` / `TOOL_SANDBOX_EXECUTOR` | enable tools / select their runtime; defaults are `true` and `runsc`; historical `docker` selects runsc |
@@ -59,7 +60,9 @@ Existing accounts keep their UID and GID. If the `agentos` group is missing, the
 | `AGENTOS_AGENT_NETWORK_PROFILE` / `TOOL_SANDBOX_NETWORK_PROFILE` | independent AgentServer and tool network profiles; N0/N1/N2, subject to runtime support |
 | `AGENTOS_ALLOWED_INTERNAL_ORIGINS` / `TOOL_SANDBOX_ALLOWED_ORIGINS` | extra network origins as JSON arrays |
 
-Deployment inputs come from nonempty `.env.custom` values, then the installed `.env`,
+The legacy endpoint transmits plaintext and does not check TLS client certificates. Restrict access to trusted networks. After upgrading clients, set `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off` in `~/.agentos/deploy/jiuwenswarm/.env.custom` on each master and restart through AgentOS to regenerate the configuration. This setting ignores previously generated addresses in `.env`. Update probes that target a VIP if it differs from the node IP.
+
+Other deployment inputs come from nonempty `.env.custom` values, then the installed `.env`,
 then deployment defaults. Node addresses, mounts, credentials and Local rootfs metadata
 are derived during deployment. The prepare-env step uses these inputs to prepare images
 and generate the ADX provider configuration for new users and retained workspaces.

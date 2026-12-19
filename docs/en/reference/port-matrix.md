@@ -5,7 +5,7 @@
 | Component | systemd Unit | Port | Bind Address | Protocol | Semantics |
 |---|---|---|---|---|---|
 | Gateway | jiuwenswarm-gateway | **19001** | 0.0.0.0 (default, configurable) | As defined by the delivered Gateway | Gateway client ingress |
-| Gateway Web/WS | jiuwenswarm-gateway | **19000** | 0.0.0.0 (default, configurable) | HTTP/WebSocket (HTTPS/WSS with certificates) | Gateway WebChannel; not a static frontend |
+| Gateway Web/WS | jiuwenswarm-gateway | **19000** | Defaults to 0.0.0.0 without certificates. With certificates, 127.0.0.1 and the node IP | HTTPS/WSS on loopback and optional legacy HTTP/WS on the node IP | [Gateway WebChannel configuration](cluster-config.md) |
 | JiuwenSwarm Static Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Started only by an explicit `up web` for debugging; not deployed by default on AgentOS (the management plane serves the frontend) |
 | Business SSH (optional) | Business component | **2223** | Component-specific | SSH | Deployment provides the SSH_PORT default; actual listener and enablement depend on delivered components |
 | A2X Registry | agent-gateway module | **4003** | host IP | HTTP/REST | agent-registry |
