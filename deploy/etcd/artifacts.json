@@ -2,20 +2,20 @@
   "version": "3.5.24",
   "artifacts": {
     "aarch64": {
-      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/etcd-3.5.24/linux/aarch64/07e8e0242177d84227146078434878e4e064f0a7d02b353f8a4fc3a7e3417e91/etcd-3.5.24-linux-aarch64.tar.gz",
-      "sha256": "07e8e0242177d84227146078434878e4e064f0a7d02b353f8a4fc3a7e3417e91",
+      "url": "https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-dx/dependencies/etcd/3.5.24/aarch64/etcd-linux-aarch64.tar.gz",
+      "sha256": "da50fc53072b2aad0457f6309dc1f1485343f0ee5e7d4c9d572cfeb97feedcc5",
       "files": {
-        "bin/etcd": "a09f8ce0315d9ced838381f793a8eba9d5a18706aab36a6700f25ff203339806",
-        "bin/etcdctl": "c95d6d8d595f608aeeca80a912abd9cfd0b37f06ea483da89e44de560c2ccdcf",
+        "bin/etcd": "48b9145e4ead14e6ecd08f4acc84c8afe1ea5a88f69d99507e85ddb699918ce6",
+        "bin/etcdctl": "13be61e2bd4fb0e30d2b377292a7e06d1279907c5c3d2f57b61f18d2b4db4fb5",
         "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       }
     },
     "x86_64": {
-      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/etcd-3.5.24/linux/x86_64/3b40499d1cae742ce15c6b2ae79f935cfbf792939fe40b79de193ead63ea1069/etcd-3.5.24-linux-x86_64.tar.gz",
-      "sha256": "3b40499d1cae742ce15c6b2ae79f935cfbf792939fe40b79de193ead63ea1069",
+      "url": "https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-dx/dependencies/etcd/3.5.24/x86_64/etcd-linux-x86_64.tar.gz",
+      "sha256": "ac0470f9fc62cf0bc4d5714c9dc56e5e3cdbe7a3b3e3ca7bcc2384321861481d",
       "files": {
-        "bin/etcd": "4143a8f4992ab052c986b3dd5f16e32a269fc8a767e27fdc6507720b4779062d",
-        "bin/etcdctl": "f4a2f33dcfc337f7d98550575969da7cb7ead868517da7617decc4b299b3fe0d",
+        "bin/etcd": "3e756e949f6d6e08ac01da34b1a6d339776a572a1716cc6a5d1bea9922b6b433",
+        "bin/etcdctl": "4a9641049ac312650efa088697918c82ec89c37ccdc0bbd150592ff9c6aa8509",
         "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       }
     }
