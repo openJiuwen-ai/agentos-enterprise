@@ -17,7 +17,7 @@
 ### etcd 随服务端发布包交付
 
 构建机需提供 Python 3。`build_etcd` 按 `ARCH=x86_64` 或 `ARCH=aarch64`（兼容 `amd64`/`arm64` 别名），
-从 `deploy/etcd/artifacts.json` 固定的 OBS 地址下载 etcd 3.5.24，校验压缩包 SHA256、内部文件 SHA256、manifest 和 ELF 架构后再打包。
+从 `deploy/etcd/artifacts.json` 固定的 OBS 地址下载基于上游发布包重新打包的开源 etcd 3.5.24，校验压缩包 SHA256、内部文件 SHA256、manifest 和 ELF 架构后再打包。
 构建校验不执行目标架构二进制，因此可聚合与构建机架构不同的预编译产物。
 
 服务端包根目录包含 `etcd-linux-${ARCH}.tar.gz`；其中有 `bin/etcd`、`bin/etcdctl`、LICENSE 和 manifest。
