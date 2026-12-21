@@ -271,6 +271,11 @@ _redis_ensure_bin_perm() {
     release_bin="${ADX_PACKAGE_DIR:-/opt/adx/current}/bin/redis-server"
     [ "${bin_path}" = "${release_bin}" ] || return 0
     [ -x "${bin_path}" ] || return 0
+    # 降权：组对齐先于权限短路——漂移场景（已 550 但属组 root）也要修复（幂等）。
+    # 不交属主：属主对自有文件可 chmod，交出即开放"改写二进制 + root 侧 status
+    # 执行 --version"的本地提权面；root:agentos 550 的组 r-x 已满足 User=agentos 执行。
+    chown root:agentos "${bin_path}" 2>/dev/null \
+        || warning "chown redis-server failed (service runs as agentos): ${bin_path}"
     cur_perm=$(stat -c '%a' "${bin_path}" 2>/dev/null) || return 0
     [ "${cur_perm}" = "550" ] && return 0
     info "tightening redis-server permission (${cur_perm} -> 550): ${bin_path}"
@@ -289,6 +294,48 @@ _redis_ensure_data_dir() {
     find "${AGENT_RUNTIME_REDIS_DATA_DIR}" -maxdepth 2 -type f \
         \( -name '*.rdb' -o -name '*.aof*' \) -exec chmod 600 {} + \
         || warning "failed to tighten data file permissions under ${AGENT_RUNTIME_REDIS_DATA_DIR}"
+    # 降权：unit 以 agentos 用户运行，数据目录与存量文件属主对齐（模式保持 600/700 语义不变）
+    chown agentos:agentos "${AGENT_RUNTIME_REDIS_DATA_DIR}" 2>/dev/null \
+        || warning "chown redis data dir failed: ${AGENT_RUNTIME_REDIS_DATA_DIR}"
+    chown -R agentos:agentos "${AGENT_RUNTIME_REDIS_DATA_DIR}" 2>/dev/null \
+        || warning "chown -R redis data dir failed: ${AGENT_RUNTIME_REDIS_DATA_DIR}"
+}
+
+# 降权：unit 以 agentos 用户运行，启用 TLS 时材料按组只读授权（幂等，仅已启用时执行）。
+# 与 etcd.sh _etcd_stage_tls_material 同一契约（deploy/README.zh.md 证书运行目录）：
+# 不交属主（common 档私钥 etcd/workspace 共享），运行目录内沿途目录 root:agentos 0750
+# 可穿越，材料文件 root:agentos 0640 组只读。redis-server 侧为 REDIS_TLS_*（服务端
+# common 档），redis-cli 健康探测侧为 REDIS_CLIENT_TLS_*（internal 档，root 读取不受
+# 影响，同批授权）。
+# 上溯边界收敛到证书运行目录（${AGENTOS_CERT_RUNTIME_DIR}）：组授权只作用于运行目录
+# 子树，不触碰任何祖先系统目录（运行目录允许位于 /dev/shm；UT 以 tmp_path 为材料目录
+# 时同理）——防止对 /dev、/dev/shm、/tmp 等执行 chgrp/chmod 造成宿主级权限破坏。
+_redis_ensure_tls_group_read() {
+    [ "${REDIS_TLS_ENABLED}" = "1" ] || return 0
+    local tls_file tls_parent tls_root
+    tls_root="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}"
+    for tls_file in "${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}" \
+        "${REDIS_CLIENT_TLS_CERT}" "${REDIS_CLIENT_TLS_KEY}"; do
+        [ -n "${tls_file}" ] && [ -f "${tls_file}" ] || continue
+        tls_parent="$(dirname "${tls_file}")"
+        while [ "${tls_parent}" != "/" ] && [ "${tls_parent}" != "." ]; do
+            # 授权链止于运行目录：到达即完成；材料位于运行目录之外时不对任何
+            # 祖先授权（warning 提示人工核对路径，防止静默漏授权）。
+            case "${tls_parent}" in
+                "${tls_root}") break ;;
+                "${tls_root}"/*) ;;
+                *)
+                    warning "TLS material '${tls_file}' is outside runtime dir '${tls_root}'; skipping ancestor grants for it"
+                    break
+                    ;;
+            esac
+            chgrp agentos "${tls_parent}" 2>/dev/null \
+                && chmod 0750 "${tls_parent}" 2>/dev/null || true
+            tls_parent="$(dirname "${tls_parent}")"
+        done
+        chgrp agentos "${tls_file}" 2>/dev/null \
+            && chmod 0640 "${tls_file}" 2>/dev/null || true
+    done
 }
 
 # ===== 生成 redis.conf（0600；日志走 journald） =====
@@ -316,12 +363,15 @@ protected-mode ${protection}
 dir ${AGENT_RUNTIME_REDIS_DATA_DIR}
 appendonly yes
 appendfsync everysec
-pidfile /run/${AGENT_RUNTIME_REDIS_SVC}.pid
+pidfile /run/agentos-redis/${AGENT_RUNTIME_REDIS_SVC}.pid
 daemonize no
 supervised no
 logfile ""
 EOF
     chmod 600 "${AGENT_RUNTIME_REDIS_CONF}"
+    # 降权：unit 以 agentos 用户运行，conf 属主对齐（600 模式须属主可读）
+    chown agentos:agentos "${AGENT_RUNTIME_REDIS_CONF}" 2>/dev/null \
+        || warning "chown redis conf failed: ${AGENT_RUNTIME_REDIS_CONF}"
 }
 
 # ===== 生成 systemd unit =====
@@ -339,6 +389,10 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+User=agentos
+# 私有运行目录：/run/agentos 为全节点共享（certs tmpfs、其他组件 pid），
+# RuntimeDirectory 在 unit 停止时会递归删除目录，必须指向 redis 专属路径
+RuntimeDirectory=agentos-redis
 ExecStart=${redis_bin} ${AGENT_RUNTIME_REDIS_CONF}
 Restart=on-failure
 RestartSec=5s
@@ -401,6 +455,7 @@ redis_up() {
     _redis_stage_tls_material
     mkdir -p "${AGENT_RUNTIME_REDIS_ETC_DIR}"
     _redis_ensure_data_dir
+    _redis_ensure_tls_group_read
     _redis_generate_conf
     _redis_generate_unit
     _redis_ensure_bin_label

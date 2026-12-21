@@ -12,6 +12,8 @@ IP 字面量（codecheck 约束）。
 """
 
 import argparse
+import contextlib
+import io
 import ipaddress
 import json
 import os
@@ -715,6 +717,82 @@ class PlatformPrepareTests(CertificateFixture):
         self.assertIn("AGENTOS_CERT_INTERNAL_KEY=", env_text)
 
 
+@unittest.skipIf(os.name == "nt", "group grant applies on POSIX hosts only")
+class GroupGrantTests(CertificateFixture):
+    """降权组件组读授权：物化落盘即带 root:<agentos> 0750/0640，开机链重建后仍可读。
+
+    进程内运行 prepare（mock fstype 与 gid 解析），不依赖宿主机存在 agentos 组；
+    gid 用当前进程所属组——非 root 对自有文件 chown 到本组合法，用例可在任意
+    普通用户下执行。
+    """
+
+    def _prepare(self, runtime: Path) -> int:
+        config = self._write_config()
+        with mock.patch.dict(
+            os.environ, {"AGENTOS_SANDBOX_BRIDGE_IP": BRIDGE_IP}, clear=False
+        ):
+            return security_certs.main(
+                [
+                    "prepare", "--config", str(config), "--profiles", "internal",
+                    "--local-ips", NODE_IP, "--runtime-dir", str(runtime),
+                ]
+            )
+
+    def test_prepare_grants_group_read_when_agentos_group_exists(self) -> None:
+        self._install_profile("internal")
+        gid = os.getgid()
+        runtime = self.root / "run" / "certs"
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="tmpfs"), \
+                mock.patch.object(security_certs, "_agentos_gid", return_value=gid):
+            code = self._prepare(runtime)
+        self.assertEqual(code, 0)
+        # 目录：沿途可穿越（0750），属主保持运行者不交出
+        self.assertEqual(runtime.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(runtime.stat().st_gid, gid)
+        self.assertEqual((runtime / "internal").stat().st_mode & 0o777, 0o750)
+        self.assertEqual(runtime.stat().st_uid, os.getuid())
+        # 材料：组只读 0640，属组对齐
+        for name in ("ca.crt", "internal/server.crt", "internal/server.key"):
+            path = runtime / name
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640, name)
+            self.assertEqual(path.stat().st_gid, gid, name)
+        # root 侧消费的材料维持私有：部署脚本读取的 material.env / manifest
+        self.assertEqual((runtime / "material.env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((runtime / ".manifest.json").stat().st_mode & 0o777, 0o600)
+
+    def test_prepare_keeps_root_private_when_agentos_group_missing(self) -> None:
+        self._install_profile("internal")
+        runtime = self.root / "run" / "certs"
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="tmpfs"), \
+                mock.patch.object(security_certs, "_agentos_gid", return_value=None):
+            code = self._prepare(runtime)
+        self.assertEqual(code, 0)
+        self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((runtime / "internal").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((runtime / "ca.crt").stat().st_mode & 0o777, 0o444)
+        self.assertEqual((runtime / "internal" / "server.crt").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((runtime / "internal" / "server.key").stat().st_mode & 0o777, 0o600)
+
+    def test_grant_is_idempotent_across_repeated_prepare(self) -> None:
+        self._install_profile("internal")
+        gid = os.getgid()
+        runtime = self.root / "run" / "certs"
+        with mock.patch.object(security_certs, "_mount_fstype", return_value="tmpfs"), \
+                mock.patch.object(security_certs, "_agentos_gid", return_value=gid):
+            self.assertEqual(self._prepare(runtime), 0)
+            key = runtime / "internal" / "server.key"
+            before = key.stat().st_mtime_ns
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                self.assertEqual(self._prepare(runtime), 0)
+        self.assertEqual(key.stat().st_mtime_ns, before, "unchanged content must not be rewritten")
+        self.assertIn("up-to-date", captured.getvalue())
+        # 重复物化后授权形态不漂移
+        self.assertEqual((runtime / "internal").stat().st_mode & 0o777, 0o750)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(key.stat().st_gid, gid)
+
+
 class PrepareTests(CertificateFixture):
     def setUp(self) -> None:
         super().setUp()
@@ -756,12 +834,19 @@ class PrepareTests(CertificateFixture):
         )
         first = self._run(*args)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        # agentos 组存在时（降权授权激活）材料为 0640 root:agentos，否则维持 root 私有
+        gid = security_certs._agentos_gid()
         for profile in ("internal", "common"):
             self.assertTrue((runtime / profile / "server.crt").is_file())
             self.assertTrue((runtime / profile / "server.key").is_file())
             if POSIX_MODES:
                 mode = (runtime / profile / "server.key").stat().st_mode & 0o777
-                self.assertEqual(mode, 0o600)
+                self.assertEqual(mode, 0o640 if gid is not None else 0o600)
+                cert_mode = (runtime / profile / "server.crt").stat().st_mode & 0o777
+                self.assertEqual(cert_mode, 0o640 if gid is not None else 0o644)
+                # 属组断言仅 root 可靠：非 root 的 chown 被静默跳过（授权尽力而为）
+                if gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                    self.assertEqual((runtime / profile / "server.key").stat().st_gid, gid)
         env_text = (runtime / "material.env").read_text(encoding="utf-8")
         self.assertIn("AGENTOS_CERT_INTERNAL_KEY=", env_text)
         self.assertIn("AGENTOS_CERT_COMMON_CERT=", env_text)

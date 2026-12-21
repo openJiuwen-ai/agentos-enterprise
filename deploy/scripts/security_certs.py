@@ -46,6 +46,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import grp
+except ImportError:
+    grp = None
+
 # check 必须只读：禁止 Python 在部署目录写 __pycache__。
 sys.dont_write_bytecode = True
 
@@ -59,6 +64,8 @@ DEFAULT_RUNTIME_DIR = "/run/agentos/certs"
 DEFAULT_PROFILES = ("internal", "common")
 PROFILE_CERT = "server.crt"
 PROFILE_KEY = "server.key"
+# 降权组件（User=agentos）的证书组读授权目标组；组不存在时物化保持 root 私有。
+AGENTOS_GROUP_NAME = "agentos"
 
 # 证书档位与 EKU 契约（见《宿主机进程证书改造.md》2.3）。
 REQUIRED_EKU = {
@@ -315,8 +322,37 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int) -> bool:
                 pass
 
 
-def _ensure_private_dir(path: Path) -> None:
-    """创建/收紧运行目录；拒绝 symlink、非当前用户所有、group/world-writable。"""
+def _agentos_gid() -> int | None:
+    """降权组件证书组读授权的目标 gid；平台无 chown 或 agentos 组缺失时返回 None。"""
+    if grp is None or not hasattr(os, "chown"):
+        return None
+    try:
+        return grp.getgrnam(AGENTOS_GROUP_NAME).gr_gid
+    except KeyError:
+        return None
+
+
+def _grant_group_read(path: Path, gid: int) -> None:
+    """属组幂等收敛：文件属组与目标不一致时补 chown（模式位已按 0640 落盘）。
+
+    覆盖内容未变化而跳过重写的场景（_atomic_write_bytes 只比对内容与模式位，
+    不比对属组）。非 root 运行（如单测）无权 chown 时静默跳过，不阻断物化。
+    """
+    if not hasattr(os, "chown"):
+        return
+    try:
+        if path.stat().st_gid != gid:
+            os.chown(path, -1, gid)
+    except OSError:
+        pass
+
+
+def _ensure_private_dir(path: Path, gid: int | None = None) -> None:
+    """创建/收紧运行目录；拒绝 symlink、非当前用户所有、group/world-writable。
+
+    gid 非空（降权组件组读授权）时目录为 root:<gid> 0750：组可穿越、不可写，
+    不交属主；chown 失败仅跳过（非 root 运行场景），不阻断物化。
+    """
     if path.is_symlink():
         raise CertificateError(f"refusing symlinked runtime directory: {path}")
     existed = path.exists()
@@ -336,7 +372,12 @@ def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise CertificateError(f"refusing symlinked runtime directory: {path}")
-    os.chmod(path, 0o700)
+    os.chmod(path, 0o750 if gid is not None else 0o700)
+    if gid is not None and hasattr(os, "chown"):
+        try:
+            os.chown(path, -1, gid)
+        except OSError:
+            pass
 
 
 MANIFEST_NAME = ".manifest.json"
@@ -1221,6 +1262,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         report.render()
         return 1
 
+    # 降权组件（User=agentos）组读授权：开机链由 agentos-certs-prepare.service 调用
+    # prepare 重建 tmpfs 材料，降权 unit 自启读证书依赖授权随物化落盘；组缺失时
+    # 保持 root 私有并告警（授权未生效时与不授予行为一致，不 fail 开机链）。
+    gid = _agentos_gid()
+    if gid is None:
+        if os.name != "nt":
+            report.warn(
+                "runtime:group-grant",
+                f"group '{AGENTOS_GROUP_NAME}' not found; materialized certificates stay "
+                "root-private and User=agentos units cannot read them",
+            )
+    else:
+        report.ok(
+            "runtime:group-grant",
+            f"materialized certificates grant group read to '{AGENTOS_GROUP_NAME}' (gid={gid})",
+        )
+
     try:
         runtime = _runtime_dir(args.runtime_dir)
         if (
@@ -1251,7 +1309,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         # 先校验 fstype 再创建目录：AGENTOS_CERT_RUNTIME_DIR 指向磁盘时，
         # 不能先在持久盘上 mkdir/chmod 再失败。
         _require_tmpfs_runtime(runtime)
-        _ensure_private_dir(runtime)
+        _ensure_private_dir(runtime, gid)
         # 先写占位 manifest，再写证书材料。若后续 ca/profile/material.env 写入
         # 中途失败，下一次 prepare 仍能识别并复用该目录，clean 也能清理。
         preparing_manifest = {
@@ -1276,22 +1334,32 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     try:
         ca_data = _read_bytes(result.source / "ca.crt")
-        if _atomic_write_bytes(runtime / "ca.crt", ca_data, 0o444):
-            report.ok("runtime:ca.crt", f"materialized {runtime / 'ca.crt'} (0444)")
+        # 授权时 ca.crt 与档位材料统一 0640 root:<gid>（与各组件 up 路径的组授权契约一致，避免两套模式位互相覆盖）；
+        # 未授权时维持 0444 公开 CA 语义。
+        if _atomic_write_bytes(runtime / "ca.crt", ca_data, 0o640 if gid is not None else 0o444):
+            report.ok("runtime:ca.crt", f"materialized {runtime / 'ca.crt'}")
         else:
             report.ok("runtime:ca.crt", "up-to-date")
+        if gid is not None:
+            _grant_group_read(runtime / "ca.crt", gid)
 
         for state in result.states:
             profile_dir = runtime / state.name
             # 根目录是 tmpfs 不代表子目录没有被 bind mount 到磁盘；写私钥前复检。
             _require_tmpfs_runtime(profile_dir)
-            _ensure_private_dir(profile_dir)
+            _ensure_private_dir(profile_dir, gid)
             cert_changed = _atomic_write_bytes(
-                profile_dir / PROFILE_CERT, _read_bytes(state.cert), 0o644
+                profile_dir / PROFILE_CERT, _read_bytes(state.cert),
+                0o640 if gid is not None else 0o644,
             )
             key_changed = _atomic_write_bytes(
-                profile_dir / PROFILE_KEY, _read_bytes(state.key), 0o600
+                profile_dir / PROFILE_KEY, _read_bytes(state.key),
+                0o640 if gid is not None else 0o600,
             )
+            if gid is not None:
+                # 内容未变化跳过重写时属组可能漂移（up 路径授权与物化互相独立），补收敛
+                _grant_group_read(profile_dir / PROFILE_CERT, gid)
+                _grant_group_read(profile_dir / PROFILE_KEY, gid)
             report.ok(
                 f"runtime:{state.name}",
                 ("materialized " if cert_changed or key_changed else "up-to-date ")
