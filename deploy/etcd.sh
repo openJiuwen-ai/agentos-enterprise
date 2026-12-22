@@ -12,9 +12,10 @@ set -euo >/dev/null 2>&1
 #
 # 用法:
 #   ./etcd.sh up [--etcd-inherit-node <IP>]   # 生成并启动 etcd unit（非 etcd 节点跳过；可指定数据继承节点）
+#                                       # 已有数据 peer scheme 与 certificate_path 目标不一致时自动迁移
 #   ./etcd.sh down    # 停止并删除 etcd unit（保留 /var/lib/agentos/etcd 数据）
 #   ./etcd.sh check   # 探测 etcd 集群是否可达（供 agentos.sh up 前置检查）
-#   ./etcd.sh clean   # 清理 etcd 数据（危险操作，需交互确认）
+#   ./etcd.sh clean   # 清理 etcd 数据（危险操作，需交互确认；不用于 scheme 切换）
 # ============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,11 +52,12 @@ AGENT_RUNTIME_ETCD_TLS_DIR="/etc/agentos/etcd-tls"
 # bootstrap 成功后记录实际使用的 peer URL scheme（http/https）。
 # member/ 内的 peer URL 启动后固化，scheme 切换会改变 --initial-advertise-peer-urls，
 # etcd 可能拒绝复用旧数据；用该标记区分“本来就用 https bootstrap 的数据”与明文旧数据。
+# 标记缺失按来源未知处理，启动前从 backend 成员表核实原协议；与目标 scheme 不一致时自动迁移。
 # 使用非隐藏文件名，确保 ./etcd.sh clean 的 rm -rf "${DATA_DIR}"/* 能一并清除。
 AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE="${AGENT_RUNTIME_ETCD_DATA_DIR}/agentos-peer-scheme"
-# _yr_generate_etcd_unit 的输出：1=数据来源已确定，启动后可安全落 scheme 标记；
-# 0=来源未知（无标记的旧多成员数据），禁止落标记，否则会把不兼容的数据“洗白”。
-ETCD_PEER_SCHEME_RECORD=0
+ETCD_PEER_SCRIPT="${SCRIPT_DIR}/scripts/etcd_peer.py"
+ETCD_PEER_RUNNER="/usr/local/libexec/agentos/etcd_peer.py"
+ETCD_MIGRATING=0
 YR_ETCD_CLIENT_PORT="${YR_ETCD_CLIENT_PORT:-32379}"
 YR_HEALTH_CHECK_RETRIES="${YR_HEALTH_CHECK_RETRIES:-30}"
 
@@ -358,6 +360,101 @@ _etcd_peer_scheme() {
     fi
 }
 
+# ===== peer scheme 双向迁移 =====
+# 读取已有 etcd 数据 bootstrap 时固化的 peer scheme；标记缺失返回 unknown（来源未知），
+# 调用方必须从 backend 成员表核实原 Peer 协议后再选择监听协议，不能直接当作 HTTP。
+_etcd_data_peer_scheme() {
+    local scheme_file="${1:-${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}}"
+    local value
+
+    if [ ! -e "${scheme_file}" ]; then
+        printf 'unknown\n'
+        return 0
+    fi
+    [ -r "${scheme_file}" ] || error "etcd peer scheme marker is not readable: ${scheme_file}"
+    value=$(tr -d '[:space:]' < "${scheme_file}" 2>/dev/null || true)
+    case "${value}" in
+        http|https)
+            printf '%s\n' "${value}"
+            ;;
+        *)
+            error "invalid etcd peer scheme marker in ${scheme_file}: '${value}' (expected http or https)"
+            ;;
+    esac
+}
+
+# 标记缺失时离线读取 etcd backend 成员表，核实历史数据的原 Peer 协议。
+# 无法判定返回非零，由调用方 fail-closed 并输出保数据恢复路径。
+_etcd_detect_data_peer_scheme() {
+    local python_bin scheme
+    python_bin=$(_yr_python 2>/dev/null) || return 1
+    [ -r "${ETCD_PEER_SCRIPT}" ] || return 1
+    scheme=$("${python_bin}" -B "${ETCD_PEER_SCRIPT}" detect-scheme "${AGENT_RUNTIME_ETCD_DATA_DIR}" 2>&1) || {
+        warning "Failed to detect etcd peer scheme from existing data: ${scheme}"
+        return 1
+    }
+    case "${scheme}" in
+        http|https)
+            printf '%s\n' "${scheme}"
+            ;;
+        *)
+            warning "Unexpected etcd peer scheme detection output: ${scheme}"
+            return 1
+            ;;
+    esac
+}
+
+# 确定已有数据在选择监听协议前的源协议：标记优先；标记缺失且无中断迁移状态时，
+# 必须从实际成员表核实，不能直接按 HTTP 处理。无法判定返回非零。
+_etcd_resolve_data_peer_scheme() {
+    local recorded_scheme="$1"
+    local state="${2:-${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json}"
+    if [ "${recorded_scheme}" != unknown ]; then
+        printf '%s\n' "${recorded_scheme}"
+        return 0
+    fi
+    if [ -e "${state}" ]; then
+        # 中断迁移续跑：源协议保存在状态文件中，由 etcd_peer.py 加载。
+        printf 'unknown\n'
+        return 0
+    fi
+    _etcd_detect_data_peer_scheme
+}
+
+# 源协议无法核实时的统一错误入口：fail-closed 并给出保数据恢复路径。
+_etcd_unverified_scheme_error() {
+    error "cannot determine original etcd peer scheme from existing data; refusing to start with an unverified listener." \
+        " Preserve /var/lib/agentos/etcd and verify the old member table with 'etcdctl member list', then write" \
+        " 'http' or 'https' to ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE} before retrying; if still unknown, use the" \
+        " data-preserving snapshot/cleanup recovery path in docs/zh/how-to/etcd-upgrade-paths.md"
+}
+
+# 目标 scheme 的 initial-cluster；config.py 输出固定为 http://，这里按目标 scheme 重写。
+_etcd_initial_cluster_for_scheme() {
+    local initial_cluster="$1" target_scheme="$2"
+    printf '%s\n' "${initial_cluster}" | sed -E "s#https?://#${target_scheme}://#g"
+}
+
+# 逆向迁移只使用 prepare 生成的 tmpfs 清单，不复用调用者环境或磁盘副本。
+_etcd_source_tls_environment() (
+    local manifest="${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}/material.env" name file
+    [ -f "${manifest}" ] && [ -r "${manifest}" ] && [ "$(stat -f -Lc %T "${manifest}")" = tmpfs ] \
+        || error "HTTPS -> HTTP migration requires the original tmpfs manifest: ${manifest}"
+    unset AGENTOS_CERT_CA AGENTOS_CERT_COMMON_CERT AGENTOS_CERT_COMMON_KEY
+    # shellcheck source=/dev/null
+    . "${manifest}" || error "Cannot load ${manifest}"
+    for name in AGENTOS_CERT_CA AGENTOS_CERT_COMMON_CERT AGENTOS_CERT_COMMON_KEY; do
+        file="${!name:-}"
+        [[ "${file}" =~ ^/[a-zA-Z0-9_./-]+$ ]] && [ -f "${file}" ] && [ -r "${file}" ] && [ -s "${file}" ] \
+            && [ "$(stat -f -Lc %T "${file}")" = tmpfs ] \
+            || error "HTTPS -> HTTP migration requires readable tmpfs ${name} from ${manifest}: ${file}"
+        if [ "${name}" = AGENTOS_CERT_COMMON_KEY ]; then
+            [[ $(stat -Lc %a "${file}") =~ ^[46]00$ ]] || error "Expected private key mode 0600 or 0400: ${file}"
+        fi
+        printf 'Environment=%s=%s\n' "${name}" "${file}"
+    done
+)
+
 # 拉取指定 peer 的 /members。成功时 stdout 输出两行：cluster-id、响应体文件路径。
 # 文件名按 ip 唯一；同一 ip 再次调用允许覆盖，便于重试时拿最新成员表。
 _etcd_fetch_peer_members() {
@@ -366,7 +463,8 @@ _etcd_fetch_peer_members() {
     safe_ip="${ip//:/_}"
     body="${tmpdir}/members-${safe_ip}.json"
     headers="${tmpdir}/members-${safe_ip}.headers"
-    if ! curl -sS -f --max-time 5 \
+    # etcd peer 端口在 mTLS 下按 HTTP/1.1 提供 /members；强制避免 curl 协商 HTTP/2。
+    if ! curl -sS -f --http1.1 --max-time 5 \
         ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} \
         -D "${headers}" -o "${body}" \
         "${scheme}://${ip}:32380/members" >/dev/null 2>&1; then
@@ -410,7 +508,7 @@ _etcd_cluster_version_decided() {
     [ -n "${ip}" ] || return 2
     scheme=$(_etcd_peer_scheme)
     for i in 1 2 3; do
-        if body=$(curl -sS -f --max-time 5 \
+        if body=$(curl -sS -f --http1.1 --max-time 5 \
             ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} \
             "${scheme}://${ip}:32380/version" 2>/dev/null); then
             curl_ok=1
@@ -876,7 +974,7 @@ AGENT_RUNTIME_ETCD_DATA_PREFIXES=("/datasystem/" "/scheduler/" "/yr/")
 # etcd 3.5 实测：有数据时即使写 new 也会自动检测并从 WAL 恢复，但写 existing 语义更明确。
 _yr_generate_etcd_unit() {
     local etcd_bin node_name initial_cluster advertise_ip cluster_state single_node wildcard_resolved=0
-    local etcd_nodes etcd_member_count=0 _node
+    local etcd_nodes etcd_member_count=0 _node python_bin
     # 数据继承/加入模式由 _etcd_prepare_startup 写入；为空时保持原有 new/existing 逻辑。
     local startup_state_override="${ETCD_STARTUP_STATE_OVERRIDE:-}"
     local startup_initial_cluster="${ETCD_STARTUP_INITIAL_CLUSTER_OVERRIDE:-}"
@@ -895,6 +993,7 @@ _yr_generate_etcd_unit() {
         etcd_member_count=$((etcd_member_count + 1))
     done
 
+    ETCD_MEMBER_COUNT=${etcd_member_count}
     # 宿主机侧禁止通配监听：通配配置仅允许单机调试，并解析为具体本机地址。
     case "${advertise_ip}" in
         0.0.0.0|::|\[::\])
@@ -911,10 +1010,10 @@ _yr_generate_etcd_unit() {
     esac
     ETCD_BIND_IP="${advertise_ip}"
 
-    local scheme="http"
-    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
-        scheme="https"
-        # initial-cluster 由 config.py 以 http:// 生成，TLS 模式下统一改为 https://。
+    local scheme=http exec_prefix="" migration_env=""
+    ETCD_MIGRATING=0
+    if [ "${ETCD_TLS_ENABLED}" = 1 ]; then
+        scheme=https
         initial_cluster="${initial_cluster//http:\/\//https:\/\/}"
     fi
 
@@ -930,31 +1029,36 @@ _yr_generate_etcd_unit() {
         if [ "${wildcard_resolved}" = "1" ] && [ "${etcd_member_count}" -gt 1 ]; then
             error "existing multi-member etcd data uses a wildcard advertise IP resolved to ${advertise_ip}; run './etcd.sh clean -y' (or use --force-new-cluster) before up"
         fi
-        local recorded_scheme=""
-        if [ -r "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" ]; then
-            recorded_scheme=$(tr -d '[:space:]' < "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" 2>/dev/null || true)
-        fi
-        if [ -z "${recorded_scheme}" ]; then
-            # 标记引入之前的旧数据：无法判断来源。单成员 etcd 会采纳新 peer URL；
-            # 多成员数据换 scheme 后可能进程存活但互不握手（无 quorum），etcd 不会退出，
-            # 因此不能按“启动失败”兜底，也绝不能把当前 scheme 写成标记（会掩盖问题）。
-            if [ "${etcd_member_count}" -le 1 ]; then
-                ETCD_PEER_SCHEME_RECORD=1
-            else
-                ETCD_PEER_SCHEME_RECORD=0
-                if [ "${scheme}" = "https" ]; then
-                    warning "existing multi-member etcd data has no recorded peer scheme; starting it as-is with https:// peer URLs, but compatibility cannot be verified (etcd may stay active without quorum if the data was bootstrapped with http:// peers). After all nodes are up, verify with 'etcdctl endpoint health'; if unhealthy, stop all nodes and re-bootstrap (./etcd.sh clean -y or --force-new-cluster). Scheme marker is not written until this is resolved."
-                fi
-            fi
-        elif [ "${recorded_scheme}" != "${scheme}" ]; then
-            if [ "${etcd_member_count}" -le 1 ]; then
-                warning "existing single-member etcd data was bootstrapped with ${recorded_scheme}:// peer URLs; reusing it with ${scheme}:// (single-member etcd adopts the new peer URL)"
-                ETCD_PEER_SCHEME_RECORD=1
-            else
-                error "existing etcd data was bootstrapped with ${recorded_scheme}:// peer URLs and cannot be reused with ${scheme}://; stop all nodes and re-bootstrap (./etcd.sh clean -y or --force-new-cluster)"
-            fi
+        local recorded_scheme source_scheme etcdctl
+        recorded_scheme=$(_etcd_data_peer_scheme) || error "${recorded_scheme}"
+        local state="${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json"
+        # 单成员直接启动目标协议，在本机健康后校正成员表，反向迁移也不需要旧证书；
+        # 已有迁移状态仍须续跑。
+        if [ "${etcd_member_count}" = 1 ] && [ ! -e "${state}" ]; then
+            :
         else
-            ETCD_PEER_SCHEME_RECORD=1
+            # 标记缺失不代表历史数据一定是 HTTP：从 backend 成员表核实原协议，
+            # 否则 HTTPS 集群同协议重启会被误判成 HTTP → HTTPS 迁移而无法形成多数派。
+            if ! source_scheme=$(_etcd_resolve_data_peer_scheme "${recorded_scheme}" "${state}"); then
+                _etcd_unverified_scheme_error
+            fi
+            if [ "${source_scheme}" != "${scheme}" ] || [ -e "${state}" ]; then
+                if [ "${scheme}" = http ]; then
+                    migration_env=$(_etcd_source_tls_environment) || error "${migration_env}"
+                fi
+                ETCD_MIGRATING=1
+                [[ ",${initial_cluster}," == *",${node_name}=${scheme}://${advertise_ip}:32380,"* ]] \
+                    || error "Target initial-cluster does not contain local member ${node_name}: ${initial_cluster}"
+                python_bin=$(_yr_python) || error "etcd migration requires python3 and ${ETCD_PEER_SCRIPT}"
+                [ -x "${python_bin}" ] && [ -r "${ETCD_PEER_SCRIPT}" ] \
+                    || error "etcd migration requires python3 and ${ETCD_PEER_SCRIPT}"
+                etcdctl=$(_yr_etcdctl_path) || error "etcd migration requires etcdctl"
+                etcdctl=$(realpath -s "${etcdctl}")
+                etcd_bin=$(realpath -s "${etcd_bin}")
+                install -D -m 0644 "${ETCD_PEER_SCRIPT}" "${ETCD_PEER_RUNNER}" \
+                    || error "Cannot install ${ETCD_PEER_RUNNER}"
+                exec_prefix="${python_bin} ${ETCD_PEER_RUNNER} run ${etcdctl} ${source_scheme} ${scheme} ${initial_cluster} "
+            fi
         fi
         cluster_state="existing"
         info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=existing (data preserved)"
@@ -965,11 +1069,9 @@ _yr_generate_etcd_unit() {
             if [ -n "${startup_initial_cluster}" ]; then
                 initial_cluster="${startup_initial_cluster}"
             fi
-            ETCD_PEER_SCHEME_RECORD=1
             info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=${cluster_state} (inherited cluster membership)"
         else
             cluster_state="new"
-            ETCD_PEER_SCHEME_RECORD=1
             info "etcd unit: bin=${etcd_bin}, name=${node_name}, advertise=${advertise_ip}, scheme=${scheme}, state=new (clean bootstrap)"
         fi
     fi
@@ -1042,10 +1144,12 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-ExecStart=${etcd_bin} \\
+${migration_env}
+ExecStart=${exec_prefix}${etcd_bin} \\
 ${exec_args}
 Restart=on-failure
-RestartSec=5s
+RestartSec=2
+TimeoutStopSec=15
 TimeoutStartSec=0
 LimitNOFILE=65536
 
@@ -1075,10 +1179,13 @@ etcd_up() {
     _etcd_stage_tls_material
     mkdir -p "${AGENT_RUNTIME_ETCD_DATA_DIR}"
 
+    if [ -e "${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json" ] && [ ! -d "${AGENT_RUNTIME_ETCD_DATA_DIR}/member" ]; then
+        error "Pending etcd migration without member data; refusing to bootstrap a new cluster"
+    fi
+
     # 数据继承/加入决策必须在生成 unit 之前完成（可能改写 state / initial-cluster）。
     _etcd_prepare_startup
 
-    ETCD_PEER_SCHEME_RECORD=0
     local unit_before
     unit_before="$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)"
     _yr_generate_etcd_unit
@@ -1090,8 +1197,19 @@ etcd_up() {
         || warning "Failed to enable ${AGENT_RUNTIME_ETCD_SVC} for boot"
     # systemctl start 对已 active 的 unit 是空操作；证书/TLS 等 unit 参数变化
     # 必须 restart 才会生效。
+    local unit_after old_cmd new_cmd
+    unit_after=$(cat "${AGENT_RUNTIME_ETCD_UNIT}")
+    # run 写 marker 后才删状态；重复 init 可能只改变源参数或移除包装。
+    # 比较去掉 wrapper 前缀后的目标命令，不打断收尾或重启已迁移成员。
+    old_cmd=${unit_before#*ExecStart=}
+    new_cmd=${unit_after#*ExecStart=}
+    if [[ "${old_cmd}" == *" ${ETCD_PEER_RUNNER} run "* ]]; then
+        old_cmd=${old_cmd#*" ${ETCD_PEER_RUNNER} run "}
+        old_cmd=${old_cmd#* * * * }
+        [ "${old_cmd}" = "${new_cmd}" ] && unit_before="${unit_after}"
+    fi
     if systemctl is-active --quiet "${AGENT_RUNTIME_ETCD_SVC}" \
-        && [ "${unit_before}" != "$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)" ]; then
+        && [ "${unit_before}" != "${unit_after}" ]; then
         info "etcd unit changed; restarting ${AGENT_RUNTIME_ETCD_SVC}"
         systemctl restart "${AGENT_RUNTIME_ETCD_SVC}" \
             || error "Failed to restart ${AGENT_RUNTIME_ETCD_SVC}"
@@ -1107,6 +1225,15 @@ etcd_up() {
     done
     systemctl is-active --quiet "${AGENT_RUNTIME_ETCD_SVC}" \
         || error "${AGENT_RUNTIME_ETCD_SVC} not active, see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
+    # 逐台 init 时不能等待 quorum；run 负责写 marker 并最后删除状态文件。
+    if [ "${ETCD_MIGRATING}" = 1 ]; then
+        if [ "${ETCD_MEMBER_COUNT}" = 1 ]; then
+            etcd_wait_migration
+        else
+            info "etcd peer migration started; business startup will wait for all members"
+        fi
+        return 0
+    fi
     local advertise_ip i
     advertise_ip="${ETCD_BIND_IP:-$(_yr_cfg etcd-advertise-ip)}" \
         || error "Failed to derive etcd advertise IP"
@@ -1121,17 +1248,14 @@ etcd_up() {
     # 加入模式启动后需确认本机已真正进入目标集群（cluster-id/成员/peerURL）。
     _etcd_verify_join \
         || error "${AGENT_RUNTIME_ETCD_SVC} joined cluster but verification failed, see: journalctl -u ${AGENT_RUNTIME_ETCD_SVC}"
-    # 启动成功后再落 scheme 标记：启动失败或来源未知时不写入，下次仍走兼容路径。
-    local scheme="http"
-    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
-        scheme="https"
+    if [ "${ETCD_MEMBER_COUNT}" = 1 ]; then
+        etcd_verify_cluster repair-single
     fi
-    if [ "${ETCD_PEER_SCHEME_RECORD}" = "1" ]; then
-        printf '%s\n' "${scheme}" > "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" \
-            || warning "Failed to record etcd peer scheme at ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}"
-    else
-        warning "etcd peer scheme marker not written (prior scheme unknown); after verifying cluster health, record it with: echo ${scheme} > ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}"
-    fi
+    # 启动成功后落 scheme 标记，供后续 http <-> https 检测。
+    local scheme
+    scheme=$(_etcd_peer_scheme)
+    printf '%s\n' "${scheme}" > "${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}" \
+        || warning "Failed to record etcd peer scheme at ${AGENT_RUNTIME_ETCD_PEER_SCHEME_FILE}"
     success "${AGENT_RUNTIME_ETCD_SVC} up"
 }
 
@@ -1158,9 +1282,10 @@ etcd_down() {
 # 拓扑变更（增减节点）若需保留数据，应使用 up --etcd-inherit-node <IP>。
 # 清空数据目录后，下次 up 会以 --initial-cluster-state new 全新启动。
 etcd_clean() {
+    local assume_yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            -y|--yes) shift ;;  # 跳过交互确认
+            -y|--yes) assume_yes=1; shift ;;  # 跳过交互确认
             -h|--help)
                 cat << EOF
 Usage: ./$(basename "$0") clean [-y|--yes]
@@ -1183,7 +1308,11 @@ EOF
     info "This is needed only for: data corruption or a full re-bootstrap."
     info "For topology changes that must keep data, run 'up --etcd-inherit-node <IP>' instead."
     local confirm
-    read -r -p "Type 'yes' to confirm deletion: " confirm
+    if [ "${assume_yes}" = "0" ]; then
+        read -r -p "Type 'yes' to confirm deletion: " confirm
+    else
+        confirm="yes"
+    fi
     if [ "${confirm}" != "yes" ]; then
         warning "Aborted, etcd data preserved"
         return 0
@@ -1191,6 +1320,7 @@ EOF
 
     info "Cleaning etcd data directory: ${AGENT_RUNTIME_ETCD_DATA_DIR}"
     rm -rf "${AGENT_RUNTIME_ETCD_DATA_DIR:?}"/*
+    rm -f "${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json"
     success "etcd data cleaned: ${AGENT_RUNTIME_ETCD_DATA_DIR}"
 }
 
@@ -1256,7 +1386,7 @@ EOF
     info "Cleaning legacy openyuanrong etcd data (endpoints: ${endpoints})..."
     for prefix in "${prefixes[@]}"; do
         local deleted
-        deleted=$(ETCDCTL_API=3 "${etcdctl}" --endpoints="${endpoints}" "${_ETCD_CTL_ARGS[@]}" del "${prefix}" --prefix 2>/dev/null) \
+        deleted=$(ETCDCTL_API=3 "${etcdctl}" --endpoints="${endpoints}" ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"} del "${prefix}" --prefix 2>/dev/null) \
             && info "  cleaned prefix: ${prefix} (${deleted} keys)" \
             || warning "  failed to clean prefix: ${prefix} (may not exist)"
     done
@@ -1294,6 +1424,52 @@ etcd_check() {
 
     warning "No etcd node reachable on ${scheme}://...:${YR_ETCD_CLIENT_PORT} (checked: ${nodes})"
     return 1
+}
+
+# 本机状态与集群检查独立：非成员也要检查目标集群，check 自带等待逻辑。
+etcd_wait_migration() {
+    local target recorded deadline
+    local state="${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json"
+    [ -f "${AGENT_RUNTIME_CONFIG_PY}" ] || error "config parser not found: ${AGENT_RUNTIME_CONFIG_PY}"
+    _etcd_tls_material
+    target=$(_etcd_peer_scheme)
+    if _yr_cfg is-etcd-node && [ -d "${AGENT_RUNTIME_ETCD_DATA_DIR}/member" ]; then
+        deadline=$((SECONDS + ETCD_JOIN_WAIT_SECONDS))
+        while :; do
+            if [ ! -e "${state}" ]; then
+                recorded=$(_etcd_data_peer_scheme) || error "${recorded}"
+                if [ "${recorded}" = unknown ]; then
+                    # 同协议重启后标记写入失败时，仍以实际成员表协议为准，避免业务被卡住；
+                    # 迁移中的状态文件存在时不会走到这里。无法核实则 fail-closed。
+                    recorded=$(_etcd_detect_data_peer_scheme 2>/dev/null) || _etcd_unverified_scheme_error
+                fi
+                [ "${recorded}" = "${target}" ] && break
+            fi
+            (( SECONDS < deadline )) || error "Timed out waiting for etcd marker ${target} and removal of ${state}"
+            sleep 1
+        done
+    fi
+    etcd_verify_cluster check
+}
+
+etcd_verify_cluster() {
+    local initial_cluster ip etcdctl target python_bin
+    target=$(_etcd_peer_scheme)
+    python_bin=$(_yr_python) || error "Cannot verify etcd migration: requires etcd_peer.py, python3 and etcdctl"
+    if [ ! -r "${ETCD_PEER_SCRIPT}" ] || ! etcdctl=$(_yr_etcdctl_path); then
+        error "Cannot verify etcd migration: requires etcd_peer.py, python3 and etcdctl"
+    fi
+    initial_cluster=$(_yr_cfg initial-cluster) || error "Failed to build initial-cluster"
+    initial_cluster=$(_etcd_initial_cluster_for_scheme "${initial_cluster}" "${target}")
+    if [[ "${initial_cluster}" == *://0.0.0.0:* || "${initial_cluster}" == *://\[::\]:* || "${initial_cluster}" == *://:::* ]]; then
+        ip=$(_etcd_concrete_address 0.0.0.0) || error "Cannot resolve wildcard etcd address"
+        initial_cluster="${initial_cluster//\[::\]/${ip}}"
+        initial_cluster="${initial_cluster//0.0.0.0/${ip}}"
+        initial_cluster="${initial_cluster//::/${ip}}"
+    fi
+    etcdctl=$(realpath -s "${etcdctl}")
+    "${python_bin}" "${ETCD_PEER_SCRIPT}" "$1" "${etcdctl}" "${target}" "${initial_cluster}" \
+        "${YR_ETCD_CLIENT_PORT}" ${_ETCD_CTL_ARGS[@]+"${_ETCD_CTL_ARGS[@]}"}
 }
 
 # ===== status: 查询本机 etcd 服务状态（供 agentos.sh status 委托调用） =====
@@ -1387,6 +1563,9 @@ Commands:
                   生成并启动 agentos-etcd.service（非 etcd 节点跳过）
                   保留已有数据，自动选择 --initial-cluster-state（有数据用 existing，无数据用 new）
                   指定继承节点时，空数据节点从该节点所在集群加入而非新建空集群
+                  已有数据 peer scheme 与 certificate_path 目标不一致时自动执行
+                  http <-> https 原地迁移（由 systemd 异步运行）
+  wait-migration  等待本机迁移完成，并在工具可用时检查目标集群
   down            停止并删除 agentos-etcd.service（保留 /var/lib/agentos/etcd 数据）
                   便于 restart 反复使用；清数据仅由显式 clean 完成
   check           探测 etcd 集群是否可达（TCP 连通任一 etcd_node 的 client port 即通过）
@@ -1436,11 +1615,12 @@ main() {
         up)            etcd_up "$@" ;;
         down)          etcd_down "$@" ;;
         check)         etcd_check "$@" ;;
+        wait-migration) etcd_wait_migration "$@" ;;
         status)        etcd_status "$@" ;;
         clean)         etcd_clean "$@" ;;
         clean-yr-data) etcd_clean_yr_data "$@" ;;
         -h|--help)     print_help ;;
-        *)             error "Unknown command: ${cmd} (use 'up', 'down', 'check', 'status', 'clean', or 'clean-yr-data')" ;;
+        *)             error "Unknown command: ${cmd} (use 'up', 'down', 'check', 'wait-migration', 'status', 'clean', or 'clean-yr-data')" ;;
     esac
 }
 

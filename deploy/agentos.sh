@@ -1034,6 +1034,9 @@ deploy_up() {
     info "Deployment node IP: ${BIND_IP}"
     _prepare_security_certs
     ensure_etcd_ready
+    # 内置 etcd 的 TCP 可达不代表迁移完成，非 etcd 节点上的业务也要等待。
+    # 裁剪部署（AGENTOS_MODULES 不含 etcd）仍然依赖内置 etcd，不能按模块列表跳过。
+    bash "${ETCD_SH}" wait-migration || error "etcd migration not ready; aborting business startup"
     ensure_redis_ready
     # EROFS 只服务于 ADX（agent-runtime）。裁剪部署未包含 agent-runtime 时，
     # 不能因为内核 EROFS 不可用而阻断无关模块的 up。
