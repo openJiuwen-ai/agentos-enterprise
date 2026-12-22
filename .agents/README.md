@@ -6,7 +6,7 @@
 |---|---|
 | [依赖与边界](rules/dependency-boundaries.md) | 子模块、源码与交付制品的责任边界 |
 | [代码与错误](rules/code-and-errors.md) | Shell/Python、失败、清理和日志 |
-| [etcd key](rules/etcd-keys.md) | 路径段含义、新增组件数据命名与存量兼容 |
+| [etcd](rules/etcd-keys.md) | 升级数据保留与 key 命名 |
 | [密码与后量子迁移](rules/security.md) | 密码库、TLS、密钥、遗留算法与迁移约束 |
 | [测试](rules/testing.md) | 隔离、回归层次、证据与现有入口限制 |
 | [文档](rules/documentation.md) | 当前事实、契约、设计与用户操作的维护位置 |

@@ -7,7 +7,7 @@
 ## 行为约束
 
 - `MODULES` 决定 up 顺序，`INSTALL_MODULES` 决定 install 顺序，down/uninstall 分别逆序；AFS 模式两者有意不同。显式 AGENTOS_MODULES 同时覆盖两者，调用者负责依赖顺序。
-- etcd/redis 的模块钩子仅参与 install/uninstall；服务 init/deinit 独立处理。down 保留它们，clean 才删除数据。
+- etcd/redis 的模块钩子仅参与 install/uninstall；服务 init/deinit 独立处理。down 保留服务，deinit 保留数据。升级遵循 [etcd 数据兼容约定](../.agents/rules/etcd-keys.md)，不得自动调用 clean。
 - Conch 需显式加入模块且自备运行时产物；moosefs 仅历史清理，workspace-storage 在 autofs-nfs 模式仍是有效后端。
 - install 从新安装包持久化部署目录；运行配置以实际持久化副本及渲染优先级为准，不把编辑仓库模板等同于线上生效。
 - 保持安全严格模式、只读 check/status、迁移与重复执行语义；先读对应脚本及测试，再改部署逻辑。
