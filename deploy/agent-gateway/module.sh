@@ -135,35 +135,34 @@ _agentregistry_validate_etcd() {
     fi
 }
 
-# 监听地址：--ip 显式指定时优先使用（用户显式意图优先，与 gateway 一致）；
-# 其次绑定 ingress_virtual_ip（VIP），使注册中心对外可通过统一入口访问；
-# 均无配置时回退本机网卡 IP。
+# Registry 与 Gateway 客户端统一使用 ingress_virtual_ip。BIND_IP 标识本机节点，
+# 即使未指定 --ip 也会被设置，仅在没有 VIP 时回退使用。
 # 注意：注册中心后端禁止 A2X_REGISTRY_BIND=0.0.0.0，故只能绑定具体地址。
-# 触发前提：registry 部署时 agent-runtime 已装完（YR python 环境内置 yaml），故用 python+yaml 解析。
 _agentregistry_bind() {
-    # --ip 指定时优先使用，避免多网卡下 hostname -I 探测不准
-    if [ -n "${BIND_IP:-}" ]; then
-        echo "${BIND_IP}"
-        return 0
-    fi
     local config_file="${HOME:-/root}/.agentos/deploy/config.yaml"
     if [ -f "${config_file}" ]; then
         local py="python${PYTHON_VERSION}" vip=""
         if command -v "${py}" >/dev/null 2>&1 && "${py}" -c 'import yaml' >/dev/null 2>&1; then
             vip=$("${py}" -c '
-import sys, yaml
+import ipaddress, sys, yaml
 try:
     with open(sys.argv[1]) as f:
         cfg = yaml.safe_load(f)
-    print((cfg or {}).get("cluster", {}).get("ingress_virtual_ip", "") or "", end="")
+    vip = ipaddress.IPv4Address(str(cfg["cluster"]["ingress_virtual_ip"]))
+    if not vip.is_unspecified:
+        print(vip, end="")
 except Exception:
     print("", end="")
 ' "${config_file}" 2>/dev/null)
         fi
-        if [ -n "${vip}" ] && echo "${vip}" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+        if [ -n "${vip}" ]; then
             echo "${vip}"
             return 0
         fi
+    fi
+    if [ -n "${BIND_IP:-}" ]; then
+        echo "${BIND_IP}"
+        return 0
     fi
     local ip
     ip=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -337,6 +336,15 @@ EOF
     success "agent-registry installed"
 }
 
+# nohup 没有 systemd 的 ExecStartPre，启动和状态检查都要确认 VIP 在本机。
+_agentregistry_is_ingress_master() {
+    if _agentgw_has_systemd; then
+        /usr/local/bin/agentos-check-ingress-master
+    else
+        bash "${SCRIPT_DIR}/check-ingress-master.sh"
+    fi
+}
+
 # ===== up: 现算 BIND 设环境变量，起注册中心，健康检查 =====
 agent-gateway_up() {
     local bind port i scheme curl_tls
@@ -413,13 +421,18 @@ EOF
 
         # 服务未运行：若本机非 ingress master，属预期（systemd ExecStartPre 拦截），跳过；
         # 若本机是 ingress master 却仍起不来，才是真实故障，报错。
-        if ! /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1; then
+        if ! _agentregistry_is_ingress_master >/dev/null 2>&1; then
             info "Ingress vip not found on local host, agent-registry will not start"
             return 0
         fi
         error "agent-registry failed to start on ingress master, see: journalctl -u ${AGENTREGISTRY_SVC}"
     else
         local py py_bindir py_libdir
+        _agentregistry_is_ingress_master >/dev/null || {
+            [ "$?" -eq 1 ] || return 1
+            info "Ingress vip not found on local host, agent-registry will not start"
+            return 0
+        }
         if [ -f "${REGISTRY_PID_FILE}" ] && kill -0 "$(cat "${REGISTRY_PID_FILE}" 2>/dev/null)" 2>/dev/null; then
             warning "agent-registry already running; run 'down' first to restart"
             return 0
@@ -498,8 +511,7 @@ agent-gateway_status() {
     [ -n "${pkg_ver}" ] && gw_ver="${pkg_ver}"
 
     # 角色判定: 复用 ingress master 检查脚本; 不存在则视为非 master
-    if ! command -v /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1 \
-        || ! /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1; then
+    if ! _agentregistry_is_ingress_master >/dev/null 2>&1; then
         echo "agent-gateway|${svc}|n/a|not ingress master|${gw_ver}"
         return 0
     fi

@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "deploy" / "agent-gateway" / "module.sh"
+
+
+def test_registry_bind_prefers_ingress_vip_over_node_ip(tmp_path: Path) -> None:
+    network = ipaddress.IPv4Network((0xC0000200, 24))  # RFC 5737 TEST-NET-1
+    node, vip = str(network[1]), str(network[2])
+    config = tmp_path / ".agentos/deploy/config.yaml"
+    config.parent.mkdir(parents=True)
+
+    def bind() -> str:
+        return subprocess.check_output(
+            ["bash", "-c", 'source "$1"; _agentregistry_bind', "bash", MODULE.as_posix()],
+            env={**os.environ, "HOME": tmp_path.as_posix(), "BIND_IP": node, "PYTHON_VERSION": "3"},
+            text=True,
+        ).strip()
+
+    assert bind() == node
+    config.write_text(f"cluster:\n  ingress_virtual_ip: {ipaddress.IPv4Address(0)}\n")
+    assert bind() == node
+    config.write_text(f"cluster:\n  ingress_virtual_ip: {vip}\n")
+    assert bind() == vip
 
 
 def _run(env: dict[str, str]) -> subprocess.CompletedProcess[str]:

@@ -304,7 +304,6 @@ def deployment_context(document, variables):
         options.setdefault("advertise_host", vip)
         application = options.setdefault("agentos", {})
         application.setdefault("auth_enabled", True)
-        application.setdefault("auth_service_url", f"http://{vip}:8090")
         port = _positive_env_int(
             {"A2X_REGISTRY_PORT": variables.get("A2X_REGISTRY_PORT") or "4003"},
             "A2X_REGISTRY_PORT", maximum=65535,
@@ -485,7 +484,9 @@ def _render_deployment_template(template, settings):
         "TOOL_SANDBOX_MEMORY": runtime.get("tool_memory", 4096),
         "TOOL_SANDBOX_USER": "", "TOOL_SANDBOX_GROUP": "",
         "CONCH_TEMPLATE_NAME": "", "CONCH_SDK_CONFIG": "",
-        "AGENTOS_AUTH_SERVICE_URL": application.get("auth_service_url", f"http://{vip}:8090"),
+        # Derive this only here so the final settings overlay cannot undo strict mode.
+        "AGENTOS_AUTH_SERVICE_URL": application.get(
+            "auth_service_url", f"https://{vip}:8088" if strict else f"http://{vip}:8090"),
         "AGENTOS_AUTH_TIMEOUT": application.get("timeout", 10),
     }
     defaults.update({key: value for key, value in values.items() if value})
@@ -1468,7 +1469,8 @@ def shell_gateway_variables(settings):
     options = settings["gateway"]
     # Keep the handler's ETCD_ENDPOINTS on the same rendered value as the YAML;
     # agentos_handler.sh reads this variable to decide whether to inject etcd TLS.
-    cron = (gateway_template(settings).get("gateway") or {}).get("cron") or {}
+    gateway = gateway_template(settings).get("gateway") or {}
+    cron = gateway.get("cron") or {}
     etcd_endpoints = cron.get("etcd_endpoints") or ""
     if isinstance(etcd_endpoints, list):
         etcd_endpoints = ",".join(str(item).strip() for item in etcd_endpoints if str(item).strip())
@@ -1480,7 +1482,8 @@ def shell_gateway_variables(settings):
               # overwritten with the endpoint the Gateway actually loads; an
               # .env.custom or check_handler default that differs from the
               # rendered config would otherwise clear TLS for an https endpoint.
-              "AGENTOS_AUTH_SERVICE_URL": effective_auth_service_url(settings),
+              "AGENTOS_AUTH_SERVICE_URL": (effective_auth_service_url(settings) or
+                                           (gateway.get("agentos") or {}).get("auth_service_url", "")),
               "APP_ENV_FILE": str(data_directory(settings) / "config/.env")}
     for key, value in values.items():
         print("DEPLOY_VARS[" + shlex.quote(key) + "]=" + shlex.quote(str(value)))
