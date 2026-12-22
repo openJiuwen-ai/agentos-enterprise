@@ -485,6 +485,7 @@ ELF 架构与实际版本，然后切换 `/opt/agentos/etcd/current` 到不可�
 | `down` | 停止并删除 unit（保留 `/var/lib/agentos/etcd` 数据） |
 | `status` | 报告 `agentos-etcd.service` 的 systemd 状态 + client 端口连通性（非 etcd 节点显示 N/A） |
 | `check` | 探测 etcd 集群是否可达（TCP 连通任一 etcd_node 的 client port 即通过） |
+| `wait-migration` | 供 `agentos.sh up` 调用，先等待本地迁移完成，再检查目标集群；不启动服务 |
 | `clean` | 清理 etcd 数据目录（交互确认，`-y/--yes` 跳过）；仅用于显式重置、数据损坏修复或全新 bootstrap，拓扑增减节点保留数据请用 `--etcd-inherit-node` |
 
 | 环境变量 | 说明 | 默认值 |
@@ -502,12 +503,28 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
 - `up` 前置检查 etcd 可达性（`etcd.sh check`），不可达则报错引导先 `init`
 - **TLS**：`security.certificate_path` 非空时，`etcd.sh up` 使用 Platform 的 common 证书/私钥/CA 启动
   `https://` client/peer URL，并启用 `client-cert-auth` / `peer-client-cert-auth`；`check`/`status`
-  使用 etcdctl + 客户端证书。监听只绑回环或节点 IP，不使用 `0.0.0.0`；
+  只探测 TCP 连通性。监听只绑回环或节点 IP，不使用 `0.0.0.0`；
   `etcd_nodes: ["0.0.0.0"]` 的单机调试配置会在 `up` 时解析为本机具体地址。
-  明文数据切 TLS 需先 `./etcd.sh down` 再 `up`（或走 `deinit → init`）；**单机** existing 数据可直接以 TLS 恢复。
-  **多节点 existing 数据**的 member peer URL 已固化为 `http://`，切到 `https://`（或把通配 advertise IP 解析为具体 IP）
-  后不能直接复用，必须全停后 `./etcd.sh clean -y` 或使用 `--force-new-cluster` 重新 bootstrap；`etcd.sh up`
-  会检测这类不一致并显式报错。
+  **scheme 双向自动迁移**：`etcd.sh up` 会对比已有数据记录的 peer scheme 与当前目标 scheme
+  （`certificate_path` 非空为 `https`，为空为 `http`）。标记缺失视为来源未知，会先离线读取 etcd backend
+  成员表核实原 Peer 协议；核实为 `https` 时同协议重启，不会误触发 HTTP → HTTPS 迁移；无法判定时 fail-closed
+  并输出保数据恢复路径，详见 [etcd 升级路径](../docs/zh/how-to/etcd-upgrade-paths.md)。单机直接按目标协议启动，健康后核对实际 Peer URL，仅在协议不一致时执行 `member update`。
+  多机切换协议或已有 `.peer-migration.json` 时，原 unit 通过 `scripts/etcd_peer.py run` 在原数据目录迁移或续跑。
+  先停业务，在全部 etcd 成员上执行 `init`，随后 `agentos.sh up` 自动调用 `wait-migration`，无需额外步骤。多机维护期间节点间需允许 TCP 32381，并隔离不可信网络。
+  多机 `init` 返回只表示迁移服务已启动；单机等待正式实例健康后返回。不要执行 `clean`，也不要手工改写标记或删除状态文件。
+  无迁移时 unit 直接启动 etcd。
+
+  **HTTPS → HTTP 前提**：单成员直接启动目标协议并按实际成员表校正，不需要旧证书；多成员迁移要求原 HTTPS 的 tmpfs `material.env` 和 common 材料必须可读。默认目录为
+  `/run/agentos/certs`（可通过 `AGENTOS_CERT_RUNTIME_DIR` 指定），文件为 `ca.crt`、`common/server.crt`、
+  `common/server.key`（私钥权限 `0600` 或 `0400`）。unit 只传递清单中的 `AGENTOS_CERT_CA`、
+  `AGENTOS_CERT_COMMON_CERT`、`AGENTOS_CERT_COMMON_KEY` 路径。若 `deinit`、`uninstall` 或重启清空了 tmpfs，
+  须先用原 HTTPS 配置重新准备材料；缺失时迁移失败，不使用 `/etc/agentos/etcd-tls` 磁盘副本。
+
+  **完成条件**：有数据的本机 etcd 成员须等 `agentos-peer-scheme` 与目标一致且 `.peer-migration.json` 已删除
+  （本地等待上限 `ETCD_JOIN_WAIT_SECONDS`，默认 300 秒）。各角色在 Python 3、脚本和 etcdctl 可用时
+  调用 `etcd_peer.py check`（最多等待 150 秒），核对正式成员地址、线性一致读和迁移完成状态。普通启动无需全员在线或探测 32381。
+  多机迁移时各成员交叉检查临时 Peer 后在 `/_agentos/internal/peer-transition/` 下写入确认，全部确认后才更新成员表；正式实例健康后删除各自的键。该前缀保留给内部使用，迁移会增加全局 Revision；
+  检查失败或工具缺失时返回非零，阻止业务启动。
   **限制**：`jiuwenswarm` 的 etcd 地址由 `configure.py` 在严格模式下渲染为 `https://`。
   `jiuwenbox` 在 `security.certificate_path` 非空时使用 `https://`。进程只读公共参数
   `JIUWENBOX_ETCD_TLS_CA/CERT/KEY`；部署脚本在三者都为空时，按 etcd 的方式从已导出的
@@ -515,6 +532,9 @@ etcd 使用独立安装目录中的二进制。角色推导读取 `~/.agentos/de
   agent-registry 在 Registry TLS 打开时映射 `A2X_REGISTRY_ETCD_TLS_*` 并使用 `https://`。
 
 ##### 升级/扩容与数据继承
+
+完整的升级路径支持矩阵、协议切换限制及不支持场景的兜底方案见
+[etcd 升级路径](../docs/zh/how-to/etcd-upgrade-paths.md)。
 
 升级或扩容（`etcd_nodes` 追加节点）时，可显式指定唯一的**数据继承节点**，由它把新节点加入现有集群并保留数据：
 

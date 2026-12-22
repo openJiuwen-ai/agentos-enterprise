@@ -133,6 +133,51 @@ _install_security_prepare_unit "{unit_dir}" "{prepare_script}"
     assert 'PY39' not in run.stderr
 
 
+@pytest.mark.parametrize('wait_rc', [1, 0])
+def test_trimmed_up_waits_for_etcd_migration_before_business_hooks(tmp_path, wait_rc):
+    etcd_sh = tmp_path / 'etcd.sh'
+    etcd_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = wait-migration ]; then echo WAIT_MIGRATION; exit "${WAIT_RC:-0}"; fi\n'
+        'exit 1\n',
+        encoding='utf-8',
+    )
+    erofs_sh = tmp_path / 'erofs.sh'
+    erofs_sh.write_text('#!/usr/bin/env bash\nexit 0\n', encoding='utf-8')
+    script = f'''set -euo pipefail
+MODULES=(agent-runtime)
+BIND_IP=test-node
+ETCD_SH={etcd_sh}
+EROFS_SH={erofs_sh}
+REDIS_SH={erofs_sh}
+export WAIT_RC={wait_rc}
+info() {{ :; }}
+success() {{ :; }}
+warning() {{ :; }}
+error() {{ echo "ERROR:$*" >&2; exit 1; }}
+ensure_agentos_user() {{ :; }}
+_prepare_node_config() {{ BIND_IP=test-node; }}
+_prepare_security_certs() {{ :; }}
+ensure_etcd_ready() {{ echo ETCD_READY; }}
+ensure_redis_ready() {{ echo REDIS_READY; }}
+_reset_failed_cert_consumers() {{ :; }}
+modules_include() {{ [ "$2" = agent-runtime ]; }}
+modules_for_hook() {{ echo agent-runtime; }}
+run_hooks() {{ echo "BUSINESS_HOOK:$*"; }}
+_install_security_prepare_unit() {{ :; }}
+_print_summary() {{ :; }}
+''' + function('deploy_up') + '\ndeploy_up\n'
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert 'WAIT_MIGRATION' in result.stdout
+    if wait_rc:
+        assert result.returncode != 0
+        assert 'BUSINESS_HOOK' not in result.stdout
+        assert 'REDIS_READY' not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.index('WAIT_MIGRATION') < result.stdout.index('BUSINESS_HOOK:up')
+
+
 def test_running_named_gateway_instance_blocks_certificate_cleanup():
     script = '''
 systemctl() {

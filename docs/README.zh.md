@@ -14,6 +14,7 @@
 | 30 分钟在单机跑通 | [教程：快速开始](zh/tutorial/01-quick-start.md) |
 | 构建自己的安装包 | [指南：构建安装包](zh/how-to/build-package.md) |
 | 部署多机集群 | [指南：多机集群部署](zh/how-to/deploy-multi-node.md) |
+| 调整 etcd 升级、协议或拓扑 | [指南：etcd 升级路径](zh/how-to/etcd-upgrade-paths.md) |
 | 扩展部署能力 | [指南：新增部署模块](zh/how-to/add-deploy-module.md) |
 | 查命令用法 | [参考：agentos 命令](zh/reference/agentos-commands.md) |
 | 查配置参数 | [参考：部署配置](zh/reference/cluster-config.md) |
