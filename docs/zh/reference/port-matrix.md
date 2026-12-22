@@ -8,7 +8,7 @@
 | Gateway Web/WS | jiuwenswarm-gateway | **19000** | 无证书时默认 0.0.0.0。启用证书后为 127.0.0.1 和节点业务 IP | 回环 HTTPS/WSS，业务 IP 上的兼容 HTTP/WS 可关闭 | [Gateway WebChannel 配置](cluster-config.md) |
 | JiuwenSwarm 静态 Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | 仅显式 `up web` 调试时启动；AgentOS 默认不部署（前端由管理面提供） |
 | 业务 SSH（按需） | 由业务组件决定 | **2223** | 由业务组件决定 | SSH | 部署配置提供 SSH_PORT 默认值；实际入口与启用状态以交付组件为准 |
-| A2X 注册中心 | agent-gateway 模块 | **4003** | 主机ip | HTTP/REST | agent-registry |
+| A2X 注册中心 | agent-gateway 模块 | **4003** | 入口 VIP | HTTP 或 HTTPS（mTLS） | agent-registry |
 | ADX 数据面 Ingress | agentos-adx-ingress | **8080** | 沙箱网桥ip | HTTP | 沙箱侧入口 |
 | ADX 数据面 Ingress（本机） | agentos-adx-ingress | **8080** | 127.0.0.1 | HTTP | 本机全路由入口 |
 | Workspace API | agentos-afs-node / agentos-workspace | **18889** | 127.0.0.1 | AFS 配置证书时使用 HTTPS（mTLS），未配置证书或使用 autofs-nfs 时使用 HTTP | 工作区管理 API |
@@ -49,7 +49,7 @@
 | rpc.mountd | **20048** | 0.0.0.0 | NFS 挂载协商 |
 | rpc.statd | 随机 | 0.0.0.0 | NFS 锁恢复（NLM，端口随机） |
 | sshd | **22** | 0.0.0.0 | 容器内 SSH（容器自身管理通道） |
-| 认证服务 | **8090** | 主机ip | 网关开启认证时调用的外部服务 |
+| Platform 认证服务 | **8088 / 8090** | 入口 VIP | Gateway 回查鉴权时，配置证书默认使用 8088（mTLS），未配置时使用 8090（HTTP）。可通过 `AGENTOS_AUTH_SERVICE_URL` 覆盖 |
 | OTLP Collector | **4317 / 4318** | — | 链路追踪启用时的上报目标（gRPC / HTTP，gRPC 口自动映射为同地址 HTTP 口） |
 | AFS 存储后端 | **7400 / 7401 / 7500 / 7501** | gRPC 节点ip / REST 127.0.0.1 | meta / node 的 gRPC / REST 口；选用 AFS 后端时启用 |
 | conch 服务 | **4063** | — | conch 工具沙箱后端 |

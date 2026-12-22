@@ -8,7 +8,7 @@
 | Gateway Web/WS | jiuwenswarm-gateway | **19000** | Defaults to 0.0.0.0 without certificates. With certificates, 127.0.0.1 and the node IP | HTTPS/WSS on loopback and optional legacy HTTP/WS on the node IP | [Gateway WebChannel configuration](cluster-config.md) |
 | JiuwenSwarm Static Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Started only by an explicit `up web` for debugging; not deployed by default on AgentOS (the management plane serves the frontend) |
 | Business SSH (optional) | Business component | **2223** | Component-specific | SSH | Deployment provides the SSH_PORT default; actual listener and enablement depend on delivered components |
-| A2X Registry | agent-gateway module | **4003** | host IP | HTTP/REST | agent-registry |
+| A2X Registry | agent-gateway module | **4003** | Ingress VIP | HTTP or HTTPS (mTLS) | agent-registry |
 | ADX Data-Plane Ingress | agentos-adx-ingress | **8080** | sandbox bridge IP | HTTP | Sandbox-side entry |
 | ADX Data-Plane Ingress (local) | agentos-adx-ingress | **8080** | 127.0.0.1 | HTTP | Local full-route entry |
 | Workspace API | agentos-afs-node / agentos-workspace | **18889** | 127.0.0.1 | HTTPS (mTLS) for AFS with certificates, HTTP for AFS without certificates or autofs-nfs | Workspace management API |
@@ -49,7 +49,7 @@
 | rpc.mountd | **20048** | 0.0.0.0 | NFS mount negotiation |
 | rpc.statd | random | 0.0.0.0 | NFS lock recovery (NLM, random port) |
 | sshd | **22** | 0.0.0.0 | In-container SSH (the container's own management channel) |
-| Auth service | **8090** | host IP | External service called by the gateway when authentication is enabled |
+| Platform auth service | **8088 / 8090** | Ingress VIP | Gateway uses 8088 (mTLS) by default when certificates are configured and 8090 (HTTP) otherwise. Override with `AGENTOS_AUTH_SERVICE_URL` |
 | OTLP Collector | **4317 / 4318** | — | Trace export target when tracing is enabled (gRPC / HTTP; the gRPC port maps to the HTTP port on the same address) |
 | AFS storage backend | **7400 / 7401 / 7500 / 7501** | node IP for gRPC / 127.0.0.1 for REST | gRPC / REST ports of meta / node; enabled when the AFS backend is selected |
 | conch service | **4063** | — | conch tool-sandbox backend |

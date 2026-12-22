@@ -107,6 +107,20 @@ def test_template_honors_deployment_inputs(deployment):
     assert actual["sandbox"]["enabled"] is False
 
 
+def test_auth_upgrade_honors_explicit_endpoint(deployment):
+    settings, _ = deployment
+    Path(settings["cluster_config"]).write_text(
+        "cluster: {etcd_nodes: [gateway.example.test]}\nsecurity: {certificate_path: /certs}\n")
+    installed = deploy.data_directory(settings) / "config/.env"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("AGENTOS_AUTH_SERVICE_URL=https://iam.example.test:8089\n")
+    actual = deploy.gateway_template(settings)
+    assert actual["gateway"]["agentos"]["auth_service_url"] == "https://iam.example.test:8089"
+    Path(settings["business_env_file"]).write_text("AGENTOS_AUTH_SERVICE_URL=https://custom.example.test:8088\n")
+    deploy.retain_gateway_environment(settings)
+    assert deploy.effective_auth_service_url(settings) == "https://custom.example.test:8088"
+
+
 def test_shared_template_overlays_gateway_without_losing_agentserver(deployment, tmp_path, monkeypatch):
     settings, template = deployment
     installed = tmp_path / "agent_gateway/resources/config.agentos.yaml"
@@ -253,18 +267,19 @@ def test_empty_etcd_addresses_fail_before_gateway_start(deployment, contents):
     ('security:\n  certificate_path: ""\n', "http"),
     ('security:\n  certificate_path: "   "\n', "http"),
 ])
-def test_etcd_endpoint_scheme_follows_strict_mode(deployment, security, scheme, capsys):
-    """Strict mode serves etcd over TLS, and agentos_handler.sh maps
-    AGENT_GATEWAY_ETCD_TLS_* only for https:// endpoints."""
+def test_etcd_and_auth_endpoints_follow_strict_mode(deployment, security, scheme, capsys):
     settings, _ = deployment
     Path(settings["cluster_config"]).write_text(
         "cluster:\n  etcd_nodes: [gateway.example.test]\n"
         "  master_nodes: [gateway.example.test]\n" + (security or ""))
     actual = deploy.gateway_template(settings)
     assert actual["gateway"]["cron"]["etcd_endpoints"] == f"{scheme}://gateway.example.test:32379"
-    # The handler reads DEPLOY_VARS[ETCD_ENDPOINTS], not the YAML; keep both on one value.
+    auth = "https://gateway.example.test:8088" if scheme == "https" else "http://gateway.example.test:8090"
+    assert actual["gateway"]["agentos"]["auth_service_url"] == auth
     deploy.shell_gateway_variables(settings)
-    assert f"DEPLOY_VARS[ETCD_ENDPOINTS]={scheme}://gateway.example.test:32379" in capsys.readouterr().out
+    shell = capsys.readouterr().out
+    assert f"DEPLOY_VARS[ETCD_ENDPOINTS]={scheme}://gateway.example.test:32379" in shell
+    assert f"DEPLOY_VARS[AGENTOS_AUTH_SERVICE_URL]={auth}" in shell
 
 
 @pytest.mark.parametrize("security", ["true", "false", "0", '""', "[]"])
@@ -455,6 +470,9 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
 
     settings, _ = deployment
     settings["profile"] = profile
+    if profile == "agentos":
+        with Path(settings["cluster_config"]).open("a") as inventory:
+            inventory.write("security: {certificate_path: /certs}\n")
     settings["node_ingress_url"] = "http://node:8080"
     config = deploy.data_directory(settings) / "config/config.yaml"
     env = config.with_name(".env")
@@ -503,4 +521,6 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
     assert dotenv_values(env, interpolate=False)["MODEL_NAME"] == model
     assert dotenv_values(config.with_name("agentos-user-template.env"), interpolate=False)["MODEL_NAME"] == model
     assert deploy.read_yaml(config)["channels"]["web_proxy"]["enabled"] is (profile == "agentos")
+    if profile == "agentos":
+        assert deploy.effective_auth_service_url(settings) == "https://gateway.example.test:8088"
     assert sources == (["shared"] if profile == "agentos" else [])
