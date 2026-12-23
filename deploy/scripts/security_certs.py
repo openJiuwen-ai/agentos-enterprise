@@ -4,16 +4,17 @@
 
 职责（只处理证书，不启动/停止任何组件）：
   - 读取 deploy/config.yaml 的 security.certificate_path 开关；
-  - 校验 Platform materialize 到 /run 的证书目录：ca.crt + public/internal/
-    common/{server.crt,server.key}（明文 key），包括布局、权限、有效期、
-    SAN、EKU、私钥匹配、证书链与密钥强度（fail-closed，问题项可定位）；
+  - 校验 /run 明文证书源目录（Platform materialize 或独立部署提供）：
+    ca.crt + public/internal/common/{server.crt,server.key}（明文 key），
+    包括布局、权限、有效期、SAN、EKU、私钥匹配、证书链与密钥强度
+    （fail-closed，问题项可定位）；
   - 把明文 server.crt/server.key 复制到受保护运行目录（默认
     /run/agentos/certs，tmpfs）；不再解口令、不依赖 agentos_certs/CBB；
   - 生成稳定的路径契约 material.env，供 agent-runtime/afs/etcd/redis 等
     部署脚本读取（各组件不再自行解密或解析 cert.json）；
   - clean 在停机流程中删除明文副本。
 
-只支持 Platform 的 /run 明文布局；不再有 manager external / cert.json /
+只支持统一的 /run 明文证书源布局；不再有 manager external / cert.json /
 agentos_certs / CBB 分支。
 
 本脚本不生成、不续签、不分发证书，也不记录私钥/口令明文。
@@ -455,7 +456,7 @@ def _require_tmpfs_runtime(runtime: Path) -> None:
 
 
 def _require_tmpfs_source(source: Path, report: Report, *, item: str = "source:tmpfs") -> bool:
-    """Platform material is plaintext: enforce that the source is tmpfs.
+    """Certificate source material is plaintext: enforce that the source is tmpfs.
 
     Plaintext private keys are only allowed under /run or /dev/shm on POSIX.
     Windows has no tmpfs; skip the check there so unit tests can run, but the
@@ -472,7 +473,7 @@ def _require_tmpfs_source(source: Path, report: Report, *, item: str = "source:t
     if not under_tmpfs_paths or fstype not in _TMPFS_FILESYSTEMS:
         report.fail(
             item,
-            f"platform plaintext material must be tmpfs (/run or /dev/shm); "
+            f"certificate source material must be tmpfs (/run or /dev/shm); "
             f"detected fstype={fstype or 'unknown'}: {resolved}",
         )
         return False
@@ -857,9 +858,9 @@ def _check_key_match(
 
 def _check_chain(profile: str, cert: Path, ca: Path, report: Report) -> None:
     try:
-        # 只信任 Platform 的 ca.crt：关闭系统默认 CA 目录；-no-CAstore 仅在
+        # 只信任证书源的 ca.crt：关闭系统默认 CA 目录；-no-CAstore 仅在
         # OpenSSL 3.0+ 存在，1.1.1 传它会直接 "unknown option" 导致误失败。
-        # Platform 的 server.crt = 叶子 + Region CA 整链，openssl verify 不会自动
+        # 证书源 server.crt = 叶子 + 中间 CA 整链，openssl verify 不会自动
         # 使用目标文件中的中间证书，必须显式作为 -untrusted 传入。
         command = ["verify", "-CAfile", _tool_path(ca), "-no-CApath"]
         if _openssl_verify_supports("-no-CAstore"):
@@ -913,10 +914,10 @@ def _inspect_profile(
     if _is_encrypted_key(_read_bytes(key)):
         report.fail(
             f"{profile}:server.key",
-            "encrypted private key is not allowed; Platform must materialize plaintext server.key",
+            "encrypted private key is not allowed; source material must provide plaintext server.key",
         )
         return None
-    report.skip(f"{profile}:decrypt", "platform material is pre-decrypted")
+    report.skip(f"{profile}:decrypt", "source certificate material is pre-decrypted")
 
     try:
         info = read_certificate_info(cert)
@@ -1012,7 +1013,7 @@ def _resolve_ingress_vip(
 ) -> str:
     """Return the unified ingress address required for this node's certs.
 
-    Platform only signs the ingress VIP into Master (including standby)
+    The ingress VIP is required only in Master (including standby)
     certificates; Workers do not serve the entry point, so they do not require
     the VIP SAN. An unset or loopback entry address is a supported single-node
     setup and adds no requirement. Only a configured value that is not a usable
@@ -1131,7 +1132,7 @@ def _validation(args: argparse.Namespace) -> Validation | None:
             if profile_dir.is_symlink():
                 report.fail(
                     f"{profile}:dir",
-                    f"symlinked platform profile is not allowed: {profile_dir}",
+                    f"symlinked certificate profile is not allowed: {profile_dir}",
                 )
                 continue
             if profile_dir.is_dir() and not _require_tmpfs_source(
@@ -1407,7 +1408,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     prepare = sub.add_parser(
         "prepare",
-        help="validate and materialize decrypted 0600 key copies for running components",
+        help="validate and materialize 0600 plaintext key copies for running components",
     )
     _add_common_arguments(prepare)
     prepare.add_argument(

@@ -664,7 +664,7 @@ class PlatformSourceTests(CertificateFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("0 failed", result.stdout)
         self.assertIn("[SKIP] internal:decrypt", result.stdout)
-        self.assertIn("platform material is pre-decrypted", result.stdout)
+        self.assertIn("source certificate material is pre-decrypted", result.stdout)
 
     @unittest.skipIf(os.name == "nt", "symlink semantics only")
     def test_symlinked_platform_profile_is_rejected(self) -> None:
@@ -676,7 +676,7 @@ class PlatformSourceTests(CertificateFixture):
         profile_dir.symlink_to(real_dir, target_is_directory=True)
         result = self._check(self._write_config())
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("symlinked platform profile is not allowed", result.stdout)
+        self.assertIn("symlinked certificate profile is not allowed", result.stdout)
 
     @unittest.skipIf(os.name == "nt", "symlink semantics only")
     def test_symlinked_platform_key_is_rejected(self) -> None:

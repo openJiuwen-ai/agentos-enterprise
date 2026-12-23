@@ -44,17 +44,19 @@ cluster:
 #   gid: 2000
 
 # 请求认证（严格模式）开关：只配置证书路径，由 agentos.sh 统一读取。
-#   certificate_path 非空 = 开启：证书由 Platform 签发，材料已由 Platform
-#     materialize 到 /run/mindagent-platform-tls/：
+#   certificate_path 非空 = 开启：需要 /run 下的明文证书源目录。
+#     Platform 集成部署由 platform-security-materialize 物化到
+#     /run/mindagent-platform-tls/；独立部署由运维/外部机制放到任意 /run 目录：
 #       ca.crt
 #       public/{server.crt,server.key}
 #       internal/{server.crt,server.key}
 #       common/{server.crt,server.key}
-#     server.crt = leaf + Region，server.key 为明文；agentos.sh 只做校验/复制，
-#     不再解口令。证书缺失/非法/不在 tmpfs 时 fail-closed。
+#     server.crt 为叶子证书链，server.key 为明文；agentos.sh 只做校验/复制，
+#     不解口令。证书缺失/非法/不在 tmpfs 时 fail-closed。
 #   certificate_path 为空或缺省 = 关闭：跳过证书校验与准备（仅开发/隔离/受控
 #     维护窗口使用）。
-# 推荐值：/run/mindagent-platform-tls
+# 推荐值：Platform 集成部署为 /run/mindagent-platform-tls；独立部署使用专用
+# /run 源目录（主机重启后 /run 会清空，需由外部机制恢复后 prepare 才能成功）。
 # AFS 启用时，空值选择无证书 Plain 模式，非空值选择加密 mTLS。
 security:
   certificate_path: ""
