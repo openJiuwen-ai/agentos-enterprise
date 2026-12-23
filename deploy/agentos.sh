@@ -1065,6 +1065,7 @@ deploy_init() {
     echo ""
     info "Initializing etcd + redis (bootstrap)"
     _prepare_node_config
+    ensure_agentos_user
     _prepare_security_certs
     [ -r "${ETCD_SH}" ] || error "etcd script not found or not readable: ${ETCD_SH}"
     local -a etcd_args=()

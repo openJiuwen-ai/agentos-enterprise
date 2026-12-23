@@ -307,9 +307,11 @@ _redis_ensure_data_dir() {
 # 可穿越，材料文件 root:agentos 0640 组只读。redis-server 侧为 REDIS_TLS_*（服务端
 # common 档），redis-cli 健康探测侧为 REDIS_CLIENT_TLS_*（internal 档，root 读取不受
 # 影响，同批授权）。
-# 上溯边界收敛到证书运行目录（${AGENTOS_CERT_RUNTIME_DIR}）：组授权只作用于运行目录
-# 子树，不触碰任何祖先系统目录（运行目录允许位于 /dev/shm；UT 以 tmp_path 为材料目录
-# 时同理）——防止对 /dev、/dev/shm、/tmp 等执行 chgrp/chmod 造成宿主级权限破坏。
+# 上溯边界收敛到证书运行目录（${AGENTOS_CERT_RUNTIME_DIR}）：目录级组授权只作用于
+# 运行目录子树（含根，到达时授权后结束），不触碰任何祖先系统目录（运行目录允许位于
+# /dev/shm；UT 以 tmp_path 为材料目录时同理）——防止对 /dev、/dev/shm、/tmp 等执行
+# chgrp/chmod 造成宿主级权限破坏。目录树之外的文件仍按契约做文件级 0640 组读授权
+# （材料为启动必读输入，不因路径自定义而跳过）。
 _redis_ensure_tls_group_read() {
     [ "${REDIS_TLS_ENABLED}" = "1" ] || return 0
     local tls_file tls_parent tls_root
@@ -319,10 +321,16 @@ _redis_ensure_tls_group_read() {
         [ -n "${tls_file}" ] && [ -f "${tls_file}" ] || continue
         tls_parent="$(dirname "${tls_file}")"
         while [ "${tls_parent}" != "/" ] && [ "${tls_parent}" != "." ]; do
-            # 授权链止于运行目录：到达即完成；材料位于运行目录之外时不对任何
-            # 祖先授权（warning 提示人工核对路径，防止静默漏授权）。
+            # 授权链止于运行目录：到达运行目录根时先对其授权再结束（旧版
+            # prepare 或权限漂移产生的 0700 root:root 根目录由 up 兜底修复，
+            # 否则 agentos 穿不进、子树授权全部无效）；材料位于运行目录之外
+            # 时不对任何祖先授权（warning 提示人工核对路径，防止静默漏授权）。
             case "${tls_parent}" in
-                "${tls_root}") break ;;
+                "${tls_root}")
+                    chgrp agentos "${tls_parent}" 2>/dev/null \
+                        && chmod 0750 "${tls_parent}" 2>/dev/null || true
+                    break
+                    ;;
                 "${tls_root}"/*) ;;
                 *)
                     warning "TLS material '${tls_file}' is outside runtime dir '${tls_root}'; skipping ancestor grants for it"
@@ -390,6 +398,11 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=agentos
+# 显式声明运行组：证书材料 root:agentos 0640 与属主对齐目录的组读依赖进程
+# 持有 agentos 组身份。缺省时 systemd 取用户主组+附加组——外部创建的 agentos
+# 用户主组可能不是 agentos；显式 Group= 使组缺失时 unit 启动即刻失败（fail-fast），
+# 替代运行期 30 秒健康超时的远因排障。
+Group=agentos
 # 私有运行目录：/run/agentos 为全节点共享（certs tmpfs、其他组件 pid），
 # RuntimeDirectory 在 unit 停止时会递归删除目录，必须指向 redis 专属路径
 RuntimeDirectory=agentos-redis
