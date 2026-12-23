@@ -144,7 +144,7 @@
 - 如果旧证书仍在（例如只停业务后原地改配置，没有执行完整 `deinit`/`uninstall` 或重启）：按上表“多机（不扩容）”的 HTTPS → HTTP 直接执行自动迁移，完成后即可卸载旧配置。
 - 如果必须执行完整卸载，旧版本的 `deinit`/`uninstall` 可能在新的 `init` 前清理 tmpfs 证书：
   - 推荐在卸载前完成多机 HTTPS → HTTP 迁移，再执行后续生命周期；
-  - 或保留原 HTTPS 配置，在新版本中重新执行证书准备流程（由 Platform materialize 的证书源重新生成 `/run/agentos/certs` 下的 CA、common 证书、私钥和 `material.env`），再切换到目标 HTTP 配置执行迁移；不得将明文私钥备份到磁盘、日志或外部介质；
+  - 或保留原 HTTPS 配置，在新版本中重新执行证书准备流程（由 `/run` 证书源重新生成 `/run/agentos/certs` 下的 CA、common 证书、私钥和 `material.env`；Platform 集成部署由 `platform-security-materialize.service` 提供证书源，独立部署由运维/外部机制提供），再切换到目标 HTTP 配置执行迁移；不得将明文私钥备份到磁盘、日志或外部介质；
   - 缺少旧材料时迁移会报错并阻止业务启动，不会自动降级。此时只能保持 HTTPS，或采用下面的快照/清理重建兜底方案。
 
 单机 HTTPS → HTTP 在正常直接启动路径下不使用旧证书，也不要求旧成员之间的 TLS 通信，因此不受该限制；仅当存在上次中断遗留的 `.peer-migration.json` 迁移状态需要续跑时，才按原迁移方向要求源协议材料。

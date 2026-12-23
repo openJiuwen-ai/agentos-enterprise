@@ -1190,8 +1190,9 @@ etcd_up() {
     unit_before="$(cat "${AGENT_RUNTIME_ETCD_UNIT}" 2>/dev/null || true)"
     _yr_generate_etcd_unit
     systemctl daemon-reload
-    # 证书只存在于 tmpfs，但开机时由 agentos-certs-prepare.service 在
-    # platform-security-materialize.service 之后重建；本 unit 通过 drop-in
+    # 证书只存在于 tmpfs，开机时由 agentos-certs-prepare.service 从 /run
+    # 证书源重建（Platform 集成部署以弱依赖排在 platform-security-materialize
+    # 之后；独立部署由运维/外部机制提供 /run 材料）；本 unit 通过 drop-in
     # 依赖该准备服务，因此可以安全地设置开机自启。
     systemctl enable "${AGENT_RUNTIME_ETCD_SVC}" >/dev/null 2>&1 \
         || warning "Failed to enable ${AGENT_RUNTIME_ETCD_SVC} for boot"

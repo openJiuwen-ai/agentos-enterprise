@@ -480,8 +480,9 @@ redis_up() {
         files+=("${REDIS_TLS_CA}" "${REDIS_TLS_CERT}" "${REDIS_TLS_KEY}")
     fi
     fingerprint=$(sha256sum "${files[@]}" | sha256sum | awk '{print $1}')
-    # 证书只存在于 tmpfs，但开机时由 agentos-certs-prepare.service 在
-    # platform-security-materialize.service 之后重建；本 unit 通过 drop-in
+    # 证书只存在于 tmpfs，开机时由 agentos-certs-prepare.service 从 /run
+    # 证书源重建（Platform 集成部署以弱依赖排在 platform-security-materialize
+    # 之后；独立部署由运维/外部机制提供 /run 材料）；本 unit 通过 drop-in
     # 依赖该准备服务，因此可以安全地设置开机自启。
     systemctl enable "${AGENT_RUNTIME_REDIS_SVC}" >/dev/null 2>&1 \
         || warning "Failed to enable ${AGENT_RUNTIME_REDIS_SVC} for boot"
