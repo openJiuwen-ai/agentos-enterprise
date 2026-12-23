@@ -133,6 +133,52 @@ _install_security_prepare_unit "{unit_dir}" "{prepare_script}"
     assert 'PY39' not in run.stderr
 
 
+def test_certificate_prepare_unit_weakly_depends_on_platform_materialize(tmp_path):
+    deployer_bin = tmp_path / 'deployer-bin'
+    deployer_bin.mkdir()
+    python311 = deployer_bin / 'python3.11'
+    python311.write_text('#!/bin/bash\necho PY311\n', encoding='utf-8')
+    python311.chmod(0o755)
+    home = tmp_path / 'home'
+    deploy = home / '.agentos' / 'deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'agentos.sh').write_text('', encoding='utf-8')
+    unit_dir = tmp_path / 'systemd'
+    unit_dir.mkdir()
+    prepare_script = tmp_path / 'libexec' / 'agentos-certs-prepare.sh'
+    script = f'''set -euo pipefail
+HOME={home}
+PYTHON_VERSION=3.11
+MODULES=(etcd redis)
+BIND_IP=
+AGENTOS_CERT_RUNTIME_DIR={tmp_path / 'run'}
+error() {{ echo "ERROR:$*" >&2; exit 1; }}
+warning() {{ echo "WARN:$*" >&2; }}
+_security_config_path() {{ echo "{tmp_path / 'config.yaml'}"; }}
+_security_certificate_path() {{ echo "/run/agentos/cert-source"; }}
+_get_local_ips() {{ echo "127.0.0.1"; }}
+_security_cert_prepare_units() {{ printf '%s\\n' agentos-etcd agentos-redis; }}
+systemctl() {{ return 0; }}
+PYTHON_BIN={python311}
+PATH={deployer_bin}:/usr/bin:/bin
+''' + function('_security_cert_python_bin') + '\n' + function('_install_security_prepare_unit') + f'''
+_install_security_prepare_unit "{unit_dir}" "{prepare_script}"
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    unit = (unit_dir / 'agentos-certs-prepare.service').read_text(encoding='utf-8')
+    assert 'Wants=platform-security-materialize.service' in unit
+    assert 'After=platform-security-materialize.service' in unit
+    assert 'Requires=platform-security-materialize.service' not in unit
+    assert 'Before=agentos-etcd.service agentos-redis.service' in unit
+    for consumer in ('agentos-etcd', 'agentos-redis'):
+        dropin = (
+            unit_dir / f'{consumer}.service.d' / '10-certs-prepare.conf'
+        ).read_text(encoding='utf-8')
+        assert 'Requires=agentos-certs-prepare.service' in dropin
+        assert 'After=agentos-certs-prepare.service' in dropin
+
+
 @pytest.mark.parametrize('wait_rc', [1, 0])
 def test_trimmed_up_waits_for_etcd_migration_before_business_hooks(tmp_path, wait_rc):
     etcd_sh = tmp_path / 'etcd.sh'

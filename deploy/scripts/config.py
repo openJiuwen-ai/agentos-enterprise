@@ -215,8 +215,10 @@ def load_security_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict:
     """读取顶层 security 段（请求认证 / 证书配置）。
 
     security.certificate_path 是请求认证（严格模式）的总开关：
-      - 非空：开启，agentos.sh check/init/up 校验并准备证书；证书由 Platform
-        签发，材料位于 /run/mindagent-platform-tls：
+      - 非空：开启，agentos.sh check/init/up 校验并准备证书；证书材料位于
+        certificate_path 指定的 /run 明文目录（Platform 集成部署由
+        platform-security-materialize 物化到 /run/mindagent-platform-tls；
+        独立部署由运维/外部机制提供）：
         ca.crt + public/internal/common/{server.crt,server.key}（明文 key）。
       - 空或缺省：关闭（仅开发/隔离/受控维护窗口使用）。
     """

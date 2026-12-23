@@ -222,10 +222,11 @@ _validate_bind_ip() {
 }
 
 # ===== 请求认证 / 证书（security.certificate_path）=====
-# 证书路径解析、校验、解密与分发全部收敛在 scripts/security_certs.py：
+# 证书路径解析、校验与分发全部收敛在 scripts/security_certs.py：
 #   - 本脚本只读取开关；AFS install 以及 init/up 前准备 0600 明文副本，在 deinit/uninstall 后清理；
 #   - 证书档位按最终 MODULES 推导：agent-runtime/afs -> internal，etcd/redis/
-#     workspace-storage/agent-gateway/jiuwenbox -> common，jiuwenswarm -> public+common；
+#     workspace-storage/agent-gateway/jiuwenbox -> common，redis 另需 internal，
+#     jiuwenswarm -> public+common+internal；
 #     Execd/Runtime Control 无证书。jiuwenbox 的 common 档只作 etcd 客户端。
 #   - 组件的消费契约是 ${AGENTOS_CERT_RUNTIME_DIR}/material.env（prepare 生成并导出）。
 _security_config_path() {
@@ -261,8 +262,9 @@ _security_cert_helper() {
 }
 
 # 开机 systemd 准备：agentos-certs-prepare.service + AgentOS unit drop-in。
-# 依赖 Platform 的稳定产物 platform-security-materialize.service；AgentOS
-# 内部 unit 的变化只在本仓维护，Platform 不需要感知。
+# 对 platform-security-materialize.service 只使用弱依赖（Wants/After）：
+# Platform 集成部署仍在其后准备，独立部署无该 unit 时由 systemd 忽略，
+# 直接校验证书源并分发。AgentOS 内部 unit 的变化只在本仓维护。
 #
 # 所有会在开机时消费 /run/agentos/certs（或需确保证书已就绪）的 AgentOS unit：
 _security_cert_prepare_units() {
@@ -341,8 +343,8 @@ EOF
     mv -f "${prepare_tmp}" "${prepare_script}"
     cat > "${unit_dir}/agentos-certs-prepare.service" <<EOF
 [Unit]
-Description=AgentOS certificate prepare (platform /run material)
-Requires=platform-security-materialize.service
+Description=AgentOS certificate prepare (configured /run material)
+Wants=platform-security-materialize.service
 After=platform-security-materialize.service
 Before=${before_units}
 
@@ -397,7 +399,7 @@ _remove_security_prepare_unit() {
     fi
 }
 
-# install 阶段硬预检：Platform 材料缺失时不要装完再在 init/up 失败。
+# install 阶段硬预检：证书材料缺失时不要装完再在 init/up 失败。
 _install_security_preflight() {
     local config cert_path local_ips
     local -a node_args=()
@@ -1118,9 +1120,9 @@ deploy_restart() {
 }
 
 # ===== check/preflight: 可重复的只读部署校验 =====
-# 当前阶段只实现证书相关项（security.certificate_path / 证书布局 / 有效期 /
-# SAN / EKU / 私钥匹配 / 证书链 / 解密可用性）；ACL、workspace token、监听矩阵
-# 等项待对应组件开发完成后再接入。校验入口不修改系统状态。
+# 当前阶段只实现证书相关项（security.certificate_path / 证书布局与权限 / 有效期 /
+# SAN / EKU / 密钥强度 / 私钥匹配 / 证书链 / source tmpfs）；ACL、workspace token、
+# 监听矩阵等项待对应组件开发完成后再接入。校验入口不修改系统状态。
 deploy_check() {
     echo ""
     info "Checking request-authentication certificates (read-only)"
@@ -1132,7 +1134,7 @@ deploy_check() {
         || error "Cannot read security.certificate_path from ${config}"
     if [ -z "${cert_path}" ]; then
         warning "security.certificate_path is empty; request authentication (strict mode) is disabled"
-        info "Set security.certificate_path (recommended: /opt/agentos/deploy/external/) to enable certificate checks"
+        info "Set security.certificate_path (a tmpfs source dir under /run, e.g. /run/mindagent-platform-tls or a dedicated /run cert-source dir) to enable certificate checks"
         return 0
     fi
     modules_arg="${MODULES[*]}"
@@ -1160,8 +1162,8 @@ deploy_install() {
     fi
     # 先把 deploy 目录持久化到 ~/.agentos/deploy，避免安装包/解压目录被删除后无法 up/down
     _persist_deploy_dir
-    # 证书必须前置：Platform 已把明文材料写到 /run；这里先只读校验，失败即中止，
-    # 避免“无证书装完、init/up 才失败”。
+    # 证书必须前置：证书源（Platform materialize 或独立部署运维提供）已在 /run；
+    # 这里先只读校验，失败即中止，避免“无证书装完、init/up 才失败”。
     _install_security_preflight
     _install_security_prepare_unit
     # AFS 的证书依赖 ADX release 内的 sandboxd.toml；由 afs_install 在
@@ -1516,9 +1518,10 @@ Commands (Required):
               卸载前建议先 export PATH=<python3.11 的 bin 目录>:$PATH
   status      查询全部组件运行状态（只读探测，不启停服务；含 etcd + redis + MODULES）
   check       只读部署校验，可重复执行且不修改系统状态。当前阶段只校验请求认证
-              证书：security.certificate_path 开关、external 目录布局、有效期、
-              SAN（internal 需含节点 IP + 沙箱网桥 IP）、EKU、私钥匹配、证书链、
-              解密可用性。开关为空时提示严格模式关闭并返回 0。
+              证书：security.certificate_path 开关、/run 证书源目录布局与权限、
+              source tmpfs、有效期、SAN（含节点 IP 与回环地址；配置了
+              ingress_virtual_ip 时 public/common 需覆盖 VIP）、EKU、密钥强度、
+              私钥匹配、证书链。开关为空时提示严格模式关闭并返回 0。
               待 ACL、workspace token、监听矩阵等组件
               开发完成后再接入其余检查项。
   preflight   check 的别名
@@ -1558,13 +1561,20 @@ etcd / redis 数据清理（独立操作，需交互确认；-y 跳过确认）:
 
 Config:
   security    deploy/config.yaml 的 security.certificate_path 是请求认证（严格模式）
-              开关：非空=开启，空/缺省=关闭。开启时 AFS install 及 init/up 在启动任何组件前完成
-              证书校验与部署侧分发（Platform /run 明文材料，AgentOS 只校验/复制，不解口令），
-              把 0600 明文副本落到 AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）
-              并生成 material.env；证书缺失/非法时 fail-closed 拒绝启动。deinit/uninstall
-              结束时清理明文副本。AFS 使用空值无证书 Plain，或非空值加密 mTLS。
-              严格模式下 internal 证书 SAN 必须包含 sandboxd 配置的沙箱网桥 IP
-              （从 sandboxd.toml 或运行中的 sandbox0 推导）。
+              开关：非空=开启，空/缺省=关闭。开启时需要 /run 下的明文证书源目录
+              （Platform 集成部署由 platform-security-materialize 物化到
+              /run/mindagent-platform-tls；独立部署由运维/外部机制放到任意
+              /run 目录），AgentOS 只校验/复制，不解口令。AFS install 及
+              init/up 在启动任何组件前校验并分发，把 0600 明文副本落到
+              AGENTOS_CERT_RUNTIME_DIR（默认 /run/agentos/certs）并生成
+              material.env；证书缺失/非法时 fail-closed 拒绝启动。
+              deinit/uninstall 结束时清理明文副本。AFS 使用空值无证书 Plain，
+              或非空值加密 mTLS。
+              开机由 agentos-certs-prepare.service 从证书源重建；它对
+              platform-security-materialize.service 仅为弱依赖（Wants/After），
+              独立部署无该 unit 不影响启动，但需保证重启后 /run 证书源可恢复。
+              严格模式下证书 SAN 必须包含节点 IP 与回环地址；public/common 在
+              配置了非回环 ingress_virtual_ip 时还必须覆盖该 VIP。
   storage      存储后端二选一: AGENTOS_STORAGE_BACKEND=afs / autofs-nfs
               （默认 afs；切回 autofs-nfs 需显式 AGENTOS_STORAGE_BACKEND=autofs-nfs）
               autofs-nfs — workspace-storage（NFS + autofs；deploy/workspace-storage/workspace_storage.conf:
