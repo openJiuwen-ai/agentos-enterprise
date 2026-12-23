@@ -474,6 +474,15 @@ def migrate_adx_sandbox(local: dict | None, deployment: dict) -> dict:
             value = result.pop(key, None)
             if value is not None and str(value) not in (str(identity[key]), identity.get("name")):
                 raise ValueError(f"sandbox.{key} differs from the deployed runsc OCI identity; migrate explicitly")
+        name = identity.get("name")
+        env = result.get("env")
+        if env is None:
+            env = {}
+        elif not isinstance(env, dict):
+            raise ValueError("sandbox.env must be a mapping")
+        # A numeric OCI user may have no passwd entry in the tool image.
+        if name and not (env.get("USER") or env.get("LOGNAME")):
+            result["env"] = {**env, "USER": name, "LOGNAME": name}
     # Use current deployment routing while retaining portable user restrictions.
     if deployment.get("endpoint_file"):
         result["endpoint_file"] = deployment["endpoint_file"]
