@@ -25,6 +25,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -157,8 +158,8 @@ class FakeAdx(object):
         self._record("kill", instance_id=instance_id, reason=reason, quota=quota)
         return {"outcome": "deleted", "record": None}
 
-    def denylist_add(self, path, reason):
-        self._record("deny", path=path, reason=reason)
+    def denylist_add(self, path, reason, denial=None):
+        self._record("deny", path=path, reason=reason, denial=denial)
         self.denylisted.add(path)
         return True
 
@@ -900,6 +901,54 @@ class TestRestartContinuity(WatchdogCase):
         fresh._govern_over_limit([fresh.status[OWNER]])
         self.assertEqual(fresh.status[OWNER]["window_step"], 1)
 
+    def test_restart_without_measurement_keeps_denying_when_scan_fails(self):
+        """重启后测量快照缺失且扫描失败，拉黑对账不能因缺字段中断整轮。"""
+        self.judge(LIMIT + 1)
+        self.govern()
+        self.assertTrue(self.watchdog.status[OWNER].get("denied"))
+        # 模拟重启前只留下执法状态、measurements.json 丢失。
+        self.watchdog._save_state(self.clock.now)
+        os.remove(self.watchdog.measure_path)
+
+        fresh = self._restart()
+        self.assertIn(OWNER, fresh.status)
+        self.assertNotIn("used_bytes", fresh.status[OWNER])
+        self.adx.calls = []
+        # 窗口尚未到期，本轮应走重 POST 自愈路径。
+        self.clock.advance(10)
+        fresh._scan_owner(
+            {"owner": OWNER, "path": workspace_path()}, {},
+            outcome=("failed", "EIO injected"))
+        fresh._reconcile_stalled_windows()
+
+        # 这条路径必须不抛异常；缺少测量值时退回普通原因，不能编造用量。
+        calls = self.adx.args_of("deny")
+        self.assertTrue(calls)
+        self.assertEqual({call["reason"] for call in calls},
+                         {"workspace quota exceeded"})
+        self.assertEqual({call["denial"] for call in calls}, {None})
+        self.assertTrue(fresh.status[OWNER]["denied"])
+
+    def test_restart_without_measurement_recovers_denial_on_next_scan(self):
+        """下一轮扫描成功后应重新携带准确的用量和限制。"""
+        self.judge(LIMIT + 1)
+        self.govern()
+        self.watchdog._save_state(self.clock.now)
+        os.remove(self.watchdog.measure_path)
+
+        fresh = self._restart()
+        self.clock.advance(10)
+        fresh._scan_owner(
+            {"owner": OWNER, "path": workspace_path()}, {},
+            outcome=("ok", {"used_bytes": LIMIT + 7, "entries": 1, "duration_s": 0.01}))
+        fresh._govern_over_limit([fresh.status[OWNER]])
+
+        calls = self.adx.args_of("deny")
+        self.assertTrue(calls)
+        self.assertEqual({call["denial"]["code"] for call in calls},
+                         {"WorkspaceQuotaExceeded"})
+        self.assertIn("used 20.0 GiB, limit 20.0 GiB", calls[0]["denial"]["message"])
+
 
 # ===== 9. 幂等回归 =====
 
@@ -1082,6 +1131,23 @@ class TestIdempotency(WatchdogCase):
         self.govern()
         self.assertEqual(len(self.adx.args_of("deny")), 4)
 
+    def test_deny_reason_and_denial_carry_the_measured_usage_and_limit(self):
+        self.judge(LIMIT + 1)
+        self.govern()
+        calls = self.adx.args_of("deny")
+        self.assertTrue(calls)
+        self.assertEqual({call["reason"] for call in calls},
+                         {"workspace quota exceeded"})
+        expected = {
+            "code": "WorkspaceQuotaExceeded",
+            "message": (
+                "Workspace quota exceeded for the requested host path "
+                "(used 20.0 GiB, limit 20.0 GiB)."
+            ),
+        }
+        self.assertEqual({json.dumps(call["denial"], sort_keys=True) for call in calls},
+                         {json.dumps(expected, sort_keys=True)})
+
     def test_same_round_ops_are_not_duplicated(self):
         """同一轮里同一条路径只 POST 一次（不然每轮事件流会翻倍）。"""
         self.judge(LIMIT + 1)
@@ -1212,13 +1278,14 @@ class TestFailSafeAndConfig(WatchdogCase):
         attempts = {"n": 0}
         original = FakeAdx.denylist_add
 
-        def flaky(path, reason):
+        def flaky(path, reason, denial=None):
             attempts["n"] += 1
             if attempts["n"] <= 2:
                 # 前两次等价于网络抖动：记一笔然后抛错，调用方必须重试
-                self.adx.calls.append(("deny", {"path": path, "reason": reason}))
+                self.adx.calls.append(("deny", {"path": path, "reason": reason,
+                                                "denial": denial}))
                 raise qw.AdxError("transient")
-            return original(self.adx, path, reason)
+            return original(self.adx, path, reason, denial=denial)
 
         self.adx.denylist_add = flaky
         self.clock.advance(60)
@@ -1524,6 +1591,104 @@ class TestWorkspacePathSpellings(unittest.TestCase):
         os.symlink(target, os.path.join(self.egress_root, OWNER))
         paths = self.watchdog._workspace_paths({"owner": OWNER})
         self.assertEqual(paths, [os.path.join(self.egress_root, OWNER), os.path.realpath(target)])
+
+
+class TestAdxClientDenialCompatibility(unittest.TestCase):
+    """The real client must upgrade transparently and fall back safely."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="quota-watchdog-adx-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg = make_cfg(self.tmp)
+        self.client = qw.AdxClient(self.cfg)
+        self.denial = {
+            "code": "WorkspaceQuotaExceeded",
+            "message": "Workspace quota exceeded for the requested host path "
+                       "(used 12.0 GiB, limit 10.0 GiB).",
+        }
+
+    def _responses(self, *outcomes):
+        """Patch urlopen with (status, body) outcomes or exceptions."""
+        calls = []
+
+        def urlopen(request, timeout=None):
+            body = json.loads(request.data.decode("utf-8"))
+            calls.append(body)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            status, payload = outcome
+
+            class Response(object):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def getcode(self):
+                    return status
+
+                def read(self):
+                    return json.dumps(payload).encode("utf-8")
+
+            if status >= 400:
+                raise qw.urllib.error.HTTPError(
+                    request.full_url, status, "error", {}, io.BytesIO(b"{}"))
+            return Response()
+
+        return calls, mock.patch("urllib.request.urlopen", side_effect=urlopen)
+
+    def test_enhanced_request_is_exact_and_returns_success(self):
+        calls, patch = self._responses((201, {"entry": {}}))
+        with patch:
+            self.assertTrue(self.client.denylist_add(
+                "/home/agentos/.users/alice",
+                reason="workspace quota exceeded", denial=self.denial))
+        self.assertEqual(calls, [{
+            "path": "/home/agentos/.users/alice",
+            "reason": "workspace quota exceeded",
+            "denial": self.denial,
+        }])
+        self.assertIs(self.client._denial_detail_supported, True)
+
+    def test_legacy_400_falls_back_and_remembers_for_the_process(self):
+        calls, patch = self._responses((400, {"code": "INVALID_ARGUMENT"}),
+                                       (201, {"entry": {}}),
+                                       (200, {"entry": {}}))
+        with patch:
+            self.assertTrue(self.client.denylist_add(
+                "/home/agentos/.users/alice",
+                reason="workspace quota exceeded", denial=self.denial))
+            self.assertTrue(self.client.denylist_add(
+                "/home/agentos/.users/bob",
+                reason="workspace quota exceeded", denial=self.denial))
+        self.assertEqual(calls, [
+            {"path": "/home/agentos/.users/alice",
+             "reason": "workspace quota exceeded", "denial": self.denial},
+            {"path": "/home/agentos/.users/alice",
+             "reason": "workspace quota exceeded"},
+            {"path": "/home/agentos/.users/bob",
+             "reason": "workspace quota exceeded"},
+        ])
+        self.assertIs(self.client._denial_detail_supported, False)
+
+    def test_transport_failure_and_server_error_do_not_retry_without_detail(self):
+        for outcome in (qw.AdxError("timeout"), (503, {"code": "UNAVAILABLE"})):
+            client = qw.AdxClient(self.cfg)
+            calls, patch = self._responses(outcome)
+            with patch:
+                with self.assertRaises(qw.AdxError):
+                    client.denylist_add("/home/agentos/.users/alice",
+                                        reason="workspace quota exceeded",
+                                        denial=self.denial)
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(client._denial_detail_supported)
+
+    def test_format_size_spaced_keeps_existing_log_format_unchanged(self):
+        self.assertEqual(qw.format_size(12 * qw.GIB), "12.0GiB")
+        self.assertEqual(qw.format_size_spaced(12 * qw.GIB), "12.0 GiB")
+        self.assertEqual(qw.format_size_spaced(128), "128 B")
 
 
 if __name__ == "__main__":
