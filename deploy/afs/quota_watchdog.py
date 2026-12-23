@@ -238,6 +238,14 @@ def format_size(num):
     return "%dB" % int(num)  # pragma: no cover
 
 
+def format_size_spaced(num):
+    """Human-readable size with a space before the unit for denial messages."""
+    text = format_size(num)
+    if text.endswith("B") and not text.endswith("iB"):
+        return text[:-1] + " B"
+    return text[:-3] + " " + text[-3:]
+
+
 def _format_duration(seconds):
     """秒数 → 人类可读时长（60 → 1m，5400 → 1.5h，172800 → 2d）。
 
@@ -816,6 +824,12 @@ class AdxClient(object):
 
     def __init__(self, cfg):
         self.cfg = cfg
+        # None means not probed yet this watchdog process. A legacy ADX rejects
+        # the optional `denial` field with a deterministic 400, so subsequent
+        # paths in this process can go straight to the minimal request. The
+        # next watchdog round constructs a new client and probes again, which
+        # lets an in-place ADX upgrade pick up richer denial details.
+        self._denial_detail_supported = None
 
     def _token(self):
         if self.cfg.adx_token:
@@ -933,11 +947,34 @@ class AdxClient(object):
 
     # ---- host-path 黑名单（治理模式，接口二） ----
 
-    def denylist_add(self, path, reason):
-        """POST /api/admin/v1/host-path-denylist：201 新建 / 200 覆盖（幂等）。"""
-        status, _ = self._request("POST", "/api/admin/v1/host-path-denylist",
-                                  json_body={"path": path, "reason": reason},
-                                  request_id="quota-deny-" + uuid.uuid4().hex)
+    def denylist_add(self, path, reason, denial=None):
+        """POST /api/admin/v1/host-path-denylist：201 新建 / 200 覆盖（幂等）。
+
+        New ADX versions persist and return the optional caller-supplied
+        `denial` verbatim. Legacy ADX versions reject the unknown field with a
+        deterministic 400, so fall back immediately to the minimal request. A
+        timeout, connection error or 5xx is deliberately not retried: the
+        first request may already have blocked the path and blindly replacing
+        it with a detail-less write would lose the richer denial.
+        """
+        request_id = "quota-deny-" + uuid.uuid4().hex
+        if denial is not None and self._denial_detail_supported is not False:
+            status, _ = self._request(
+                "POST", "/api/admin/v1/host-path-denylist",
+                json_body={"path": path, "reason": reason, "denial": denial},
+                request_id=request_id)
+            if status in (200, 201):
+                self._denial_detail_supported = True
+                return True
+            if status != 400:
+                raise AdxError("denylist add %s -> HTTP %s" % (path, status), status=status)
+            self._denial_detail_supported = False
+            LOG.warning("ADX rejected denial detail for %s (HTTP 400); "
+                        "falling back to legacy denylist request", path)
+        status, _ = self._request(
+            "POST", "/api/admin/v1/host-path-denylist",
+            json_body={"path": path, "reason": reason},
+            request_id="quota-deny-" + uuid.uuid4().hex)
         if status in (200, 201):
             return True
         raise AdxError("denylist add %s -> HTTP %s" % (path, status), status=status)
@@ -1712,9 +1749,31 @@ class QuotaWatchdog(object):
             if path not in ledger:
                 ledger.append(path)
         applied, remaining = [], []
+        # Measurements are a best-effort display snapshot and may be absent after
+        # a restart (state.json intentionally stores only enforcement state).
+        # Without both values, omit the detail and keep the exact quota reason;
+        # ADX then returns its generic quota message instead of fabricated usage.
+        used_bytes = entry.get("used_bytes")
+        limit_bytes = entry.get("limit_bytes")
+        denial = None
+        if used_bytes is not None and limit_bytes is not None:
+            denial = {
+                "code": "WorkspaceQuotaExceeded",
+                "message": (
+                    "Workspace quota exceeded for the requested host path "
+                    "(used %s, limit %s)." % (
+                        format_size_spaced(used_bytes),
+                        format_size_spaced(limit_bytes),
+                    )
+                ),
+            }
         for path in ledger:
             try:
-                adx.denylist_add(path, reason="workspace quota exceeded")
+                adx.denylist_add(
+                    path,
+                    reason="workspace quota exceeded",
+                    denial=denial,
+                )
                 applied.append(path)
             except AdxError as exc:
                 remaining.append(path)
