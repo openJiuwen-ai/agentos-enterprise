@@ -1070,6 +1070,24 @@ def configure_control_plane_tls(config, values, config_dir, node_ip):
     return str(ca_path)
 
 
+def prepare_runtime_control_key(release, config_dir, key):
+    manifest = json.loads((release / "manifest.json").read_text())
+    if manifest.get("runtime_control") == "execution_token":
+        # Never unlink a user-supplied key_file path. Only retire our managed file.
+        (config_dir / "secrets/runtime-control-key").unlink(missing_ok=True)
+        return
+    # Older releases, including rollback targets, still require a node key.
+    key.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if key.is_symlink() or not key.is_file() or not key.stat().st_size:
+            raise ValueError("runtime-control key is invalid")
+    else:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(secrets.token_hex(32) + "\n")
+
+
 def prepare_environment(config_path, output, node_ip, python, config_dir, *, sandbox_bridge, redis_host=None):
     config = read_yaml(config_path)
     values = deployment_variables(config, node_ip, python, config_dir)
@@ -1111,16 +1129,9 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         ca = Path(settings["ca_file"])
         source = system_ca_file(exclude=ca)
         write_ca_bundle(ca, source.read_bytes())
-    key = Path(settings["runtime"]["runtime_control"]["key_file"])
-    key.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        if key.is_symlink() or not key.is_file() or not key.stat().st_size:
-            raise ValueError("runtime-control key is invalid")
-    else:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(secrets.token_hex(32) + "\n")
+    prepare_runtime_control_key(
+        Path(values["ADX_PACKAGE_DIR"]), Path(config_dir), Path(settings["runtime"]["runtime_control"]["key_file"])
+    )
     configure_redis(values, config, config_dir, node_ip, redis_host)
     spec = importlib.util.spec_from_file_location("agentos_local_images", Path(__file__).with_name("local_images.py"))
     images = importlib.util.module_from_spec(spec)

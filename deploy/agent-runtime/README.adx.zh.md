@@ -230,9 +230,10 @@ AgentServer SDK 使用；它不具有鉴权作用。执行 `agentos.sh up` 时�
 Gateway 服务环境使用 `ADX_TOKEN`，AgentServer 使用应用专用
 `JIUWENSWARM_ADX_API_TOKEN` 传递该占位值。工具沙箱不继承这些环境变量。
 
-`runtime-control-key` 是 adxlet 的节点主密钥，用于派生各沙箱的执行凭证。
-它以 0600 权限保存在节点，保证 adxlet 重启后已有 Execd 可以重连；
-沙箱只获得自身的派生凭证，主密钥不进入沙箱。
+当已安装的 ADX 发布包在 `manifest.json` 声明 `runtime_control: execution_token` 时，
+启动准备阶段会删除部署目录下托管的 `secrets/runtime-control-key`，重复启动也不会重新生成。
+用户自定义的密钥路径不会被删除。旧发布包仍沿用节点密钥，回滚时如果文件已清理会新建密钥。
+升级或回滚前需先处理存量执行，新密钥不能用于接管旧执行。
 
 启用 Redis mTLS 时使用本仓库钉版的 ADX 发布包，支持 `rediss://` 和
 `ADX_REDIS_TLS_CA/CERT/KEY`；客户端使用 internal 证书，服务端使用 common 证书。

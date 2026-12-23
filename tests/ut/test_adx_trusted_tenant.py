@@ -112,3 +112,26 @@ def test_redis_tls_keeps_ca_and_external_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv("ADX_REDIS_URL", "redis://redis.example:6379")
     with pytest.raises(ValueError, match="must use rediss"):
         integration.configure_redis(values, config, tmp_path, WORKER_ADDR, None)
+
+
+@pytest.mark.parametrize("legacy_first", [False, True])
+def test_per_execution_credentials_retire_only_managed_key(tmp_path, legacy_first):
+    integration = load("adx_integration")
+    key = tmp_path / "secrets/runtime-control-key"
+    unrelated = tmp_path / "custom"
+    unrelated.write_text("preserve")
+    release = tmp_path / "release"
+    release.mkdir()
+    manifest = release / "manifest.json"
+    manifest.write_text("{}")
+    if legacy_first:
+        integration.prepare_runtime_control_key(release, tmp_path, key)
+        assert key.is_file() and key.stat().st_mode & 0o777 == 0o600
+    manifest.write_text('{"runtime_control": "execution_token"}')
+    for _ in range(2):
+        integration.prepare_runtime_control_key(release, tmp_path, unrelated)
+        assert not key.exists()
+        assert unrelated.read_text() == "preserve"
+    manifest.write_text("{}")
+    integration.prepare_runtime_control_key(release, tmp_path, key)
+    assert key.is_file()
