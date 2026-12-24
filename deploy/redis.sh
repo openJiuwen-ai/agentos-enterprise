@@ -290,10 +290,16 @@ _redis_ensure_data_dir() {
     fi
     mkdir -p "${AGENT_RUNTIME_REDIS_DATA_DIR}"
     # 存量持久化文件回收紧至 0600（整改要求）：aof 段、base rdb、manifest 及 dump.rdb。
-    # 新建文件由 unit 的 UMask=0177 约束，此处补齐历史存量；幂等，失败不阻断 up。
+    # 新建文件由 unit 的 UMask=0077 约束，此处补齐历史存量；幂等，失败不阻断 up。
     find "${AGENT_RUNTIME_REDIS_DATA_DIR}" -maxdepth 2 -type f \
         \( -name '*.rdb' -o -name '*.aof*' \) -exec chmod 600 {} + \
         || warning "failed to tighten data file permissions under ${AGENT_RUNTIME_REDIS_DATA_DIR}"
+    # 存量子目录（appendonlydir 等）同样回收：0177 世代建出的 0600 目录缺 x 位，
+    # 属主无法进入，redis 起不来；此处统一修回 0700。只修子目录不动数据目录自身，
+    # 保持其现有模式（mindepth 1）；幂等，失败不阻断 up。
+    find "${AGENT_RUNTIME_REDIS_DATA_DIR}" -mindepth 1 -maxdepth 2 -type d \
+        -exec chmod 700 {} + \
+        || warning "failed to fix data subdirectory permissions under ${AGENT_RUNTIME_REDIS_DATA_DIR}"
     # 降权：unit 以 agentos 用户运行，数据目录与存量文件属主对齐（模式保持 600/700 语义不变）
     chown agentos:agentos "${AGENT_RUNTIME_REDIS_DATA_DIR}" 2>/dev/null \
         || warning "chown redis data dir failed: ${AGENT_RUNTIME_REDIS_DATA_DIR}"
@@ -410,8 +416,12 @@ ExecStart=${redis_bin} ${AGENT_RUNTIME_REDIS_CONF}
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=0
-# rdb/aof/manifest 由本进程创建，整改要求 0600：UMask 收紧新建文件与目录
-UMask=0177
+# rdb/aof/manifest 由本进程创建，整改要求 0600。UMask 必须用 0077 而非 0177：
+# 0177 多剥的 owner-x 位对文件无意义（0666 无 x），却把进程自建目录压成 0600
+# （0777 & ~0177 = 0600）——目录缺 x 位属主自己也无法进入，首启建 appendonlydir
+# 即 "Error moving temp append only file: Permission denied"（root 世代被
+# CAP_DAC_OVERRIDE 掩盖，降权后必现）。0077 下文件 0600、目录 0700，语义两全。
+UMask=0077
 LimitNOFILE=65536
 
 [Install]
