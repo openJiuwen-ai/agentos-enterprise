@@ -449,6 +449,7 @@ AGENTOS_STORAGE_BACKEND=autofs-nfs bash deploy/agentos.sh up
 - 每台机器各启动一份 jiuwenbox（无 master/agent 差异）
 - 已有实例时只报错、不自动清理（对齐 agent-runtime）；需先 `down` 再 `up`
 - 前置：各目标机已安装 jiuwenswarm（含 `jiuwenbox-server`）
+- 日志：`/var/log/agentos/jiuwenbox/jiuwenbox.log`（systemd `StandardOutput/StandardError` 追加写入，文件 0600；无 systemd 时 nohup 追加到同一文件）。`/etc/logrotate.d/agentos-jiuwenbox` 按每日或 100M 轮转、保留 14 份（`copytruncate`，无需重启）。仍可用 `journalctl -u jiuwenbox` 查看。旧路径 `/var/log/agentos/jiuwenbox.log` 不再写入，升级后也不会自动搬迁。可用 `JIUWENBOX_LOG_DIR` 覆盖日志目录。
 
 #### agent-runtime
 
