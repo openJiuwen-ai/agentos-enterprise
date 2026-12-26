@@ -340,8 +340,9 @@ def test_gateway_etcd_tls_scheme_is_case_insensitive(tmp_path: Path) -> None:
     assert "ETCD_KEY=\n" in plaintext.stdout
 
 
+@pytest.mark.parametrize("role", ["master", "worker"])
 def test_prepare_service_environment_writes_tls_dropins(
-    tmp_path: Path,
+    tmp_path: Path, role: str,
 ) -> None:
     home = tmp_path / "home"
     config = home / ".agentos" / "deploy" / "config.yaml"
@@ -363,6 +364,8 @@ def test_prepare_service_environment_writes_tls_dropins(
             "TEST_HANDLER": HANDLER.as_posix(),
             "TEST_CAPTURE": capture.as_posix(),
             "TEST_EXEC_LOG": exec_log.as_posix(),
+            "SWARM_NODE_ROLE": role,
+            "SWARM_SERVICE_PREFLIGHT": "/usr/local/bin/agentos-check-ingress-master",
             "AGENTOS_CERT_CA": "/run/agentos/certs/ca.crt",
             "AGENTOS_CERT_PUBLIC_CERT": "/run/agentos/certs/public/server.crt",
             "AGENTOS_CERT_PUBLIC_KEY": "/run/agentos/certs/public/server.key",
@@ -439,7 +442,9 @@ swarm_prepare_service_environment
 
     gateway = (capture / "dropin-1.conf").read_text(encoding="utf-8")
     web = (capture / "dropin-2.conf").read_text(encoding="utf-8")
-    assert "ExecStartPre=" not in gateway
+    assert ("ExecStartPre=" in gateway.splitlines()) == (role == "worker")
+    assert "ExecStartPre=/usr/local/bin/agentos-check-ingress-master" in web.splitlines()
+    assert "AGENTOS_WORKSPACE_AFFINITY" not in gateway
     assert 'Environment="WEB_HOST=127.0.0.1"' in gateway
     assert f'Environment="AGENT_GATEWAY_WEB_PLAINTEXT_HOST={TEST_IP}"' in gateway
     assert 'Environment="AGENT_GATEWAY_WEB_TLS_CA_FILE=/run/agentos/certs/ca.crt"' in gateway

@@ -25,6 +25,7 @@ def deployment(tmp_path, monkeypatch):
     listen_host: <<INGRESS_VIP>>
     advertise_host: <<INGRESS_VIP>>
   ssh:
+    listen_host: <<INGRESS_VIP>>
     listen_port: <<SSH_PORT>>
 gateway:
   agent_client: {type: agentos_router}
@@ -78,6 +79,27 @@ def test_new_gateway_retains_agentos_web_proxy_defaults(deployment):
     }
     assert actual["models"]["api_key"] == "${API_KEY}"
     assert actual["sandbox"]["enabled"] is True
+
+
+def test_worker_only_rebinds_local_gateway_channels(deployment, tmp_path):
+    settings = deploy.deployment_context({}, {
+        "ADX_CONFIG_DIR": str(tmp_path / "adx"), "ADX_GATEWAY_HOME": str(tmp_path / "home"),
+        "ADX_INGRESS_VIP": "gateway.example.test", "ADX_NODE_IP": "worker.example.test",
+        "SWARM_NODE_ROLE": "worker",
+    })
+    actual = deploy.as_full_template(settings)
+    assert actual["channels"]["ssh"]["listen_host"] == "worker.example.test"
+    assert actual["channels"]["web_proxy"]["listen_host"] == "worker.example.test"
+    assert actual["channels"]["web_proxy"]["advertise_host"] == "worker.example.test"
+    assert actual["gateway"]["agentos"]["registry"] == {
+        "endpoint": "http://gateway.example.test:4003", "node": "worker.example.test",
+    }
+    assert actual["gateway"]["agentos"]["auth_service_url"] == "http://gateway.example.test:8090"
+
+
+def test_worker_requires_deployment_node_ip(deployment, tmp_path):
+    with pytest.raises(ValueError, match="ADX_NODE_IP"):
+        deploy.deployment_context({}, {"ADX_CONFIG_DIR": str(tmp_path), "SWARM_NODE_ROLE": "worker"})
 
 
 def test_gateway_regeneration_uses_new_template_not_installed_yaml(deployment):

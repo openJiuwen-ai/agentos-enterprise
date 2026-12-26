@@ -10,7 +10,7 @@ AgentOS configuration has two layers: `deploy/config.yaml` declares the cluster 
 |-------|-------------|
 | `etcd_nodes` | etcd cluster node IPs (1 node single-machine / 3 nodes HA, odd for raft consensus). Must be real IPs reachable between nodes — etcd's advertise address comes from this field |
 | `cluster_nodes` | Concrete IPv4 addresses of all deployment nodes; required and nonempty for the default AFS backend, without duplicates and including the local IP |
-| `master_nodes` | Master nodes (1 single-machine / 2 HA). gateway / registry start only on the node holding the VIP |
+| `master_nodes` | Master nodes (1 single-machine / 2 HA). The master holding the VIP starts Gateway and Registry. Workers start a local Gateway but not Registry |
 | `ingress_virtual_ip` | Determines the ingress role and advertised address. Registry binds to this address. Gateway Web listeners are configured separately. Use the machine's LAN IP on a single node or a dedicated VIP for multiple nodes |
 
 Address fields must contain real, reachable IPs. Loopback and unspecified addresses are unsuitable for node inventory or external ingress, and default AFS rejects invalid node addresses. Gateway listener addresses are configured separately below.

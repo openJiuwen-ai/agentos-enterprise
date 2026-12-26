@@ -10,7 +10,7 @@ AgentOS 的配置分两层：`deploy/config.yaml` 声明集群拓扑；各模块
 |------|------|
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段 |
 | `cluster_nodes` | 所有部署节点的具体 IPv4 名单；默认 AFS 后端必填、非空且不得重复，本机 IP 必须在名单中 |
-| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway / registry 只在持有 VIP 的节点启动 |
+| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。持有 VIP 的 master 启动 Gateway 和 Registry；worker 只启动本机 Gateway |
 | `ingress_virtual_ip` | 入口角色判定及通告地址。Registry 绑定该地址，Gateway 的 Web 监听地址单独配置。单机填本机局域网 IP，多机填专用 VIP |
 
 地址字段均须为可达的真实 IP。回环与通配地址不能作为节点清单或外部入口地址，默认 AFS 会拒绝无效节点地址；Gateway 监听地址由下表单独配置。

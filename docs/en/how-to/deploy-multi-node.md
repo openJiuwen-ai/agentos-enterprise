@@ -7,7 +7,8 @@ This guide uses a two-node HA setup to explain topology planning, node roles and
 | Role | Recommended count | Notes |
 |-------|-------------------|-------|
 | etcd nodes | 3 (odd number for raft consensus) | Declared in `etcd_nodes`; start the etcd/Redis roles with `init` before application `up` |
-| master nodes | 2 (primary/backup) | Declared in `master_nodes`; only the node holding the ingress VIP starts Gateway / Registry |
+| master nodes | 2 (primary/backup) | Declared in `master_nodes`; the master holding the ingress VIP starts Gateway and Registry |
+| worker nodes | As needed | Listed in `cluster_nodes` but not `master_nodes`; start a local Gateway but not Registry |
 | ingress VIP | 1 | Unified external entry; must be bound to the master's NIC beforehand |
 
 jiuwenbox and workspace backends are deployed per node. ADX assembles control-plane and node roles from master_nodes, so nodes are not identical. VIP binding and failover require external networking/operations; this script does not elect a VIP owner.
@@ -71,7 +72,7 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # replace with this machine's IP;
 
 ## Step 5: Verify
 
-Run `bash deploy/agentos.sh status` on each node and check expected role-specific states. Port 19000 is Gateway HTTP/WebSocket ingress. The frontend is supplied by the separate management plane; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
+Run `bash deploy/agentos.sh status` on each node. Expect `jiuwenswarm-gateway` to be `running` on the master holding the VIP and on each worker. On workers, SSH and third-party WebProxy listen on `ADX_NODE_IP` by default, and WebProxy advertises that address. HTTP/WebSocket ingress remains on port 19000. The separate management plane supplies the frontend; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
 
 ## Teardown (reverse order)
 

@@ -137,7 +137,7 @@ ipset 和 bridge netfilter 仍保留。这些配置不宣称提供 IPv6 或完�
 
 ### 集群配置
 
-安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。回环地址不能作为外部入口。
+安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 的 Web 监听地址单独配置。回环地址不能作为外部入口。
 
 **示例一：单机部署**（各字段均填本机局域网 IP，外部通过该 IP 访问 Gateway）：
 
@@ -159,7 +159,7 @@ cluster:
   ingress_virtual_ip: "192.168.100.1"
 ```
 
-**示例二：双机 HA**（master 节点持有 VIP，备份节点不持 VIP（gateway/registry 跳过启动，agent-runtime/jiuwenbox 照常）：
+**示例二：一台 master 和一台 worker**（两台均启动 Gateway，只有持有 VIP 的 master 启动 Registry）：
 
 ```yaml
 cluster:
@@ -173,7 +173,7 @@ cluster:
     - "192.168.100.1"
     - "192.168.100.2"
 
-  # master 节点（主备）
+  # master 节点
   master_nodes:
     - "192.168.100.1"
 
@@ -185,12 +185,12 @@ cluster:
 | --- | --- |
 | `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）；启用 AFS 时必填。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段，填 `127.0.0.1` 会让其他节点无法连接 |
-| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway/registry 实际只在持有 VIP 的节点启动 |
-| `ingress_virtual_ip` | 统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
+| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。`cluster_nodes` 中不在此列表的节点为 worker |
+| `ingress_virtual_ip` | 统一入口和 Registry 绑定地址。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
 
-角色判定：本机是否持有 `ingress_virtual_ip`（绑定在本机网卡）决定是否为 ingress master——持有者启动 Gateway/Registry（静态 Web 仅显式启用时参与）；master_nodes 内但不持 VIP 的备节点跳过这些服务（systemd `ExecStartPre` 门控，属正常待命，`status` 显示 `n/a`）。
+持有 VIP 的 master 启动 Gateway 和 Registry，未持有 VIP 的备 master 继续待命。worker 不启动 Registry，但会启动本机 `jiuwenswarm-gateway`，`status` 显示其实际状态。worker 的 SSH 监听地址和第三方 WebProxy 的监听、通告地址默认使用 `ADX_NODE_IP`；WebChannel、Registry 和鉴权服务的地址配置不变。
 
-`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`，角色推导（etcd 节点、master 节点、VIP 持有）由 `scripts/config.py` 解析。修改持久化文件后重启对应服务即可生效（`ExecStartPre` 每次启动时重新判定）。
+`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`。修改节点角色后，使用 `agentos.sh restart` 重新生成 Gateway 配置和 systemd 启动条件，不能只重启 systemd 服务。
 
 ### 应用配置与升级
 
@@ -201,8 +201,8 @@ cluster:
 通常，非空 `.env.custom` 的优先级高于已安装 `.env`，其次为部署默认值。Gateway TUI/ACP 默认监听 `0.0.0.0:19001`。`WEB_PORT` 默认 19000，升级保留原端口。Python 默认 3.11。
 
 - 未配置证书时，HTTP/WS 只监听 `WEB_HOST`（默认 `0.0.0.0`），忽略兼容地址。
-- 启用证书时，HTTPS/WSS 固定监听 `127.0.0.1`。部署保留切换前的 `WEB_HOST`，关闭证书后恢复原单监听配置。旧客户端通过本机业务 IP 上的同端口 HTTP/WS 连接。`AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 留空时每次取本节点的 `ADX_NODE_IP`，也可指定本机具体 IPv4。多机环境需确保旧客户端访问持有 VIP 的 master 的业务 IP，并调整仅探测 VIP 的旧版运维脚本。
-- 兼容入口与 TLS 入口提供相同的接口，明文链路不校验 TLS 客户端证书。请限制业务网络来源。旧客户端完成迁移后，在各 master 的 `~/.agentos/deploy/jiuwenswarm/.env.custom` 设置 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off`，通过 `agentos.sh restart` 重新渲染。仅重启 systemd 服务不会更新配置。
+- 启用证书时，HTTPS/WSS 固定监听 `127.0.0.1`。部署保留切换前的 `WEB_HOST`，关闭证书后恢复原单监听配置。旧客户端通过本机业务 IP 上的同端口 HTTP/WS 连接。`AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 留空时每次取本节点的 `ADX_NODE_IP`，也可指定本机具体 IPv4。多机环境需确保旧客户端访问运行 Gateway 的节点的业务 IP，并调整仅探测 VIP 的旧版运维脚本。
+- 兼容入口与 TLS 入口提供相同的接口，明文链路不校验 TLS 客户端证书。请限制业务网络来源。旧客户端完成迁移后，在每台运行 Gateway 的节点的 `~/.agentos/deploy/jiuwenswarm/.env.custom` 设置 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off`，通过 `agentos.sh restart` 重新渲染。仅重启 systemd 服务不会更新配置。
 
 静态 Web（`jiuwenswarm-web`，5173）在 AgentOS 场景默认不启动，前端由管理面提供；如需浏览器直访调试，显式执行 Swarm 制品的 `deploy.sh up web`。未显式选择 `web` 模块时，`up` / `down` 都会停用并清理旧版本遗留的 `jiuwenswarm-web` systemd 服务（含 drop-in 与开机自启链接）及 nohup 进程，standby 节点同样生效，避免升级后仍随开机自启。
 

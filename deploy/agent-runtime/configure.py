@@ -297,6 +297,11 @@ def deployment_context(document, variables):
         # The node address is deliberately independent of the advertised VIP.
         options["web_tls"] = bool(variables.get("AGENTOS_CERT_PUBLIC_CERT"))
         options["node_ip"] = variables.get("ADX_NODE_IP", "")
+        options["node_role"] = variables.get("SWARM_NODE_ROLE") or "master"
+        if options["node_role"] not in ("master", "worker"):
+            raise ValueError("SWARM_NODE_ROLE must be master or worker")
+        if options["node_role"] == "worker" and not options["node_ip"].strip():
+            raise ValueError("worker Gateway requires ADX_NODE_IP")
         persistent_config = Path.home() / ".agentos/deploy/config.yaml"
         settings.setdefault("cluster_config", variables.get("ADX_CLUSTER_CONFIG") or str(
             persistent_config if persistent_config.is_file() else deploy / "config.yaml"))
@@ -532,7 +537,14 @@ def _render_deployment_template(template, settings):
 
     # Replace parsed scalar values, so quotes, newlines and YAML-like strings
     # from dotenv cannot change the document structure or its field types.
-    rendered = validate_gateway_cron(replace(read_yaml(template)))
+    document = read_yaml(template)
+    if options.get("node_role") == "worker":
+        channels = document.get("channels") or {}
+        for name, field in (("ssh", "listen_host"), ("web_proxy", "listen_host"), ("web_proxy", "advertise_host")):
+            channel = channels.get(name)
+            if isinstance(channel, dict) and channel.get(field) == "<<INGRESS_VIP>>":
+                channel[field] = options["node_ip"]
+    rendered = validate_gateway_cron(replace(document))
     cron = (rendered.get("gateway") or {}).get("cron") or {}
     if strict and _uses_etcd_backend(cron):
         # An explicit plaintext endpoint conflicts with strict mode. Reject it rather

@@ -7,6 +7,8 @@
 
 # 模块部署入口与 deploy.sh 同目录。
 JIUWENSWARM_DEPLOY_DIR="${SCRIPT_DIR}/jiuwenswarm"
+JIUWENSWARM_UNIT_DIR="/etc/systemd/system"
+JIUWENSWARM_SERVICE_PREFLIGHT="/usr/local/bin/agentos-check-ingress-master"
 
 jiuwenswarm_up() {
     jiuwenswarm_run_deploy up "$@"
@@ -95,6 +97,26 @@ for ep in distribution("jiuwenswarm").entry_points:
     esac
 }
 
+jiuwenswarm_systemd_available() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+jiuwenswarm_node_role() {
+    local config="${ADX_CLUSTER_CONFIG:-${HOME:-/root}/.agentos/deploy/config.yaml}"
+    local node_ip="${BIND_IP:-}" output
+    [ -f "${config}" ] || config="${SCRIPT_DIR}/config.yaml"
+    if [ -z "${node_ip}" ]; then
+        node_ip=$(_select_configured_node_ip "${config}") || return 1
+    fi
+    output=$("${ADX_BUSINESS_PYTHON:-python3.11}" "${SCRIPT_DIR}/scripts/config.py" \
+        --config "${config}" --ip "${node_ip}" all) || return 1
+    case "${output}" in
+        *'"is_master_node": true'*) printf 'master\n' ;;
+        *'"is_master_node": false'*) printf 'worker\n' ;;
+        *) return 1 ;;
+    esac
+}
+
 jiuwenswarm_run_deploy() {
     local action="$1"
     shift
@@ -120,17 +142,22 @@ jiuwenswarm_run_deploy() {
     # Enterprise owns the default application service identity, even before up.
     export SWARM_HOME="${HOME:-/root}"
     export SWARM_INSTANCE_NAME=""
-    export SWARM_SERVICE_PREFLIGHT="/usr/local/bin/agentos-check-ingress-master"
+    export SWARM_SERVICE_PREFLIGHT="${JIUWENSWARM_SERVICE_PREFLIGHT}"
     if [ "${action}" = up ]; then
+        local -x SWARM_NODE_ROLE
+        SWARM_NODE_ROLE=$(jiuwenswarm_node_role) || {
+            error "Cannot determine the jiuwenswarm node role"
+            return 1
+        }
         "${SWARM_PYTHON}" "${SCRIPT_DIR}/agent-runtime/configure.py" configure \
             --bindings "${SWARM_BINDINGS}" \
             --workspace-application-config /etc/agentos/workspace-storage/application.json || return 1
-        # Only Enterprise understands Master/VIP placement and external services.
-        [ -x "${SWARM_SERVICE_PREFLIGHT}" ] || error "Enterprise ingress preflight is missing; run install first"
-        if ! "${SWARM_PYTHON}" "${SCRIPT_DIR}/scripts/config.py" --ip "${BIND_IP:-}" is-master-node >/dev/null 2>&1 \
-            || ! "${SWARM_SERVICE_PREFLIGHT}" >/dev/null 2>&1; then
-            info "This node is on standby for Gateway/Web"
-            return 0
+        if [ "${SWARM_NODE_ROLE}" = "master" ]; then
+            [ -x "${SWARM_SERVICE_PREFLIGHT}" ] || error "Enterprise ingress preflight is missing; run install first"
+            if ! "${SWARM_SERVICE_PREFLIGHT}" >/dev/null 2>&1; then
+                info "This node is on standby for Gateway/Web"
+                return 0
+            fi
         fi
         "${SWARM_PYTHON}" "${SCRIPT_DIR}/agent-runtime/adx_integration.py" gateway-ready --environment-file "${SWARM_BINDINGS}" || return 1
         "${SWARM_PYTHON}" "${SCRIPT_DIR}/agent-runtime/configure.py" ready \
@@ -251,19 +278,21 @@ jiuwenswarm_status() {
     [ -n "${pkg_ver}" ] && jwsw_ver="${pkg_ver}"
 
     # systemd 模式：枚举 gateway unit
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if jiuwenswarm_systemd_available; then
         local unit_file found=0
-        for unit_file in /etc/systemd/system/jiuwenswarm-gateway*.service; do
+        local node_role
+        node_role="$(jiuwenswarm_node_role 2>/dev/null)" || node_role=""
+        for unit_file in "${JIUWENSWARM_UNIT_DIR}"/jiuwenswarm-gateway*.service; do
             [ -f "${unit_file}" ] || continue
             found=1
             local svc_name
             svc_name=$(basename "${unit_file}" .service)
 
-            # gateway unit 受 ExecStartPre VIP 门控（agentos-check-ingress-master）：
+            # master 节点受 ExecStartPre VIP 门控（agentos-check-ingress-master）：
             # 本机为 master_nodes 成员但未持有 ingress VIP 时，unit 拒启进入 failed 属预期待命形态，
             # 应与 agent-gateway_status 一致判 n/a（不计数 failed、不拉高 RC），而非误报故障。
-            if ! command -v /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1 \
-                || ! /usr/local/bin/agentos-check-ingress-master >/dev/null 2>&1; then
+            # worker 节点不经过 VIP 门控，始终按 systemd 实际状态上报。
+            if [ "${node_role}" = "master" ] && ! "${JIUWENSWARM_SERVICE_PREFLIGHT}" >/dev/null 2>&1; then
                 echo "jiuwenswarm|${svc_name}|n/a|not ingress master"
                 continue
             fi

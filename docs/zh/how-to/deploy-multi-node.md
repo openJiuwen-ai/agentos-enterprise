@@ -7,7 +7,8 @@
 | 角色 | 数量建议 | 说明 |
 |------|----------|------|
 | etcd 节点 | 3（奇数，保证 raft 共识） | 在 `etcd_nodes` 声明；应用 `up` 前先在对应角色节点执行 `init` 启动 etcd / Redis |
-| master 节点 | 2（主备） | 在 `master_nodes` 声明；只有持有 ingress VIP 的节点启动 Gateway / Registry |
+| master 节点 | 2（主备） | 在 `master_nodes` 声明；持有 ingress VIP 的 master 启动 Gateway 和 Registry |
+| worker 节点 | 按需 | 在 `cluster_nodes` 中但不在 `master_nodes` 中；启动本机 Gateway，不启动 Registry |
 | ingress VIP | 1 | 统一外部入口，需预先绑定到 master 网卡 |
 
 jiuwenbox 和工作空间后端按节点部署；ADX 根据 master_nodes 装配控制面与节点运行时，不能把各节点视为完全相同角色。VIP 绑定和故障切换由外部网络/运维机制负责，本脚本不提供 VIP 选举。
@@ -71,7 +72,7 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # 请替换为本机 IP；单网�
 
 ## 第 5 步：验证
 
-各节点执行 `bash deploy/agentos.sh status`，核对预期角色状态；19000 为统一 Gateway HTTP/WebSocket 入口。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
+各节点执行 `bash deploy/agentos.sh status`。持有 VIP 的 master 和每台 worker 上的 `jiuwenswarm-gateway` 应为 `running`。worker 的 SSH 监听地址及第三方 WebProxy 监听和通告地址默认使用 `ADX_NODE_IP`，HTTP/WebSocket 入口仍为 19000。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
 
 ## 拆除（逆序）
 

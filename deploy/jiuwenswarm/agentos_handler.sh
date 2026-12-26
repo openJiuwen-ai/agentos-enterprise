@@ -215,6 +215,9 @@ swarm_prepare_service_environment() {
                 value="${value//\"/\\\"}"
                 printf 'Environment="%s=%s"\n' "${key}" "${value}"
             done
+            if [ "${service}" = "$(gateway_service_name)" ] && [ "${SWARM_NODE_ROLE:-master}" = worker ]; then
+                printf 'ExecStartPre=\n'
+            fi
             if [ "${service}" = "$(web_service_name)" ] && [ -n "${SWARM_SERVICE_PREFLIGHT:-}" ]; then
                 printf 'ExecStartPre=%s\n' "${SWARM_SERVICE_PREFLIGHT}"
             fi
@@ -256,6 +259,16 @@ gateway_deploy_process() {
         gateway_start_systemd "${host}" 0
     else
         gateway_start_nohup "${host}" ""
+    fi
+}
+
+gateway_undeploy_process() {
+    local host
+    host=$(get_local_ip) || return 1
+    if gateway_has_systemd "${host}"; then
+        gateway_stop_systemd "${host}"
+    else
+        gateway_stop_nohup "${host}"
     fi
 }
 
