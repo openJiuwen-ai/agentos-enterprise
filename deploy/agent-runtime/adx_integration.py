@@ -708,6 +708,31 @@ def write_environment(path, variables):
             os.unlink(temporary)
 
 
+def refresh_bootstrap_sha(environment_file, release):
+    """Refresh the rendered bootstrap digest after an ADX release install.
+
+    A complete prepare-env depends on credentials, certificates and Redis TLS,
+    which may not be available during install.  When a previous deployment.env
+    exists, the installed rootfs only invalidates ADX_BOOTSTRAP_SHA256, so keep
+    every other rendered value intact.  Fresh installs intentionally leave
+    env generation to the first prepare-env during up.
+    """
+    environment_file = Path(environment_file)
+    if not environment_file.is_file():
+        return False
+    variables = read_environment(environment_file)
+    rootfs = Path(
+        variables.get("ADX_RUNTIME_ROOTFS")
+        or Path(release) / "runtime/adx-runtime-rootfs.img"
+    )
+    digest = hashlib.sha256(rootfs.read_bytes()).hexdigest()
+    if variables.get("ADX_BOOTSTRAP_SHA256") == digest:
+        return False
+    variables["ADX_BOOTSTRAP_SHA256"] = digest
+    write_environment(environment_file, variables)
+    return True
+
+
 def ensure_ingress_certificate(config_dir, node_ip):
     """Keep a valid matching key/certificate, or renew before rebuilding trust."""
     node_ip = str(ipaddress.IPv4Address(node_ip))
@@ -1346,7 +1371,7 @@ def backend_enabled(settings, backend):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sdk", "check", "prepare-env", "export-env", "components", "gateway-ready", "release-label", "runsc-node-config", "install-sandboxd", "ingress-cert", "ingress-cert-loaded", "ingress-ready", "backend-enabled", "node-ready", "coordinator-config", "ingress-config", "default-config", "apply-tracing"))
+    parser.add_argument("action", choices=("sdk", "check", "prepare-env", "refresh-bootstrap-sha", "export-env", "components", "gateway-ready", "release-label", "runsc-node-config", "install-sandboxd", "ingress-cert", "ingress-cert-loaded", "ingress-ready", "backend-enabled", "node-ready", "coordinator-config", "ingress-config", "default-config", "apply-tracing"))
     parser.add_argument("--backend", choices=("conch", "jiuwenbox", "runsc"))
     parser.add_argument("--profile", choices=("node", "ingress", "coordinator"))
     parser.add_argument("--release", type=Path, default=Path("/opt/adx/current"))
@@ -1424,6 +1449,9 @@ def main():
         return
     if args.action == "sdk":
         install_sdk(args.release, args.python, args.wheelhouse)
+        return
+    if args.action == "refresh-bootstrap-sha":
+        refresh_bootstrap_sha(args.environment_file, args.release)
         return
     if args.action == "prepare-env":
         if not args.config or not args.node_ip or args.sandbox_bridge is None:

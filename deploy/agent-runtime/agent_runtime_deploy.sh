@@ -599,6 +599,13 @@ deploy_adx_install() {
     _adx_install_release "$(_adxctl_bin)" || return 1
     adxctl_bin="$(_adxctl_bin)"
     [ -n "${adxctl_bin}" ] || error "adxctl not found after offline install from ${ADX_RELEASE_TARBALL}"
+    # An offline replacement changes the rootfs bytes even when the rendered
+    # deployment.yaml files stay the same.  Full prepare-env is an up-time
+    # operation; refresh its install-dependent digest here so a subsequent
+    # service restart after install cannot reuse the previous image checksum.
+    "${ADX_BUSINESS_PYTHON}" "${SCRIPT_DIR}/adx_integration.py" refresh-bootstrap-sha \
+        --environment-file "${ADX_ENV_FILE}" --release "${ADX_PACKAGE_DIR}" \
+        || error "ADX bootstrap checksum refresh failed"
     # SELinux：release 包经 mktemp(/tmp) 解压安装，文件继承 user_tmp_t 标签；
     # Enforcing 下 systemd(init_t) 无法 exec 该类型（unit 203/EXEC，auditd 异常时无 AVC 日志可查）。
     # 对整个发布目录统一修复为 bin_t（幂等尽力而为；无 SELinux / Disabled 环境自动跳过）。
