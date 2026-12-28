@@ -481,7 +481,16 @@ _prepare_security_certs() {
         --modules "${modules_arg}" \
         --runtime-dir "${AGENTOS_CERT_RUNTIME_DIR:-/run/agentos/certs}" \
         || error "Certificate preparation failed; refusing to start (fail-closed)"
+    # Missing material must not turn a certificate deployment into plaintext.
+    if modules_include MODULES jiuwenswarm; then
+        unset AGENTOS_CERT_PUBLIC_CERT AGENTOS_CERT_PUBLIC_KEY
+    fi
     _security_export_material
+    if modules_include MODULES jiuwenswarm && \
+        [[ -z "${AGENTOS_CERT_PUBLIC_CERT:-}" || -z "${AGENTOS_CERT_PUBLIC_KEY:-}" ]]; then
+        error "Gateway Web TLS requires a prepared public certificate and key"
+        return 1
+    fi
     _security_warn_etcd_tls_gaps
 }
 

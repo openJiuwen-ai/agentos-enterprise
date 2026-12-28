@@ -72,7 +72,7 @@ bash deploy/agentos.sh up         # deploy all application components in order
 bash deploy/agentos.sh status
 ```
 
-Check expected role-specific component states and reachability. `status` is a runtime probe; functional acceptance also requires an actual Agent request with a verified execution result. Port 19000 is Gateway HTTP/WebSocket ingress; the frontend belongs to the separate management plane. Install the matching TUI from the Client package or use an existing management plane and verify an Agent request with version-specific connection settings.
+Check expected role-specific component states and reachability. `status` only probes runtime state. Gateway WebChannel uses port 19000 by default. With certificates, only local connections are accepted and external clients reach Nginx over HTTPS/WSS. The separate management plane provides the frontend. Install the matching TUI from the Client package or use an existing management plane and verify an Agent request with version-specific connection settings.
 
 ## Stop and clean up
 
@@ -85,7 +85,7 @@ bash deploy/agentos.sh uninstall  # uninstall all wheels (must use the same pyth
 ## FAQ
 
 - **`up` reports etcd unreachable**: run `bash deploy/agentos.sh init` first.
-- **Gateway not reachable externally**: check that `config.yaml` was not left with `127.0.0.1`; make sure the firewall allows port 19000.
+- If **external Gateway Web access fails**, check the Nginx endpoint and its TLS connection to `127.0.0.1:WEB_PORT` in certificate mode. Without certificates, check `WEB_HOST`, `WEB_PORT` and the firewall rules.
 - **`up` fails while preparing sandbox images**: check Docker availability and image access. The deployment loads the offline image archive when present, then pulls its default tool image if absent; see the [Deployment Configuration Reference](../reference/cluster-config.md).
 - For more troubleshooting and parameter details, see the [Deployment Guide](../../../deploy/README.zh.md).
 

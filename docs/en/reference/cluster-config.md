@@ -49,8 +49,7 @@ Existing accounts keep their UID and GID. If the `agentos` group is missing, the
 | `MODEL_PROVIDER` / `MODEL_NAME` / `API_BASE` / `API_KEY` | LLM endpoint configuration (`API_KEY`: replace with your own key) |
 | `EMBED_MODEL` / `EMBED_API_BASE` / `EMBED_API_KEY` | embedding model endpoint configuration |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | Gateway TUI/ACP listen address / port; `0.0.0.0:19001` without an installed value or explicit override |
-| `WEB_HOST` / `WEB_PORT` | A single HTTP/WS listener without certificates, defaulting to `0.0.0.0:19000`. With certificates, HTTPS/WSS binds to `127.0.0.1` on the configured `WEB_PORT` |
-| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | With certificates, legacy clients can use HTTP/WS on the same port. Leave empty for the current node's business IPv4 address (`ADX_NODE_IP`), specify a local IPv4 address or set `off` to disable |
+| `WEB_HOST` / `WEB_PORT` | Without certificates, HTTP/WS listens on `WEB_HOST:WEB_PORT`, defaulting to `0.0.0.0:19000`. With certificates, deployment preserves the saved `WEB_HOST` value and binds HTTPS/WSS only to `127.0.0.1:WEB_PORT` |
 | `WEB_STATIC_HOST` / `WEB_STATIC_PORT` | Optional static Web listener settings, default port 5173; started only by explicitly running Swarm `deploy.sh up web` |
 | `ETCD_ENDPOINTS` | Cron etcd endpoints; left empty it is derived from `config.yaml` |
 | `TOOL_SANDBOX_ENABLE` / `TOOL_SANDBOX_EXECUTOR` | enable tools / select their runtime; defaults are `true` and `runsc`; historical `docker` selects runsc |
@@ -60,7 +59,9 @@ Existing accounts keep their UID and GID. If the `agentos` group is missing, the
 | `AGENTOS_AGENT_NETWORK_PROFILE` / `TOOL_SANDBOX_NETWORK_PROFILE` | independent AgentServer and tool network profiles; N0/N1/N2, subject to runtime support |
 | `AGENTOS_ALLOWED_INTERNAL_ORIGINS` / `TOOL_SANDBOX_ALLOWED_ORIGINS` | extra network origins as JSON arrays |
 
-The legacy endpoint transmits plaintext and does not check TLS client certificates. Restrict access to trusted networks. After upgrading clients, set `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off` in `~/.agentos/deploy/jiuwenswarm/.env.custom` on each master and restart through AgentOS to regenerate the configuration. This setting ignores previously generated addresses in `.env`. Update probes that target a VIP if it differs from the node IP.
+With certificates, the deployment scripts pass `WEB_HOST=127.0.0.1` to Gateway. If the third-party Web proxy is enabled, the scripts set `web_proxy.listen_host=127.0.0.1` and preserve `advertise_host`. The retired `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` setting has no effect.
+
+In certificate mode, external users connect to Nginx over HTTPS/WSS. Before upgrading, verify that Nginx connects to the local `WEB_PORT` and dynamic third-party ports over TLS and that third-party pages open through Nginx. Upgrade or roll back Gateway and its deployment scripts together. To regenerate the configuration, run `agentos.sh restart` if the service is running or `agentos.sh up` if it is stopped.
 
 Other deployment inputs come from nonempty `.env.custom` values, then the installed `.env`,
 then deployment defaults. Node addresses, mounts, credentials and Local rootfs metadata

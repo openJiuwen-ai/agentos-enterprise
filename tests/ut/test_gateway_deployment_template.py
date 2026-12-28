@@ -101,6 +101,26 @@ def test_worker_only_rebinds_local_gateway_channels(deployment, tmp_path):
     assert actual["gateway"]["agentos"]["auth_service_url"] == "http://gateway.example.test:8090"
 
 
+@pytest.mark.parametrize("role", ["master", "worker"])
+def test_web_tls_overrides_only_managed_proxy_bind_address(deployment, role, monkeypatch):
+    settings, _ = deployment
+    settings["gateway"].update(node_role=role, web_tls=True)
+    source = deploy.as_full_template(settings)
+    # Load the actual migration module after rendering the fixture template.
+    monkeypatch.setattr(deploy, "__file__", SPEC.origin)
+    settings["runtime"].update(user="", local_image_bindings_file="")
+    original = source["channels"]["web_proxy"].copy()
+    rendered = deploy.gateway_config(source, settings, deployment_owned=True)
+    assert rendered["channels"]["web_proxy"] == {**original, "listen_host": "127.0.0.1"}
+    assert rendered["channels"]["ssh"] == source["channels"]["ssh"]
+    assert source["channels"]["web_proxy"] == original
+    assert deploy.gateway_config(source, settings)["channels"]["web_proxy"] == original
+    disabled = {"channels": {"web_proxy": {"enabled": False}}}
+    assert deploy.gateway_config(disabled, settings, deployment_owned=True)["channels"] == disabled["channels"]
+    settings["gateway"]["web_tls"] = False
+    assert deploy.gateway_config(source, settings, deployment_owned=True)["channels"]["web_proxy"] == original
+
+
 def test_worker_requires_deployment_node_ip(deployment, tmp_path):
     with pytest.raises(ValueError, match="ADX_NODE_IP"):
         deploy.deployment_context({}, {"ADX_CONFIG_DIR": str(tmp_path), "SWARM_NODE_ROLE": "worker"})

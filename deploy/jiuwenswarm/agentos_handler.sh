@@ -167,7 +167,7 @@ swarm_export_environment() {
     export JIUWENSWARM_RUNTIME_PROFILE="${DEPLOY_VARS[RUNTIME_PROFILE]:-agentos}"
     export GATEWAY_HOST="${DEPLOY_VARS[GATEWAY_HOST]}" GATEWAY_PORT="${DEPLOY_VARS[GATEWAY_PORT]}"
     export WEB_HOST="${DEPLOY_VARS[WEB_HOST]}" WEB_PORT="${DEPLOY_VARS[WEB_PORT]}"
-    export AGENT_GATEWAY_WEB_PLAINTEXT_HOST="${DEPLOY_VARS[AGENT_GATEWAY_WEB_PLAINTEXT_HOST]:-off}"
+    unset AGENT_GATEWAY_WEB_PLAINTEXT_HOST
     # Propagate explicitly: the framework's error() exits today, but a TLS
     # mapping that returns non-zero must never reach the drop-in writer.
     swarm_export_gateway_tls_environment || return 1
@@ -214,7 +214,6 @@ swarm_prepare_service_environment() {
             for key in HOME JIUWENSWARM_HOME JIUWENSWARM_DATA_DIR \
                 JIUWENSWARM_GATEWAY_CONFIG_DIR \
                 JIUWENSWARM_RUNTIME_PROFILE GATEWAY_HOST GATEWAY_PORT WEB_HOST WEB_PORT \
-                AGENT_GATEWAY_WEB_PLAINTEXT_HOST \
                 AGENT_GATEWAY_WEB_TLS_CERT_FILE AGENT_GATEWAY_WEB_TLS_KEY_FILE \
                 AGENT_GATEWAY_WEB_TLS_CA_FILE AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH \
                 AGENT_GATEWAY_ETCD_TLS_CA_FILE AGENT_GATEWAY_ETCD_TLS_CERT_FILE \

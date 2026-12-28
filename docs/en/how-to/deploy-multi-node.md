@@ -82,7 +82,9 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # replace with this machine's IP;
 
 ## Step 5: Verify
 
-Run `bash deploy/agentos.sh status` on each node. In clusters with workers, expect `jiuwenswarm-gateway` to be `running` on every node. On workers and standby masters in these clusters, SSH and third-party WebProxy listen on `ADX_NODE_IP` by default, and WebProxy advertises that address. HTTP/WebSocket ingress remains on port 19000. After moving the VIP, run `down` and `up` on the affected masters, bringing the new ingress master up first, and verify job placement again. The separate management plane supplies the frontend; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
+Run `bash deploy/agentos.sh status` on each node. In clusters with workers, expect `jiuwenswarm-gateway` to be `running` on every node. SSH listens on `ADX_NODE_IP` by default on workers and standby masters in these clusters. Without certificates, third-party WebProxy also listens on and advertises that address by default. With certificates, WebChannel (default port 19000) and the dynamic WebProxy ports listen only on `127.0.0.1`. Verify HTTPS/WSS and access to third-party pages through Nginx.
+
+After moving the VIP, run `down` and `up` on the affected masters, bringing the new ingress master up first, and verify job placement again. The separate management plane supplies the frontend; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
 
 ## Teardown (reverse order)
 

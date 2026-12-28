@@ -116,6 +116,36 @@ def test_empty_certificate_path_clears_stale_afs_cert_material():
     assert result.stdout.strip() == "||"
 
 
+def test_gateway_requires_fresh_public_material_in_certificate_mode():
+    script = """
+set -euo pipefail
+MODULES=(jiuwenswarm)
+BIND_IP=""
+_security_config_path() { echo config.yaml; }
+_security_certificate_path() { echo /certs; }
+_agentos_export_registry_tls_switch() { :; }
+_install_security_prepare_unit() { :; }
+_get_local_ips() { :; }
+_security_cert_helper() { :; }
+_security_export_material() { :; }
+_security_warn_etcd_tls_gaps() { :; }
+info() { :; }
+error() { echo "$*" >&2; return 1; }
+export AGENTOS_CERT_PUBLIC_CERT=/stale/server.crt AGENTOS_CERT_PUBLIC_KEY=/stale/server.key
+"""
+    script += function("modules_include") + "\n" + function("_prepare_security_certs") + "\n_prepare_security_certs\n"
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "Gateway Web TLS requires" in result.stderr
+
+    prepared = script.replace("_security_export_material() { :; }", """
+_security_export_material() {
+    export AGENTOS_CERT_PUBLIC_CERT=/fresh/server.crt AGENTOS_CERT_PUBLIC_KEY=/fresh/server.key
+}
+""")
+    subprocess.run(["bash", "-c", prepared], check=True)
+
+
 def test_cert_consumers_detects_stopped_services():
     script = """
 systemctl() { return 1; }

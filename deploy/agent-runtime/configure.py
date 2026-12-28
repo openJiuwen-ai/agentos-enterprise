@@ -8,7 +8,6 @@ import logging
 import math
 import importlib.util
 import hashlib
-import ipaddress
 import os
 from pathlib import Path
 import pwd
@@ -107,7 +106,7 @@ _AGENTOS_ENV_CLEANUP = (
     "MGR_CPU", "MGR_MEMORY", "MGR_MIN_INSTANCE", "MGR_MAX_INSTANCE", "MGR_CONCURRENT_NUM",
     "GATEWAY_CONCURRENCY", "GATEWAY_INVOKE_TIMEOUT",
     "ADX_GATEWAY_TOKEN", "JIUWENSWARM_ADX_API_TOKEN",
-    "AGENT_GATEWAY_WEB_PLAINTEXT_HOST",  # A service override, not a shared workspace setting.
+    "AGENT_GATEWAY_WEB_PLAINTEXT_HOST",  # Remove retired overrides on upgrade.
     "AGENTOS_WORKSPACE_AFFINITY", "AGENTOS_NODE_IP", "AGENTOS_WORKSPACE_API_PORT",
     "AGENTOS_WORKSPACE_API_TLS", "AGENTOS_WORKSPACE_API_TLS_CA",
     "AGENTOS_WORKSPACE_API_TLS_CERT", "AGENTOS_WORKSPACE_API_TLS_KEY",
@@ -386,29 +385,6 @@ def business_environment(settings):
     retained = _business_values(installed)
     retained.update({key: value for key, value in values.items() if value})
     return retained
-
-
-def _web_listener_environment(settings):
-    """Keep the TLS bind addresses out of the shared .env so rollback retains WEB_HOST."""
-    options = settings.get("gateway", {})
-    host = options.get("web_host", "127.0.0.1")
-    if settings.get("profile") != "agentos":
-        return {"WEB_HOST": host}
-    key = "AGENT_GATEWAY_WEB_PLAINTEXT_HOST"
-    if not options.get("web_tls"):
-        return {"WEB_HOST": host, key: "off"}
-
-    # Never inherit a generated address from another node or earlier deploy.
-    override = (_business_values(_business_env_file(settings)).get(key) or "").strip()
-    if override.lower() == "off":
-        return {"WEB_HOST": "127.0.0.1", key: "off"}
-    try:
-        ip = ipaddress.IPv4Address(override or options.get("node_ip", ""))
-    except ValueError:
-        raise ValueError(f"{key} or ADX_NODE_IP must be a concrete IPv4 address, or set {key}=off") from None
-    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved:
-        raise ValueError(f"{key} requires a non-loopback unicast IPv4 address")
-    return {"WEB_HOST": "127.0.0.1", key: str(ip)}
 
 
 def _installed_gateway_template(python):
@@ -890,6 +866,10 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
         values = dotenv_values(environment, interpolate=False)
     if deployment_owned and settings.get("profile", "standalone") == "agentos":
         values = business_environment(settings)
+        if settings.get("gateway", {}).get("web_tls"):
+            proxy = (config.get("channels") or {}).get("web_proxy")
+            if isinstance(proxy, dict) and proxy.get("enabled"):
+                proxy["listen_host"] = "127.0.0.1"
     config["sandbox"] = migration.tool_image_source(config.get("sandbox") or {}, values)
     runtime = settings["runtime"]
     conch_enabled = conch_module_enabled()
@@ -1558,6 +1538,9 @@ def _gateway_cron_environment(settings, cron):
 def shell_gateway_variables(settings):
     retain_gateway_environment(settings)
     options = settings["gateway"]
+    # Only override the service bind address. Keep WEB_HOST in the shared .env for rollback.
+    web_tls = settings.get("profile") == "agentos" and options.get("web_tls")
+    web_host = "127.0.0.1" if web_tls else options.get("web_host", "127.0.0.1")
     # Keep the handler's ETCD_ENDPOINTS on the same rendered value as the YAML;
     # agentos_handler.sh reads this variable to decide whether to inject etcd TLS.
     gateway = gateway_template(settings).get("gateway") or {}
@@ -1566,7 +1549,7 @@ def shell_gateway_variables(settings):
     if isinstance(etcd_endpoints, list):
         etcd_endpoints = ",".join(str(item).strip() for item in etcd_endpoints if str(item).strip())
     values = {"HOME": str(effective_home(settings)), "RUNTIME_PROFILE": settings.get("profile", "standalone"), "JIUWENSWARM_INSTANCE_NAME": options.get("instance_name", ""), "GATEWAY_HOST": options["host"], "GATEWAY_PORT": options["port"],
-              **_web_listener_environment(settings), "WEB_PORT": options["web_port"],
+              "WEB_HOST": web_host, "WEB_PORT": options["web_port"],
               **_gateway_cron_environment(settings, cron),
               "WEB_STATIC_HOST": options.get("static_host", options["host"]), "WEB_STATIC_PORT": options["static_port"],
               "ETCD_ENDPOINTS": str(etcd_endpoints),

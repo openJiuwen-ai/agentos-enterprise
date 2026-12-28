@@ -82,7 +82,9 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # 请替换为本机 IP；单网�
 
 ## 第 5 步：验证
 
-各节点执行 `bash deploy/agentos.sh status`。含 worker 的集群中，所有节点的 `jiuwenswarm-gateway` 都应为 `running`。worker 和此时的备 master 使用 `ADX_NODE_IP` 作为默认 SSH 监听地址及第三方 WebProxy 监听和通告地址，HTTP/WebSocket 入口仍为 19000。VIP 切换后需在受影响的 master 上重新执行 `down`、`up`，先拉起新的入口节点，再验证各节点的任务归属。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
+各节点执行 `bash deploy/agentos.sh status`。含 worker 的集群中，所有节点的 `jiuwenswarm-gateway` 都应为 `running`。worker 和此时的备 master 默认在 `ADX_NODE_IP` 上监听 SSH。无证书时，第三方 WebProxy 也默认在该地址监听并通告。启用证书时，WebChannel（默认 19000）和 WebProxy 动态端口都只监听 `127.0.0.1`，请通过 Nginx 验证 HTTPS/WSS 和第三方页面跳转。
+
+VIP 切换后需在受影响的 master 上重新执行 `down`、`up`，先拉起新的入口节点，再验证各节点的任务归属。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
 
 ## 拆除（逆序）
 
