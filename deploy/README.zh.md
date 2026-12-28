@@ -668,7 +668,7 @@ whl 包来源：`install` 时从 agentos 根目录匹配 `a2x_registry-*-py3-non
 
 | 变量 | 说明 |
 | --- | --- |
-| `SKILLSCAN_HOST` / `SKILLSCAN_PORT` | 监听地址/端口，默认 `127.0.0.1:8000`；需要对外时在 env 中显式改 host。该 REST 服务无内置认证（`SCANNER_AGENTOS_AUTH_TOKEN` 服务端不校验），绑定非回环地址时 `up` 会打印警告，须用防火墙按来源限制或加带认证的反向代理 |
+| `SKILLSCAN_HOST` / `SKILLSCAN_PORT` | 监听地址/端口，默认 `127.0.0.1:8310`；需要对外时在 env 中显式改 host。该 REST 服务无内置认证（`SCANNER_AGENTOS_AUTH_TOKEN` 服务端不校验），绑定非回环地址时 `up` 会打印警告，须用防火墙按来源限制或加带认证的反向代理 |
 | `SKILLSCAN_SRC` | 可选；指向包含 `src/security_skill_scan` 的仓库根目录（开发/当前目录模式）；留空则使用已安装的 `openjiuwen-security` 包 |
 | `API_BASE` / `API_KEY` / `MODEL_NAME` | LLM 凭据；节点级配置，由管理员在 `skillscan.env` 直接填写 vLLM/SGLang/任意 OpenAI 兼容服务。`API_BASE` 须写到 OpenAI 兼容入口的 `/v1`（服务端在其后拼 `/chat/completions`）。注意：LLM 阶段调用失败只会降级为 `stage_warning`，扫描仍返回 `completed`/`none`，因此 `up` 会用一次 `max_tokens=1` 请求探测端点，失败即告警 |
 | `SKILLSCAN_RUN_DIR` / `SKILLSCAN_LOG_DIR` | PID/日志目录，默认 `/var/run/agentos`、`/var/log/agentos` |

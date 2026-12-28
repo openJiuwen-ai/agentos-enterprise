@@ -12,7 +12,7 @@
 #   SKILLSCAN_LLM_CONFIG  LLM 配置（默认 $SKILLSCAN_HOME/llm_config.yaml）
 #   SKILLSCAN_SRC         可选源码目录；为空时使用已安装的 security_skill_scan
 #   SKILLSCAN_PYTHON      可选 Python 解释器；默认源码 .venv 或 python$PYTHON_VERSION
-#   SKILLSCAN_HOST/PORT   监听地址（默认 127.0.0.1:8000；需要对外时在 env 中显式修改）
+#   SKILLSCAN_HOST/PORT   监听地址（默认 127.0.0.1:8310；需要对外时在 env 中显式修改）
 #
 # 依赖: deploy/requirements.txt 中的 openjiuwen-security==0.0.3b4
 #       或通过 SKILLSCAN_SRC 指向包含 src/security_skill_scan 的仓库根目录。
@@ -28,7 +28,7 @@ SKILLSCAN_LLM_CONFIG="${SKILLSCAN_LLM_CONFIG:-${SKILLSCAN_HOME}/llm_config.yaml}
 SKILLSCAN_SRC="${SKILLSCAN_SRC:-}"
 SKILLSCAN_PYTHON="${SKILLSCAN_PYTHON:-}"
 SKILLSCAN_HOST="${SKILLSCAN_HOST:-127.0.0.1}"
-SKILLSCAN_PORT="${SKILLSCAN_PORT:-8000}"
+SKILLSCAN_PORT="${SKILLSCAN_PORT:-8310}"
 SKILLSCAN_HEALTH_RETRIES="${SKILLSCAN_HEALTH_RETRIES:-15}"
 SKILLSCAN_STOP_WAIT_RETRIES="${SKILLSCAN_STOP_WAIT_RETRIES:-10}"
 
@@ -219,7 +219,7 @@ _skillscan_write_env_template() {
     umask 077
     cat > "${SKILLSCAN_ENV_FILE}" <<EOF
 # AgentOS skillscan runtime environment (mode 600).
-# 监听地址/端口；默认 127.0.0.1:8000，需要对外时显式修改这里。
+# 监听地址/端口；默认 127.0.0.1:8310，需要对外时显式修改这里。
 # 同机 Docker 容器（MindAgent-Manager 的 skillhub）需要访问时，填容器里
 # host.docker.internal 解析到的那个网关地址（compose 自建网络的网关，随项目/网段而变，
 # 通常是 172.x.0.1）；docker0 的 172.17.0.1 只在容器用默认 bridge 时才对。
