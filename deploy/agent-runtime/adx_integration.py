@@ -1149,11 +1149,19 @@ def prepare_environment(config_path, output, node_ip, python, config_dir, *, san
         public = certificate.read_text()
         if public not in contents:
             contents += "\n" + public
-        write_ca_bundle(ca, contents.encode())
     else:
         ca = Path(settings["ca_file"])
-        source = system_ca_file(exclude=ca)
-        write_ca_bundle(ca, source.read_bytes())
+        contents = system_ca_file(exclude=ca).read_text()
+    # Append the internal root CA: business sandboxes and platform processes
+    # share this bundle through SSL_CERT_FILE, so it must verify internal
+    # agentos HTTPS endpoints in addition to public CA chains. Plain-http
+    # deployments have no agentos CA material and skip the append.
+    agentos_ca, _, _ = _prepared_common_material()
+    if agentos_ca and Path(agentos_ca).is_file():
+        pem = Path(agentos_ca).read_text()
+        if pem not in contents:
+            contents += "\n" + pem
+    write_ca_bundle(ca, contents.encode())
     prepare_runtime_control_key(
         Path(values["ADX_PACKAGE_DIR"]), Path(config_dir), Path(settings["runtime"]["runtime_control"]["key_file"])
     )
