@@ -1,11 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """AgentOS uses deployment defaults rather than the personal wheel template."""
 import importlib.util
+import ipaddress
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("gateway_template_configure", ROOT / "deploy/agent-runtime/configure.py")
@@ -141,6 +145,153 @@ def test_auth_upgrade_honors_explicit_endpoint(deployment):
     Path(settings["business_env_file"]).write_text("AGENTOS_AUTH_SERVICE_URL=https://custom.example.test:8088\n")
     deploy.retain_gateway_environment(settings)
     assert deploy.effective_auth_service_url(settings) == "https://custom.example.test:8088"
+
+
+@pytest.fixture
+def gateway_cluster(deployment, monkeypatch, tmp_path):
+    settings, template = deployment
+    network = ipaddress.IPv4Network((0xC0000200, 24))
+    master, worker = str(network[1]), str(network[2])
+    settings["gateway"]["node_ip"] = worker
+    deploy.write_yaml(settings["cluster_config"], {"cluster": {
+        "master_nodes": [master], "cluster_nodes": [master, worker], "etcd_nodes": [master],
+    }})
+    extension = tmp_path / "agent_gateway/extensions/agentos"
+    extension.mkdir(parents=True)
+    (extension / "workspace_affinity.py").touch()
+    installed = tmp_path / "agent_gateway/resources/config.agentos.yaml"
+    installed.parent.mkdir()
+    installed.write_bytes(template.read_bytes())
+    monkeypatch.setattr(deploy, "_installed_gateway_template", lambda python: installed)
+    return settings, master, worker, extension
+
+
+@pytest.mark.parametrize("mixed_ha", [False, True])
+def test_gateway_cron_uses_local_ip_on_every_node(gateway_cluster, capsys, mixed_ha):
+    settings, master, worker, _ = gateway_cluster
+    nodes = [master, worker]
+    if mixed_ha:
+        standby = str(ipaddress.ip_address(worker) + 1)
+        nodes.append(standby)
+        deploy.write_yaml(settings["cluster_config"], {"cluster": {
+            "master_nodes": [master, standby], "cluster_nodes": nodes, "etcd_nodes": [master],
+        }})
+    for node in nodes:
+        settings["gateway"]["node_ip"] = node
+        deploy.shell_gateway_variables(settings)
+        shell = capsys.readouterr().out.splitlines()
+        assert "DEPLOY_VARS[AGENTOS_WORKSPACE_AFFINITY]=true" in shell
+        assert f"DEPLOY_VARS[AGENTOS_NODE_IP]={node}" in shell
+        assert "DEPLOY_VARS[AGENTOS_WORKSPACE_API_PORT]=18889" in shell
+        assert "DEPLOY_VARS[AGENTOS_WORKSPACE_API_TLS]=false" in shell
+
+
+@pytest.mark.parametrize("source", ["installed", "custom"])
+def test_gateway_cron_survives_dotenv_reload_and_rollback(gateway_cluster, source):
+    settings, master, worker, _ = gateway_cluster
+    deployed = deploy._gateway_cron_environment(settings, {"store_backend": "etcd"})
+    deployed.update({f"AGENTOS_WORKSPACE_API_TLS_{key}": f"/{key}" for key in ("CA", "CERT", "KEY")})
+    installed = deploy.data_directory(settings) / "config/.env"
+    stale = installed if source == "installed" else Path(settings["business_env_file"])
+    deploy.write_private(settings["token_file"], "fixture")
+    previous = dict.fromkeys(deployed, "stale")
+    previous.update(AGENTOS_WORKSPACE_AFFINITY="false", AGENTOS_NODE_IP=master, KEEP_SETTING="kept")
+    deploy.write_private(stale, "".join(f"{key}={value}\n" for key, value in previous.items()))
+    deploy.update_environment(installed, settings, service=True)
+    with patch.dict(os.environ, {key: str(value) for key, value in deployed.items()}, clear=True):
+        load_dotenv(installed, override=True)
+        assert os.environ["AGENTOS_NODE_IP"] == worker
+        assert os.environ["AGENTOS_WORKSPACE_AFFINITY"] == "true"
+        assert os.environ["KEEP_SETTING"] == "kept"
+    deploy.write_yaml(settings["cluster_config"], {"cluster": {
+        "master_nodes": [master, worker], "cluster_nodes": [master, worker], "etcd_nodes": [master],
+    }})
+    deploy.update_environment(installed, settings, service=True)
+    with patch.dict(os.environ, {}, clear=True):
+        load_dotenv(installed, override=True)
+        assert not deployed.keys() & os.environ.keys()
+
+
+@pytest.mark.parametrize(("backend", "variable"), [
+    ("afs", "AFS_WORKSPACE_API_LISTEN"), ("autofs-nfs", "WORKSPACE_API_LISTEN"),
+])
+def test_gateway_cron_uses_storage_listener_override(gateway_cluster, backend, variable, capsys):
+    settings, _, worker, _ = gateway_cluster
+    settings = deploy.deployment_context(settings, {
+        "ADX_NODE_IP": worker, "AGENTOS_STORAGE_BACKEND": backend, variable: "127.0.0.1:19889",
+    })
+    deploy.shell_gateway_variables(settings)
+    assert "DEPLOY_VARS[AGENTOS_WORKSPACE_API_PORT]=19889" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"AFS_CREATE_MODE": "fuse", "AFS_WORKSPACE_API_ENABLED": "no"},
+    {"AFS_WORKSPACE_API_LISTEN": "[::1]:18889"},
+    {"AFS_WORKSPACE_API_LISTEN": "127.0.0.1:0"},
+])
+def test_gateway_cron_requires_local_workspace_api(gateway_cluster, overrides):
+    settings, _, worker, _ = gateway_cluster
+    settings = deploy.deployment_context(settings, {
+        "ADX_NODE_IP": worker, "AGENTOS_STORAGE_BACKEND": "afs", **overrides,
+    })
+    with pytest.raises(ValueError, match="Workspace API"):
+        deploy.shell_gateway_variables(settings)
+
+
+def test_gateway_cron_reuses_workspace_mtls(gateway_cluster, capsys):
+    settings, _, worker, _ = gateway_cluster
+    package = Path(settings["cluster_config"]).parent
+    (package / "afs").mkdir()
+    (package / "afs/afs.conf").write_text('AFS_WORKSPACE_API_LISTEN="localhost:18891"\n')
+    settings = deploy.deployment_context(settings, {
+        "ADX_CONFIG_DIR": str(package), "ADX_NODE_IP": worker, "AGENTOS_STORAGE_BACKEND": "afs",
+        "ADX_TLS_MODE": "mtls", "ADX_TLS_CA": "/ca", "ADX_TLS_CERT": "/cert", "ADX_TLS_KEY": "/key",
+    })
+    deploy.shell_gateway_variables(settings)
+    shell = capsys.readouterr().out.splitlines()
+    assert "DEPLOY_VARS[AGENTOS_WORKSPACE_API_PORT]=18891" in shell
+    assert "DEPLOY_VARS[AGENTOS_WORKSPACE_API_TLS]=true" in shell
+    for name in ("CA", "CERT", "KEY"):
+        assert f"DEPLOY_VARS[AGENTOS_WORKSPACE_API_TLS_{name}]=/{name.lower()}" in shell
+    settings["workspace_api_tls"]["keyfile"] = ""
+    with pytest.raises(ValueError, match="TLS"):
+        deploy.shell_gateway_variables(settings)
+
+
+@pytest.mark.parametrize("topology", ["single", "standby", "legacy"])
+def test_single_active_gateway_does_not_filter_cron(gateway_cluster, capsys, topology):
+    settings, master, worker, extension = gateway_cluster
+    masters = [master, worker] if topology == "standby" else [worker]
+    (extension / "workspace_affinity.py").unlink()
+    cluster = {"master_nodes": masters, "cluster_nodes": masters, "etcd_nodes": [master]}
+    if topology == "legacy":
+        cluster = {"master_nodes": ["localhost"], "etcd_nodes": ["localhost"]}
+    deploy.write_yaml(settings["cluster_config"], {"cluster": cluster})
+    deploy.shell_gateway_variables(settings)
+    assert "AGENTOS_WORKSPACE_AFFINITY" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("problem", ["old", "handshake", "file", "enterprise", "wrong-ip", "missing", "missing-master"])
+def test_unsafe_gateway_cluster_rejected(gateway_cluster, monkeypatch, problem):
+    settings, master, worker, extension = gateway_cluster
+    if problem == "old":
+        (extension / "workspace_affinity.py").unlink()
+    elif problem == "handshake":
+        (extension / "workspace_handshake.py").touch()
+    elif problem == "file":
+        Path(settings["business_env_file"]).write_text("CRON_STORE_BACKEND=file\n")
+    elif problem == "enterprise":
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    elif problem == "wrong-ip":
+        settings["gateway"]["node_ip"] = settings["gateway"]["advertise_host"]
+    else:
+        cluster = {"master_nodes": [master], "etcd_nodes": [master]}
+        if problem == "missing-master":
+            standby = str(ipaddress.ip_address(worker) + 1)
+            cluster.update(master_nodes=[master, standby], cluster_nodes=[master, worker])
+        deploy.write_yaml(settings["cluster_config"], {"cluster": cluster})
+    with pytest.raises(ValueError, match="multi-Gateway"):
+        deploy.shell_gateway_variables(settings)
 
 
 def test_shared_template_overlays_gateway_without_losing_agentserver(deployment, tmp_path, monkeypatch):
@@ -291,6 +442,7 @@ def test_empty_etcd_addresses_fail_before_gateway_start(deployment, contents):
 ])
 def test_etcd_and_auth_endpoints_follow_strict_mode(deployment, security, scheme, capsys):
     settings, _ = deployment
+    settings["gateway"]["node_ip"] = "gateway.example.test"
     Path(settings["cluster_config"]).write_text(
         "cluster:\n  etcd_nodes: [gateway.example.test]\n"
         "  master_nodes: [gateway.example.test]\n" + (security or ""))

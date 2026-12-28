@@ -32,7 +32,7 @@ Bind the dedicated VIP to the master node's NIC (example):
 ip addr add 192.168.100.200/24 dev eth0
 ```
 
-Role determination: a node whose NIC holds the VIP is the ingress master — it starts Gateway / Registry; backup nodes listed in `master_nodes` but not holding the VIP skip those services (`status` showing `n/a` is normal standby).
+The master holding the VIP starts Gateway and Registry. Standby masters do not start Registry. In a master-only cluster they also skip Gateway (`n/a` is normal). In a cluster with workers, standby masters run a local Gateway just like workers to schedule jobs for their own workspaces.
 
 ## Step 3: Configure config.yaml
 
@@ -54,6 +54,16 @@ cluster:
 
 Address fields must use real, mutually reachable IPs; default AFS also requires a complete nonempty cluster_nodes list — never `127.0.0.1` or `0.0.0.0`.
 
+### Scheduled jobs in clusters with workers
+
+If `cluster_nodes` includes workers, use the same complete inventory, the same etcd cluster and a Gateway package that supports workspace-based scheduling without requiring chat tickets (agent-gateway #603) on every node. **Run one Gateway on every node that hosts workspaces.** The master-only HA example has one active Gateway and does not enable this filter.
+
+The startup scripts set `AGENTOS_WORKSPACE_AFFINITY=true` and the local `AGENTOS_NODE_IP` for each Gateway. These deployment variables are not inherited from `.env` or `.env.custom` and are independent of ADX's `AGENTOS_WORKSPACE_AFFINITY_ENABLED`. Jobs with no owner, a workspace that is not ready, or a failed lookup are not dispatched. The global `proactive.tick` job does not run automatically either.
+
+Enable the Workspace API and make it accessible via `127.0.0.1`. A nonempty `AFS_WORKSPACE_API_LISTEN` (AFS) or `WORKSPACE_API_LISTEN` (autofs-nfs) environment variable overrides the storage configuration file. The default is `127.0.0.1:18889`. Use consistent settings for installation and startup. AFS mTLS reuses the client certificates.
+
+For upgrades and rollbacks, stop all Gateways before updating and starting them together to avoid mixed scheduling policies. Schedule a job for a user whose workspace is on a worker. For the same run ID, verify zero dispatches on the master and one on that worker. Ownership filtering does not guarantee exactly-once execution during failures or migration.
+
 ## Step 4: Install and start node by node
 
 Run on **every node** (master first, then agents; add `--ip` on multi-NIC machines):
@@ -72,7 +82,7 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # replace with this machine's IP;
 
 ## Step 5: Verify
 
-Run `bash deploy/agentos.sh status` on each node. Expect `jiuwenswarm-gateway` to be `running` on the master holding the VIP and on each worker. On workers, SSH and third-party WebProxy listen on `ADX_NODE_IP` by default, and WebProxy advertises that address. HTTP/WebSocket ingress remains on port 19000. The separate management plane supplies the frontend; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
+Run `bash deploy/agentos.sh status` on each node. In clusters with workers, expect `jiuwenswarm-gateway` to be `running` on every node. On workers and standby masters in these clusters, SSH and third-party WebProxy listen on `ADX_NODE_IP` by default, and WebProxy advertises that address. HTTP/WebSocket ingress remains on port 19000. After moving the VIP, run `down` and `up` on the affected masters, bringing the new ingress master up first, and verify job placement again. The separate management plane supplies the frontend; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
 
 ## Teardown (reverse order)
 

@@ -460,6 +460,45 @@ swarm_prepare_service_environment
     assert "--proxy-target" not in web
 
 
+def test_cron_environment_is_gateway_only_and_cleared_on_rollback(tmp_path):
+    script = r'''
+set -euo pipefail
+SCRIPT_DIR=$PWD
+SWARM_PYTHON=$1
+source "$2"
+MODULES=(gateway web)
+declare -A DEPLOY_VARS=([HOME]="$PWD" [GATEWAY_HOST]=localhost [GATEWAY_PORT]=19001
+    [WEB_HOST]=localhost [WEB_PORT]=19000 [AGENTOS_WORKSPACE_AFFINITY]=true
+    [AGENTOS_NODE_IP]="$3" [AGENTOS_WORKSPACE_API_PORT]=18889 [AGENTOS_WORKSPACE_API_TLS]=true
+    [AGENTOS_WORKSPACE_API_TLS_CA]=/ca [AGENTOS_WORKSPACE_API_TLS_CERT]=/cert
+    [AGENTOS_WORKSPACE_API_TLS_KEY]=/key)
+gateway_service_name() { echo gateway; }
+web_service_name() { echo web; }
+gateway_has_systemd() { return 0; }
+exec_on_host() { :; }
+copy_to_host() { cp "$2" "$PWD/${phase}-${service}"; }
+swarm_export_gateway_tls_environment() { :; }
+phase=multi
+swarm_export_environment
+swarm_prepare_service_environment
+bash -c 'test "$AGENTOS_WORKSPACE_AFFINITY" = true && test "$AGENTOS_NODE_IP" = "$1"' _ "$3"
+phase=single
+unset 'DEPLOY_VARS[AGENTOS_WORKSPACE_AFFINITY]'
+swarm_export_environment
+swarm_prepare_service_environment
+test -z "${AGENTOS_WORKSPACE_API_TLS_KEY:-}${AGENTOS_WORKSPACE_AFFINITY:-}${AGENTOS_NODE_IP:-}"
+'''
+    result = subprocess.run(["bash", "-c", script, "_", sys.executable, HANDLER, TEST_IP],
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    gateway = (tmp_path / "multi-gateway").read_text()
+    assert 'Environment="AGENTOS_WORKSPACE_AFFINITY=true"' in gateway
+    assert f'Environment="AGENTOS_NODE_IP={TEST_IP}"' in gateway
+    assert 'Environment="AGENTOS_WORKSPACE_API_TLS_KEY=/key"' in gateway
+    for name in ("multi-web", "single-gateway", "single-web"):
+        assert "AGENTOS_WORKSPACE_" not in (tmp_path / name).read_text()
+
+
 def test_plaintext_deployment_writes_empty_gateway_tls_env(tmp_path: Path) -> None:
     home = tmp_path / "home"
     config = home / ".agentos" / "deploy" / "config.yaml"

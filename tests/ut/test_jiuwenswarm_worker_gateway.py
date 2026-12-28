@@ -13,6 +13,7 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 TEST_NETWORK = ipaddress.IPv4Network((0xC0000200, 24))
 MASTER = str(TEST_NETWORK[10])
 WORKER = str(TEST_NETWORK[11])
+STANDBY = str(TEST_NETWORK[12])
 VIP = str(TEST_NETWORK[100])
 
 
@@ -77,6 +78,30 @@ def test_master_up_still_requires_vip(run_hook, tmp_path, vip_rc):
     assert (tmp_path / "checked-vip").exists()
     assert (f"deploy:up:master:{MASTER}" in result.stdout) == (vip_rc == 0)
     assert ("gateway-ready" in result.stdout) == (vip_rc == 0)
+
+
+@pytest.mark.parametrize("with_worker", [False, True])
+def test_gateway_roles_follow_vip_switch(run_hook, tmp_path, with_worker):
+    nodes = [MASTER, STANDBY] + ([WORKER] if with_worker else [])
+    (tmp_path / "config.yaml").write_text(
+        f"cluster:\n  etcd_nodes: [{MASTER}]\n  master_nodes: [{MASTER}, {STANDBY}]\n"
+        f"  cluster_nodes: [{', '.join(nodes)}]\n  ingress_virtual_ip: {VIP}\n"
+    )
+    for active in (MASTER, STANDBY):
+        for node in nodes:
+            vip_rc = int(node != active)
+            result = run_hook("up", node, vip_rc)
+            assert result.returncode == 0, result.stderr
+            expected = "master" if node == active else "worker"
+            runs_gateway = with_worker or node == active
+            if runs_gateway:
+                assert f"configure:{expected}" in result.stdout
+                assert f"deploy:up:{expected}:{node}" in result.stdout
+            else:
+                assert "deploy:up" not in result.stdout
+            status = run_hook("status", node, vip_rc, state="failed")
+            assert status.returncode == int(runs_gateway), status.stderr
+            assert ("|failed|" if runs_gateway else "|n/a|") in status.stdout
 
 
 def test_invalid_topology_does_not_start_worker(run_hook, tmp_path):

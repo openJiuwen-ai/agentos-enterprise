@@ -188,7 +188,7 @@ cluster:
 | `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。`cluster_nodes` 中不在此列表的节点为 worker |
 | `ingress_virtual_ip` | 统一入口和 Registry 绑定地址。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
 
-持有 VIP 的 master 启动 Gateway 和 Registry，未持有 VIP 的备 master 继续待命。worker 不启动 Registry，但会启动本机 `jiuwenswarm-gateway`，`status` 显示其实际状态。worker 的 SSH 监听地址和第三方 WebProxy 的监听、通告地址默认使用 `ADX_NODE_IP`；WebChannel、Registry 和鉴权服务的地址配置不变。
+持有 VIP 的 master 启动 Gateway 和 Registry。纯主备集群的备 master 继续待命；含 worker 时，备 master 和 worker 均启动本机 `jiuwenswarm-gateway`，不启动 Registry，`status` 显示实际状态。这些本机 Gateway 的 SSH 监听地址和第三方 WebProxy 的监听、通告地址默认使用 `ADX_NODE_IP`；WebChannel、Registry 和鉴权服务的地址配置不变。详见[多机定时任务配置](../docs/zh/how-to/deploy-multi-node.md)。
 
 `config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`。修改节点角色后，使用 `agentos.sh restart` 重新生成 Gateway 配置和 systemd 启动条件，不能只重启 systemd 服务。
 

@@ -32,7 +32,7 @@ ADX 生命周期与工具执行无需分发 SSH 密钥。仅当所用业务组�
 ip addr add 192.168.100.200/24 dev eth0
 ```
 
-角色判定：本机网卡持有 VIP 即 ingress master——持有者启动 Gateway / Registry；`master_nodes` 内但不持 VIP 的备节点跳过这些服务（`status` 显示 `n/a` 属正常待命）。
+持有 VIP 的 master 启动 Gateway 和 Registry。备 master 不启动 Registry；没有 worker 时，备 master 也不启动 Gateway（`status` 显示 `n/a` 属正常待命）。有 worker 时，备 master 和 worker 一样启动本机 Gateway，负责本机工作空间的定时任务。
 
 ## 第 3 步：配置 config.yaml
 
@@ -54,6 +54,16 @@ cluster:
 
 地址字段必须是节点间可达的真实 IP，默认 AFS 还要求完整非空 cluster_nodes，不能填 `127.0.0.1` / `0.0.0.0`。
 
+### 含 worker 的集群如何调度定时任务
+
+当 `cluster_nodes` 中有非 master 节点时，所有节点必须使用同一份完整名单、同一组 etcd 和支持按工作空间调度且不要求聊天验票的 Gateway 包（agent-gateway #603）。**每个工作空间所在节点都必须运行一个 Gateway**。上面的纯主备示例只有一个活动 Gateway，不启用归属过滤。
+
+启动脚本为各 Gateway 设置 `AGENTOS_WORKSPACE_AFFINITY=true` 和本机 `AGENTOS_NODE_IP`。这些部署变量不从 `.env` 或 `.env.custom` 继承，与 ADX 的 `AGENTOS_WORKSPACE_AFFINITY_ENABLED` 无关。无用户归属、工作空间未就绪或归属查询失败时不派发；全局 `proactive.tick` 也不自动运行。
+
+Workspace API 必须开启且可通过 `127.0.0.1` 访问。监听地址取 `AFS_WORKSPACE_API_LISTEN`（AFS）或 `WORKSPACE_API_LISTEN`（autofs-nfs），非空环境变量优先于存储配置文件，默认 `127.0.0.1:18889`。安装和启动时请使用一致的配置。AFS mTLS 模式复用客户端证书。
+
+升级和回退时先协调停止所有 Gateway，再统一更新并启动，避免新旧调度策略并存。验证时在 worker 所属用户下创建一条定时任务，按同一轮请求 ID 核对 master 派发 0 次、worker 派发 1 次。归属过滤不保证故障或迁移时严格只执行一次。
+
 ## 第 4 步：逐节点安装与启动
 
 在**每个节点**上执行（建议先 master 后 agent；多网卡加 `--ip`）：
@@ -72,7 +82,7 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # 请替换为本机 IP；单网�
 
 ## 第 5 步：验证
 
-各节点执行 `bash deploy/agentos.sh status`。持有 VIP 的 master 和每台 worker 上的 `jiuwenswarm-gateway` 应为 `running`。worker 的 SSH 监听地址及第三方 WebProxy 监听和通告地址默认使用 `ADX_NODE_IP`，HTTP/WebSocket 入口仍为 19000。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
+各节点执行 `bash deploy/agentos.sh status`。含 worker 的集群中，所有节点的 `jiuwenswarm-gateway` 都应为 `running`。worker 和此时的备 master 使用 `ADX_NODE_IP` 作为默认 SSH 监听地址及第三方 WebProxy 监听和通告地址，HTTP/WebSocket 入口仍为 19000。VIP 切换后需在受影响的 master 上重新执行 `down`、`up`，先拉起新的入口节点，再验证各节点的任务归属。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
 
 ## 拆除（逆序）
 
