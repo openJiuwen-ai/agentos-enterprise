@@ -1960,17 +1960,266 @@ class AfsDeployHelpersTest(unittest.TestCase):
             self.assertFalse((root / "agentos-afs.logrotate").exists(),
                              "回落时不应留下 logrotate 配置")
 
-    def test_uninstall_keeps_logs_but_drops_logrotate(self):
-        """uninstall 保留日志（排查证据），只删轮转配置；clean 才清目录。"""
+    def test_uninstall_and_clean_keep_logs_but_drop_logrotate(self):
+        """uninstall/clean 都保留日志（排查证据）；uninstall 只删轮转配置。"""
         uninstall_body = self._fn_body("afs_do_uninstall")
         self.assertIn('rm -f "${_AFS_LOGROTATE_CONF}"', uninstall_body)
         self.assertNotIn('rm -rf "${AFS_LOG_DIR}"', uninstall_body,
                          "uninstall 不应删除历史日志")
         clean_body = self._fn_body("afs_do_clean")
-        self.assertIn('rm -rf "${AFS_LOG_DIR}"', clean_body,
-                      "clean 语义是回到干净初态，日志目录也要清")
-        # 空值保护：AFS_LOG_DIR 为空（journald）时不能把 "" 交给 rm -rf
-        self.assertIn('[ -n "${AFS_LOG_DIR}" ]', clean_body)
+        self.assertNotIn('rm -rf "${AFS_LOG_DIR}"', clean_body,
+                         "clean 不应删除历史日志")
+
+    def test_clean_purges_workspace_data_contents_and_keeps_root(self):
+        """clean 必须清空 ownerfs 物理 workspace 数据，但保留数据根目录本身。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            (workspace / "alice" / "repo").mkdir(parents=True)
+            (workspace / "alice" / "repo" / "file.txt").write_text("x", encoding="utf-8")
+            (workspace / ".ownerfs-trash").mkdir()
+            (workspace / ".ownerfs-trash" / "old").write_text("y", encoding="utf-8")
+            data = root / "afs-data"
+            data.mkdir()
+            (data / "state").write_text("z", encoding="utf-8")
+            tls = root / "tls"
+            tls.mkdir()
+            (tls / "cert").write_text("c", encoding="utf-8")
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "a.log").write_text("l", encoding="utf-8")
+            token = root / "token"
+            token.write_text("t", encoding="utf-8")
+            egress = root / "users"
+            (egress / ".pub").mkdir(parents=True)
+            (egress / ".quarantine").mkdir()
+            os.symlink("/run/afs/imports/node-x/users/e2e-ws", egress / "e2e-ws")
+            result = self._run(
+                "afs_do_uninstall() { :; }\n"
+                "_afs_clean_ready() { return 0; }\n"
+                f'AFS_DATA_ROOT="{_posix(data)}"\n'
+                f'AFS_OWNERFS_DATA_DIR="{_posix(workspace)}"\n'
+                f'AFS_EGRESS_ROOT="{_posix(egress)}"\n'
+                f'AFS_ROOT="{_posix(root)}"\n'
+                f'AFS_LOG_DIR="{_posix(logs)}"\n'
+                f'AFS_WORKSPACE_TOKEN_FILE="{_posix(token)}"\n'
+                "AFS_FORCE=yes\n"
+                "afs_do_clean\n",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(workspace.is_dir(), "workspace 数据根目录本身应保留")
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertTrue(egress.is_dir(), "egress 根目录本身应保留")
+            self.assertEqual(list(egress.iterdir()), [],
+                             "egress 底层残留（symlink/.pub/.quarantine）应被清空")
+            self.assertFalse(data.exists())
+            self.assertFalse(tls.exists())
+            self.assertTrue((logs / "a.log").is_file(), "clean 应保留日志")
+            self.assertFalse(token.exists())
+
+    def test_clean_guards_empty_and_root_destructive_paths(self):
+        """空值/根路径配置下 clean 不应调用 rm（避免误删空路径或 /）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "rm.log"
+            for value, expected_rc in (("", 0), ("/", 1)):
+                with self.subTest(value=value):
+                    result = self._run(
+                        f'rm() {{ echo "RM:$*" >> "{_posix(log)}"; }}\n'
+                        "afs_do_uninstall() { :; }\n"
+                        "_afs_should_use_systemd() { return 1; }\n"
+                        "pgrep() { return 1; }\n"
+                        "findmnt() { :; }\n"
+                        "AFS_FORCE=yes\n"
+                        f'AFS_DATA_ROOT="{value}"\n'
+                        f'AFS_ROOT="{value}"\n'
+                        f'AFS_WORKSPACE_TOKEN_FILE="{value}"\n'
+                        f'AFS_OWNERFS_DATA_DIR="{value}"\n'
+                        f'AFS_EGRESS_ROOT="{value}"\n'
+                        "afs_do_clean\n",
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stderr)
+                    self.assertFalse(
+                        log.exists(),
+                        f"危险路径 {value!r} 不应触发 rm: {log.read_text(encoding='utf-8') if log.exists() else ''}",
+                    )
+
+    def test_clean_refuses_when_service_or_mount_still_active(self):
+        """down 未能停稳（服务/进程/ownerfs 挂载仍在）时必须拒绝删除数据。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            (workspace / "repo").mkdir(parents=True)
+            (workspace / "repo" / "file.txt").write_text("keep", encoding="utf-8")
+            common = (
+                "afs_do_uninstall() { :; }\n"
+                "AFS_FORCE=yes\n"
+                "_afs_should_use_systemd() { return 0; }\n"
+                f'AFS_OWNERFS_DATA_DIR="{_posix(workspace)}"\n'
+                f'AFS_OWNERFS_MOUNT="{_posix(Path(tmp) / "ownerfs")}"\n'
+                f'AFS_EGRESS_ROOT="{_posix(Path(tmp) / "egress")}"\n'
+                f'AFS_DATA_ROOT="{_posix(Path(tmp) / "afs-data")}"\n'
+                f'AFS_ROOT="{_posix(Path(tmp) / "afs-root")}"\n'
+                f'AFS_WORKSPACE_TOKEN_FILE="{_posix(Path(tmp) / "token")}"\n'
+            )
+            # 1) systemd 仍 active
+            result = self._run(
+                common
+                + "systemctl() { case \"$*\" in *is-active*agentos-afs-node*) return 0;; *) return 1;; esac; }\n"
+                + "pgrep() { return 1; }\n"
+                + "findmnt() { :; }\n"
+                + "afs_do_clean\n"
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("still active; refusing to clean data", result.stderr)
+            self.assertTrue((workspace / "repo" / "file.txt").is_file(), "阻塞时不应删除 workspace 数据")
+
+            # 2) systemd unit 已删但进程仍存活
+            result = self._run(
+                common
+                + "systemctl() { return 1; }\n"
+                + "pgrep() { return 0; }\n"
+                + "findmnt() { :; }\n"
+                + "afs_do_clean\n"
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("still running; refusing to clean data", result.stderr)
+            self.assertTrue((workspace / "repo" / "file.txt").is_file(), "阻塞时不应删除 workspace 数据")
+
+            # 3) ownerfs/data 根下仍有挂载
+            result = self._run(
+                common
+                + "systemctl() { return 1; }\n"
+                + "pgrep() { return 1; }\n"
+                + f"findmnt() {{ echo {_posix(Path(tmp) / 'ownerfs')}; }}\n"
+                + "afs_do_clean\n"
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AFS mount still present at", result.stderr)
+            self.assertTrue((workspace / "repo" / "file.txt").is_file(), "阻塞时不应删除 workspace 数据")
+
+    def test_down_does_not_delete_egress_contents(self):
+        """down/uninstall 只停组件，不得删除 egress 根下任何内容。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            egress = Path(tmp) / "users"
+            egress.mkdir()
+            (egress / "alice").write_text("real-data", encoding="utf-8")
+            os.symlink("/real/workspace", egress / "bob")
+            result = self._run_strict(
+                "_afs_should_skip() { return 1; }\n"
+                "_afs_should_use_systemd() { return 0; }\n"
+                "systemctl() { :; }\n"
+                "sleep() { :; }\n"
+                "pgrep() { return 1; }\n"
+                "_afs_unmount_imports() { :; }\n"
+                "_afs_unmount_egress_tmpfs() { :; }\n"
+                "_afs_unmount_ownerfs() { :; }\n"
+                "_afs_withdraw_nfs_export() { :; }\n"
+                f'AFS_EGRESS_ROOT="{_posix(egress)}"\n'
+                "afs_do_down\n"
+                "echo DOWN_OK\n",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DOWN_OK", result.stdout)
+            self.assertTrue((egress / "alice").is_file(),
+                            "down 不得删除 egress 下的普通文件")
+            self.assertTrue(os.path.islink(egress / "bob"),
+                            "down 不得删除 egress 下的有效 symlink")
+
+    def test_down_continues_when_findmnt_missing(self):
+        """findmnt 缺失时 down 仍须完成停服、ownerfs 卸载与导出回收。"""
+        result = self._run_strict(
+            "_afs_should_skip() { return 1; }\n"
+            "_afs_should_use_systemd() { return 1; }\n"
+            "_afs_unmount_imports() { :; }\n"
+            "_afs_unmount_ownerfs() { echo OWNERFS_UNMOUNT; }\n"
+            "_afs_withdraw_nfs_export() { echo WITHDRAW_EXPORT; }\n"
+            "PATH=/nonexistent\n"
+            "afs_do_down\n"
+            "echo DOWN_OK\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("findmnt not available; skipping egress tmpfs unmount", result.stderr)
+        self.assertIn("OWNERFS_UNMOUNT", result.stdout)
+        self.assertIn("WITHDRAW_EXPORT", result.stdout)
+        self.assertIn("DOWN_OK", result.stdout)
+
+    def test_purge_egress_skips_when_mounted(self):
+        """egress 仍有挂载（如另一后端 autofs 现役 workspace）时不得删其内容。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            egress = Path(tmp) / "users"
+            egress.mkdir()
+            os.symlink("/real/workspace", egress / "alice")
+            result = self._run(
+                f'AFS_EGRESS_ROOT="{_posix(egress)}"\n'
+                'findmnt() { printf "%s\\n" "${AFS_EGRESS_ROOT}"; }\n'
+                "_afs_purge_egress_residue\n",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.path.islink(egress / "alice"),
+                            "存在挂载时不得清理 egress 内容")
+
+    def test_purge_egress_fails_closed_when_mount_probe_unavailable_or_fails(self):
+        """findmnt 缺失或执行失败时不得 fail-open 删除 egress 内容。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            egress = Path(tmp) / "users"
+            egress.mkdir()
+            (egress / "alice").write_text("real-data", encoding="utf-8")
+
+            result = self._run(
+                f'AFS_EGRESS_ROOT="{_posix(egress)}"\n'
+                "findmnt() { return 1; }\n"
+                "_afs_purge_egress_residue\n",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("findmnt failed", result.stderr)
+            self.assertTrue((egress / "alice").is_file(),
+                            "findmnt 失败时不得删除 egress 内容")
+
+            result = self._run(
+                f'AFS_EGRESS_ROOT="{_posix(egress)}"\n'
+                "PATH=/nonexistent\n"
+                "_afs_purge_egress_residue\n",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("findmnt not available", result.stderr)
+            self.assertTrue((egress / "alice").is_file(),
+                            "findmnt 缺失时不得删除 egress 内容")
+
+    def test_clean_refuses_when_mount_probe_fails_or_pgrep_missing(self):
+        """clean 门禁在 findmnt 执行失败或 pgrep 缺失时必须拒绝删除。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            (workspace / "repo").mkdir(parents=True)
+            (workspace / "repo" / "file.txt").write_text("keep", encoding="utf-8")
+            common = (
+                "afs_do_uninstall() { :; }\n"
+                "AFS_FORCE=yes\n"
+                "_afs_should_use_systemd() { return 1; }\n"
+                f'AFS_OWNERFS_DATA_DIR="{_posix(workspace)}"\n'
+                f'AFS_OWNERFS_MOUNT="{_posix(Path(tmp) / "ownerfs")}"\n'
+                f'AFS_EGRESS_ROOT="{_posix(Path(tmp) / "egress")}"\n'
+                f'AFS_DATA_ROOT="{_posix(Path(tmp) / "afs-data")}"\n'
+                f'AFS_ROOT="{_posix(Path(tmp) / "afs-root")}"\n'
+                f'AFS_WORKSPACE_TOKEN_FILE="{_posix(Path(tmp) / "token")}"\n'
+            )
+            result = self._run(
+                common
+                + "pgrep() { return 1; }\n"
+                + "findmnt() { return 1; }\n"
+                + "afs_do_clean\n"
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("findmnt failed; cannot verify AFS mounts", result.stderr)
+            self.assertTrue((workspace / "repo" / "file.txt").is_file(),
+                            "findmnt 失败时不应删除 workspace 数据")
+
+            result = self._run(
+                common
+                + "PATH=/nonexistent\n"
+                + "_afs_clean_ready\n"
+                + "echo READY_RC=$?\n",
+            )
+            self.assertIn("pgrep not available; cannot verify AFS processes", result.stderr)
+            self.assertIn("READY_RC=1", result.stdout)
 
     # ===== AFS 内部 NFS 导出 =====
     def _make_tree(self, root: Path):
@@ -2454,6 +2703,11 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 call_at, stop_at,
                 f"{call} 必须在 systemctl stop 之前调用（否则 FUSE 卸载 EBUSY）",
             )
+        purge_at = body.find("_afs_purge_egress_residue")
+        self.assertEqual(
+            purge_at, -1,
+            "down 不得清理 egress 内容；残留清理由显式 clean 执行",
+        )
 
     def test_down_always_has_ownerfs_unmount_fallback(self):
         """停服务后必须兜底清 ownerfs FUSE 残留，而不是只 warning。

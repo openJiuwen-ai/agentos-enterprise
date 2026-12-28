@@ -7,11 +7,17 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / 'deploy/agentos.sh').read_text()
+WS_SOURCE = (ROOT / 'deploy/workspace-storage/deploy.sh').read_text()
 
 
 def function(name):
     start = SOURCE.index(name + '() {')
     return SOURCE[start:SOURCE.index('\n}', start) + 2]
+
+
+def ws_function(name):
+    start = WS_SOURCE.index(name + '() {')
+    return WS_SOURCE[start:WS_SOURCE.index('\n}', start) + 2]
 
 
 @pytest.mark.parametrize('hook', ['up', 'install', 'down', 'uninstall'])
@@ -44,6 +50,202 @@ _print_summary {hook}
     else:
         assert 'SECOND_OK' not in result.stdout
         assert 'AFTER_HOOKS' not in result.stdout
+
+
+def test_uninstall_summary_reports_data_cleanup_failure():
+    script = '''set -euo pipefail
+HOOK_FAILED_MODULES=()
+CLEANUP_FAILED=1
+success() { echo "SUCCESS:$*"; }
+error() { echo "ERROR:$*"; exit 1; }
+''' + function('_print_summary') + '\n_print_summary uninstall\n'
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'Full uninstall FAILED (modules: data-cleanup)' in result.stdout
+
+
+def test_uninstall_clean_stops_and_purges_etcd_redis_and_storage(tmp_path):
+    calls = tmp_path / 'calls.log'
+    etcd_sh = tmp_path / 'etcd.sh'
+    etcd_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "etcd $*" >> "${LOG_FILE}"\n',
+        encoding='utf-8',
+    )
+    redis_sh = tmp_path / 'redis.sh'
+    redis_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "redis $*" >> "${LOG_FILE}"\n',
+        encoding='utf-8',
+    )
+    afs_dir = tmp_path / 'afs'
+    afs_dir.mkdir()
+    afs_sh = afs_dir / 'afs_deploy.sh'
+    afs_sh.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "afs $* force=${AFS_FORCE:-}" >> "${LOG_FILE}"\n',
+        encoding='utf-8',
+    )
+    script = f'''set -euo pipefail
+SCRIPT_DIR={tmp_path}
+ETCD_SH={etcd_sh}
+REDIS_SH={redis_sh}
+AGENTOS_STORAGE_BACKEND=afs
+LOG_FILE={calls}
+export LOG_FILE
+warning() {{ echo "WARN:$*" >&2; }}
+systemctl() {{ return 1; }}
+pgrep() {{ return 1; }}
+''' + function('_cleanup_target_running') + '\n' + function('_uninstall_clean_data') + '\n_uninstall_clean_data\n'
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert calls.read_text(encoding='utf-8').splitlines() == [
+        'etcd down',
+        'etcd clean --yes',
+        'redis down',
+        'redis clean --yes',
+        'afs clean force=yes',
+    ]
+
+
+def test_uninstall_clean_uses_workspace_storage_clean_for_autofs_nfs(tmp_path):
+    calls = tmp_path / 'calls.log'
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    for name in ('etcd.sh', 'redis.sh'):
+        (scripts / name).write_text(
+            '#!/usr/bin/env bash\n'
+            f'echo "{name} $*" >> "${{LOG_FILE}}"\n',
+            encoding='utf-8',
+        )
+    ws_dir = scripts / 'workspace-storage'
+    ws_dir.mkdir()
+    (ws_dir / 'deploy.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "workspace-storage $*" >> "${LOG_FILE}"\n',
+        encoding='utf-8',
+    )
+    script = f'''set -euo pipefail
+SCRIPT_DIR={scripts}
+ETCD_SH={scripts / 'etcd.sh'}
+REDIS_SH={scripts / 'redis.sh'}
+AGENTOS_STORAGE_BACKEND=autofs-nfs
+LOG_FILE={calls}
+export LOG_FILE
+warning() {{ echo "WARN:$*" >&2; }}
+systemctl() {{ return 1; }}
+pgrep() {{ return 1; }}
+''' + function('_cleanup_target_running') + '\n' + function('_uninstall_clean_data') + '\n_uninstall_clean_data\n'
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert 'workspace-storage clean --yes' in calls.read_text(encoding='utf-8').splitlines()
+    assert not any('afs ' in line for line in calls.read_text(encoding='utf-8').splitlines())
+
+
+def test_uninstall_clean_option_and_noninteractive_guard():
+    parse_body = function('parse_args')
+    assert '--clean)' in parse_body and 'UNINSTALL_CLEAN=1' in parse_body
+    assert '-y|--yes)' in parse_body and 'UNINSTALL_ASSUME_YES=1' in parse_body
+    assert 'UNINSTALL_CLEAN' in function('deploy_uninstall')
+    assert "--clean is only supported by 'uninstall'" in SOURCE
+    assert "--yes requires 'uninstall --clean'" in SOURCE
+
+
+def test_uninstall_clean_noninteractive_guard_rejects_before_any_change():
+    """非交互未带 --yes 时守卫必须真实执行：退出码非零且不触发 uninstall hooks。"""
+    script = '''set -euo pipefail
+UNINSTALL_CLEAN=1
+UNINSTALL_ASSUME_YES=0
+AGENTOS_STORAGE_BACKEND=afs
+warning() { echo "WARN:$*" >&2; }
+info() { echo "INFO:$*"; }
+error() { echo "ERROR:$*" >&2; exit 1; }
+run_hooks() { echo "HOOK:$*"; }
+''' + function('deploy_uninstall') + '\ndeploy_uninstall\n'
+    result = subprocess.run(
+        ['bash', '-c', script],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert 'requires confirmation' in result.stderr
+    assert 'HOOK:' not in result.stdout
+
+
+def test_uninstall_clean_refuses_when_process_alive_after_unit_removed(tmp_path):
+    """down 删除 unit 后 is-active 不可靠，仍存活的进程必须阻止数据删除。"""
+    calls = tmp_path / 'calls.log'
+    etcd_sh = tmp_path / 'etcd.sh'
+    etcd_sh.write_text('#!/usr/bin/env bash\necho "etcd $*" >> "${LOG_FILE}"\n', encoding='utf-8')
+    redis_sh = tmp_path / 'redis.sh'
+    redis_sh.write_text('#!/usr/bin/env bash\necho "redis $*" >> "${LOG_FILE}"\n', encoding='utf-8')
+    afs_dir = tmp_path / 'afs'
+    afs_dir.mkdir()
+    (afs_dir / 'afs_deploy.sh').write_text(
+        '#!/usr/bin/env bash\necho "afs $* force=${AFS_FORCE:-}" >> "${LOG_FILE}"\n', encoding='utf-8'
+    )
+    script = f'''set -euo pipefail
+SCRIPT_DIR={tmp_path}
+ETCD_SH={etcd_sh}
+REDIS_SH={redis_sh}
+AGENTOS_STORAGE_BACKEND=afs
+LOG_FILE={calls}
+export LOG_FILE
+warning() {{ echo "WARN:$*" >&2; }}
+systemctl() {{ return 1; }}
+pgrep() {{ return 0; }}
+''' + function('_cleanup_target_running') + '\n' + function('_uninstall_clean_data') + '\n_uninstall_clean_data\n'
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode != 0
+    lines = calls.read_text(encoding='utf-8').splitlines()
+    assert 'etcd down' in lines and 'etcd clean --yes' not in lines
+    assert 'redis down' in lines and 'redis clean --yes' not in lines
+    assert 'agentos-etcd is still active; refusing to delete etcd data' in result.stderr
+    assert 'agentos-redis is still active; refusing to delete redis data' in result.stderr
+
+
+def test_workspace_clean_skips_when_disabled_and_requires_confirmation(tmp_path):
+    root = tmp_path / 'users'
+    workspace = root / 'alice'
+    workspace.mkdir(parents=True)
+    (workspace / 'file.txt').write_text('data', encoding='utf-8')
+    cache = tmp_path / 'cache'
+
+    def run(clean_setup: str, stdin_text: str | None = None):
+        script = f'''set -euo pipefail
+WORKSPACE_STORAGE_ROOT={root}
+WORKSPACE_CACHE_FILE={cache}
+WORKSPACE_STORAGE_FORCE=
+info() {{ echo "INFO:$*"; }}
+warning() {{ echo "WARN:$*"; }}
+success() {{ echo "SUCCESS:$*"; }}
+deploy_ws_uninstall() {{ echo "UNINSTALL"; }}
+{clean_setup}
+''' + ws_function('deploy_ws_clean') + '\ndeploy_ws_clean\n'
+        return subprocess.run(
+            ['bash', '-c', script],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+        )
+
+    result = run('_ws_should_skip() { return 0; }\nASSUME_YES=0')
+    assert result.returncode == 0, result.stderr
+    assert 'UNINSTALL' not in result.stdout
+    assert (workspace / 'file.txt').is_file(), "disabled 时 clean 不应删除数据"
+
+    result = run('_ws_should_skip() { return 1; }\nASSUME_YES=0', stdin_text='no\n')
+    assert result.returncode == 0, result.stderr
+    assert 'UNINSTALL' not in result.stdout
+    assert 'Clean aborted' in result.stdout
+    assert (workspace / 'file.txt').is_file(), "未确认时 clean 不应删除数据"
+
+    result = run('_ws_should_skip() { return 1; }\nASSUME_YES=1')
+    assert result.returncode == 0, result.stderr
+    assert 'UNINSTALL' in result.stdout
+    assert root.is_dir() and list(root.iterdir()) == []
+    assert '--yes' in WS_SOURCE and 'WORKSPACE_STORAGE_FORCE' in WS_SOURCE
 
 
 def test_certificate_consumers_include_registry_and_gateway_instances():
