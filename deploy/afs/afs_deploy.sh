@@ -15,7 +15,7 @@ set -E
 #   ./afs_deploy.sh restart
 #   ./afs_deploy.sh uninstall
 #   ./afs_deploy.sh status
-#   ./afs_deploy.sh clean            # 彻底清数据/证书（交互确认）
+#   ./afs_deploy.sh clean            # 彻底清数据/证书/workspace 数据（交互确认）
 #   ./afs_deploy.sh user-init <owner> [--home <dir>] [--print-data-dir]  # create-user 工作区供给钩子
 #   ./afs_deploy.sh user-exists <owner>                # create-user 存在性探测（exit 0=存在/1=不存在）
 #   ./afs_deploy.sh user-delete <owner>                # create-user --force 钩子（API 删除）
@@ -1613,8 +1613,14 @@ _afs_unmount_imports() {
     return 0
 }
 
+# down 路径的 best-effort 卸载：findmnt 缺失时跳过并返回 0，避免中断 down 后续收尾；
+# clean 的挂载门禁由 _afs_clean_ready 单独 fail-closed 校验。
 _afs_unmount_egress_tmpfs() {
     local _t=0 _top
+    if ! command -v findmnt >/dev/null 2>&1; then
+        warning "findmnt not available; skipping egress tmpfs unmount at ${AFS_EGRESS_ROOT:-<unset>}"
+        return 0
+    fi
     while [ "${_t}" -lt 5 ]; do
         _top="$(findmnt -rno FSTYPE --target "${AFS_EGRESS_ROOT}" 2>/dev/null | tail -1 || true)"
         case "${_top}" in
@@ -1626,6 +1632,34 @@ _afs_unmount_egress_tmpfs() {
         sleep 1
     done
     return 0
+}
+
+# 仅由 clean 调用：egress 根（以及其下）完全无挂载时清空底层目录内容。
+# down / 普通 uninstall 不得调用，避免停服或保留数据的卸载路径删除用户目录。
+# 无法确认挂载状态（findmnt 缺失或执行失败）时必须 fail-closed，返回非零且不删除。
+_afs_purge_egress_residue() {
+    local _root="${AFS_EGRESS_ROOT:-}" _mounted=no _m _mounts
+    [ -n "${_root}" ] && [ "${_root}" != "/" ] && [ -d "${_root}" ] || return 0
+    if ! command -v findmnt >/dev/null 2>&1; then
+        warning "findmnt not available; cannot verify egress mounts at ${_root}; skipping egress purge"
+        return 1
+    fi
+    if ! _mounts="$(findmnt -rno TARGET 2>/dev/null)"; then
+        warning "findmnt failed; cannot verify egress mounts at ${_root}; skipping egress purge"
+        return 1
+    fi
+    _root="${_root%/}"
+    while IFS= read -r _m; do
+        [ -n "${_m}" ] || continue
+        case "${_m}" in
+            "${_root}"|"${_root}"/*) _mounted=yes; break ;;
+        esac
+    done <<< "${_mounts}"
+    if [ "${_mounted}" = "yes" ]; then
+        info "egress ${AFS_EGRESS_ROOT} still has active mount(s); skipping residue purge"
+        return 0
+    fi
+    find "${AFS_EGRESS_ROOT}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 }
 
 # 只在 AFS 自己的挂载点动作，不碰宿主机其他 FUSE。
@@ -1669,6 +1703,7 @@ afs_do_down() {
     fi
     _afs_unmount_ownerfs
     _afs_withdraw_nfs_export
+    # down / 普通 uninstall 只停组件，不删除 egress 根内容；残留清理由显式 clean 执行。
     success "AFS services stopped"
 }
 
@@ -1739,22 +1774,92 @@ afs_do_uninstall() {
     success "AFS uninstall completed (data/tls/bin preserved; 'clean' purges)"
 }
 
-# ===== clean（彻底清理，交互确认）=====
+# clean 前置门禁：确认 AFS 服务/进程已停，且 ownerfs 挂载点与数据根下无残留挂载。
+# 返回 0=可清理，1=存在阻塞（调用方应拒绝删数据）。
+_afs_clean_ready() {
+    local _blocked=0 _svc _root _m _mounts
+    if ! command -v pgrep >/dev/null 2>&1; then
+        warning "pgrep not available; cannot verify AFS processes, refusing to clean data"
+        return 1
+    fi
+    if _afs_should_use_systemd; then
+        for _svc in agentos-afs-quota-watchdog.service agentos-afs-node.service agentos-afs-meta.service; do
+            if systemctl is-active --quiet "${_svc}" 2>/dev/null; then
+                warning "AFS service ${_svc} is still active; refusing to clean data"
+                _blocked=1
+            fi
+        done
+    fi
+    if pgrep -x afs-node >/dev/null 2>&1 || pgrep -x afs-meta >/dev/null 2>&1; then
+        warning "AFS processes (afs-node/afs-meta) are still running; refusing to clean data"
+        _blocked=1
+    fi
+    if [ -n "${AFS_ROOT:-}" ] && pgrep -f -- "${AFS_ROOT}/bin/quota_watchdog.py" >/dev/null 2>&1; then
+        warning "AFS quota watchdog is still running; refusing to clean data"
+        _blocked=1
+    fi
+    if ! command -v findmnt >/dev/null 2>&1; then
+        warning "findmnt not available; cannot verify AFS mounts, refusing to clean data"
+        return 1
+    fi
+    if ! _mounts="$(findmnt -rno TARGET 2>/dev/null)"; then
+        warning "findmnt failed; cannot verify AFS mounts, refusing to clean data"
+        return 1
+    fi
+    for _root in "${AFS_OWNERFS_MOUNT:-}" "${AFS_OWNERFS_DATA_DIR:-}"; do
+        [ -n "${_root}" ] || continue
+        if [ "${_root}" = "/" ]; then
+            warning "unsafe path '/' for AFS mount check; refusing to clean data"
+            _blocked=1
+            continue
+        fi
+        _root="${_root%/}"
+        while IFS= read -r _m; do
+            [ -n "${_m}" ] || continue
+            case "${_m}" in
+                "${_root}"|"${_root}"/*)
+                    warning "AFS mount still present at ${_m}; refusing to clean data"
+                    _blocked=1
+                    break
+                    ;;
+            esac
+        done <<< "${_mounts}"
+    done
+    return "${_blocked}"
+}
+
+# ===== clean（彻底清理，交互确认；含 workspace 物理数据）=====
 afs_do_clean() {
     if [ "${AFS_FORCE:-}" != "yes" ]; then
-        warning "This will DELETE AFS data (${AFS_DATA_ROOT}), TLS (${AFS_ROOT}/tls) and logs (${AFS_LOG_DIR:-journald}); rendered config in ${AFS_ETC_DIR} and binaries are kept"
+        warning "This will DELETE AFS data (${AFS_DATA_ROOT}), workspace data (${AFS_OWNERFS_DATA_DIR}), outlet egress residue (${AFS_EGRESS_ROOT}), TLS (${AFS_ROOT}/tls) and token; logs (${AFS_LOG_DIR:-journald}), rendered config in ${AFS_ETC_DIR} and binaries are kept"
         printf "Type 'yes' to confirm: "
         local reply; read -r reply
         [ "${reply}" = "yes" ] || { info "Aborted"; return 0; }
     fi
     afs_do_uninstall
-    rm -rf "${AFS_DATA_ROOT}" "${AFS_ROOT}/tls" "${AFS_WORKSPACE_TOKEN_FILE:-/etc/agentos/afs/workspace-token}"
-    # 日志目录一并清掉（clean 语义 = 回到干净初态）。必须判空：AFS_LOG_DIR 为空表示走
-    # journald，`rm -rf ""` 在部分实现上会被当成当前目录。
-    if [ -n "${AFS_LOG_DIR}" ]; then
-        rm -rf "${AFS_LOG_DIR}"
+    if ! _afs_clean_ready; then
+        error "AFS services or mounts are still active; refusing to clean AFS data"
     fi
-    success "AFS data/tls purged"
+    # egress 清理放在删除数据之前：无法确认挂载状态时直接失败，避免部分清理。
+    _afs_purge_egress_residue \
+        || error "failed to verify or purge egress residue at ${AFS_EGRESS_ROOT:-<unset>}; refusing to clean AFS data"
+    # 空值/根路径守卫：配置损坏或未加载时宁可不删，避免 `rm -rf` 落到空路径或 `/`。
+    if [ -n "${AFS_DATA_ROOT:-}" ] && [ "${AFS_DATA_ROOT}" != "/" ]; then
+        rm -rf -- "${AFS_DATA_ROOT}"
+    fi
+    if [ -n "${AFS_ROOT:-}" ] && [ "${AFS_ROOT}" != "/" ]; then
+        rm -rf -- "${AFS_ROOT}/tls"
+    fi
+    if [ -n "${AFS_WORKSPACE_TOKEN_FILE:-}" ] && [ "${AFS_WORKSPACE_TOKEN_FILE}" != "/" ]; then
+        rm -f -- "${AFS_WORKSPACE_TOKEN_FILE}"
+    fi
+    # workspace 物理数据根（ownerfs 数据池）一并清空。只删目录内容、保留根目录本身，
+    # 避免误删根目录，同时保留目录权限与后续挂载点语义。
+    if [ -n "${AFS_OWNERFS_DATA_DIR:-}" ] && [ "${AFS_OWNERFS_DATA_DIR}" != "/" ] && [ -d "${AFS_OWNERFS_DATA_DIR}" ]; then
+        find "${AFS_OWNERFS_DATA_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+    # 日志目录保留：clean 只清理数据/workspace/TLS/token，历史日志由运维/日志系统管理。
+    success "AFS data/workspace/tls/token purged (logs preserved)"
 }
 
 # ===== status（输出 `组件|服务|状态|详情` 行，接入 agentos.sh status 表格）=====
@@ -2060,7 +2165,7 @@ Commands:
   restart    down + up
   uninstall  remove units/export; KEEP data/tls/binaries
   status     `afs|<svc>|<state>|<detail>` lines for agentos.sh status
-  clean      purge data/tls (interactive confirm; AFS_FORCE=yes skips)
+  clean      purge data/workspace/tls/token (logs/config/binaries kept; interactive confirm; AFS_FORCE=yes skips)
   user-init <owner> [--home <dir>] [--print-data-dir]
              create-user hook: create the workspace through AFS_CREATE_MODE.
              api mode POSTs /v1/workspaces (synchronous egress + node_id check);

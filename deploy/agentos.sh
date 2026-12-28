@@ -671,6 +671,10 @@ CMD=""
 EXTRA_ARGS=()
 # 仅 init 使用的 etcd 数据继承节点，原样透传给 etcd.sh up --etcd-inherit-node
 ETCD_INHERIT_NODE=""
+# uninstall --clean: 卸载后清空本地 etcd / redis / 存储 workspace 数据
+UNINSTALL_CLEAN=0
+UNINSTALL_ASSUME_YES=0
+CLEANUP_FAILED=0
 
 # 只有第一个命令位置识别命令；create-user 的用户名等位置参数不能再被当作命令
 # （例如 `create-user check` 必须保留 check 作为用户名）。
@@ -694,6 +698,14 @@ parse_args() {
         case "${args[$i]}" in
             up|down|restart|install|uninstall|init|deinit|status|check|preflight|prepare-user|create-user|migrate)
                 _take_command "${args[$i]}"
+                i=$((i+1))
+                ;;
+            --clean)
+                UNINSTALL_CLEAN=1
+                i=$((i+1))
+                ;;
+            -y|--yes)
+                UNINSTALL_ASSUME_YES=1
                 i=$((i+1))
                 ;;
             --ip)
@@ -1173,9 +1185,100 @@ deploy_install() {
     _print_summary install
 }
 
+# 清理门禁：down 会删除 systemd unit，unit 消失后 is-active 无法发现残留进程；
+# 再按进程命令行兜底匹配数据目录/配置，避免误删仍在写入的数据。
+_cleanup_target_running() {
+    local svc="$1" proc_pattern="$2"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${svc}" 2>/dev/null; then
+        return 0
+    fi
+    if command -v pgrep >/dev/null 2>&1 && [ -n "${proc_pattern}" ] \
+        && pgrep -f -- "${proc_pattern}" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+# uninstall --clean: 停止 etcd/redis 并清空持久数据。
+# 数据路径只由各脚本自己的 clean 维护（etcd.sh / redis.sh / afs_deploy.sh / workspace-storage/deploy.sh）。
+_uninstall_clean_data() {
+    local rc=0
+
+    if [ -r "${ETCD_SH}" ]; then
+        bash "${ETCD_SH}" down || { warning "etcd stop reported errors"; rc=1; }
+        if _cleanup_target_running agentos-etcd 'etcd.*--data-dir[ =]/var/lib/agentos/etcd'; then
+            warning "agentos-etcd is still active; refusing to delete etcd data"
+            rc=1
+        else
+            bash "${ETCD_SH}" clean --yes || { warning "etcd data clean reported errors"; rc=1; }
+        fi
+    else
+        warning "etcd script not found or not readable: ${ETCD_SH}; skipping etcd data clean"
+        rc=1
+    fi
+
+    if [ -r "${REDIS_SH}" ]; then
+        bash "${REDIS_SH}" down || { warning "redis stop reported errors"; rc=1; }
+        if _cleanup_target_running agentos-redis 'redis-server.* /etc/agentos/redis\.conf'; then
+            warning "agentos-redis is still active; refusing to delete redis data"
+            rc=1
+        else
+            bash "${REDIS_SH}" clean --yes || { warning "redis data clean reported errors"; rc=1; }
+        fi
+    else
+        warning "redis script not found or not readable: ${REDIS_SH}; skipping redis data clean"
+        rc=1
+    fi
+
+    case "${AGENTOS_STORAGE_BACKEND:-afs}" in
+        afs)
+            local afs_script="${SCRIPT_DIR}/afs/afs_deploy.sh"
+            if [ -f "${afs_script}" ]; then
+                AFS_FORCE=yes bash "${afs_script}" clean || { warning "AFS data clean reported errors"; rc=1; }
+            else
+                warning "AFS deploy script not found: ${afs_script}; skipping AFS data clean"
+                rc=1
+            fi
+            ;;
+        autofs-nfs)
+            local ws_script="${SCRIPT_DIR}/workspace-storage/deploy.sh"
+            if [ -f "${ws_script}" ]; then
+                bash "${ws_script}" clean --yes || { warning "workspace-storage data clean reported errors"; rc=1; }
+            else
+                warning "workspace-storage deploy script not found: ${ws_script}; skipping workspace data clean"
+                rc=1
+            fi
+            ;;
+    esac
+
+    return "${rc}"
+}
+
 deploy_uninstall() {
+    if [ "${UNINSTALL_CLEAN}" = "1" ] && [ "${UNINSTALL_ASSUME_YES}" != "1" ]; then
+        if [ ! -t 0 ]; then
+            error "uninstall --clean requires confirmation; re-run with --yes in non-interactive mode (no changes made)"
+        fi
+        warning "uninstall --clean will permanently DELETE local deployment data:"
+        echo "  - etcd data (default /var/lib/agentos/etcd)"
+        echo "  - Redis data (default /var/lib/agentos/redis)"
+        if [ "${AGENTOS_STORAGE_BACKEND:-afs}" = "autofs-nfs" ]; then
+            echo "  - workspace data (workspace-storage /home/agentos/.users)"
+        else
+            echo "  - AFS metadata, TLS/token and workspace data (/home/agentos/.users); logs are preserved"
+        fi
+        local confirm=""
+        read -r -p "Type 'yes' to confirm: " confirm || true
+        if [ "${confirm}" != "yes" ]; then
+            warning "Uninstall cancelled; no changes made"
+            return 0
+        fi
+    fi
     echo ""
     info "Starting full uninstall (local only)"
+    if [ "${UNINSTALL_CLEAN}" = "1" ]; then
+        info "Clean mode enabled: persistent data will be purged after uninstall"
+    fi
     info "Modules (reverse): $(reverse_modules)"
     info "Python version: ${PYTHON_VERSION}"
     run_hooks uninstall
@@ -1184,14 +1287,23 @@ deploy_uninstall() {
     if [ -r "${EROFS_SH}" ]; then
         bash "${EROFS_SH}" uninstall || warning "EROFS cleanup reported errors; continuing"
     fi
-    # etcd / redis 是持久基础设施：uninstall 不停服务（用 deinit）；仍运行时给出提醒
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet agentos-etcd 2>/dev/null; then
-            warning "agentos-etcd is still running; run './agentos.sh deinit' to stop it (data preserved)"
+    if [ "${UNINSTALL_CLEAN}" = "1" ]; then
+        info "Cleaning local deployment data (etcd, Redis, storage workspace)"
+        if ! _uninstall_clean_data; then
+            CLEANUP_FAILED=1
+            warning "One or more data cleanup steps failed; see messages above"
         fi
-        if systemctl is-active --quiet agentos-redis 2>/dev/null; then
-            warning "agentos-redis is still running; run './agentos.sh deinit' to stop it (data preserved)"
+    else
+        # etcd / redis 是持久基础设施：uninstall 不停服务（用 deinit）；仍运行时给出提醒
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet agentos-etcd 2>/dev/null; then
+                warning "agentos-etcd is still running; run './agentos.sh deinit' to stop it (data preserved)"
+            fi
+            if systemctl is-active --quiet agentos-redis 2>/dev/null; then
+                warning "agentos-redis is still running; run './agentos.sh deinit' to stop it (data preserved)"
+            fi
         fi
+        warning "etcd / Redis / workspace data preserved; use './agentos.sh uninstall --clean' to purge local data"
     fi
     if _security_cert_consumers_running; then
         warning "certificate-consuming services are still running; keeping prepared certificate material (run './agentos.sh down' and './agentos.sh deinit' first)"
@@ -1472,9 +1584,13 @@ _print_status_table() {
 
 _print_summary() {
     local cmd="$1"
+    local failed_detail="${HOOK_FAILED_MODULES[*]:-}"
+    if [ "${cmd}" = "uninstall" ] && [ "${CLEANUP_FAILED:-0}" = "1" ]; then
+        failed_detail="${failed_detail:+${failed_detail}, }data-cleanup"
+    fi
     echo ""
-    if { [ "${cmd}" = "uninstall" ] || [ "${cmd}" = "down" ]; } && [ "${#HOOK_FAILED_MODULES[@]}" -gt 0 ]; then
-        error "Full ${cmd} FAILED (modules: ${HOOK_FAILED_MODULES[*]:-})"
+    if { [ "${cmd}" = "uninstall" ] || [ "${cmd}" = "down" ]; } && [ -n "${failed_detail}" ]; then
+        error "Full ${cmd} FAILED (modules: ${failed_detail})"
     else
         success "Full ${cmd} completed!"
     fi
@@ -1513,10 +1629,16 @@ Commands (Required):
               默认按统一配置同步存量用户 trace 字段（运行中 Agent 需重新启动后生效）
   down        逆序停止全部应用组件（不动 etcd / redis）
   deinit      停 etcd + redis + 删 unit（委托 etcd.sh / redis.sh down，保留数据）
-  uninstall   在本机卸载全部组件的 whl 包
+  uninstall [--clean [--yes]]
+              在本机卸载全部组件的 whl 包
               与 install 严格使用同一 python 环境（默认 python3.11，需在 PATH 中）；
               缺失时模块卸载失败会被记录并在结尾汇总告警（不中断、不误报全部成功），
               卸载前建议先 export PATH=<python3.11 的 bin 目录>:$PATH
+              --clean 同时停止 etcd/redis 并清空本地数据：etcd /var/lib/agentos/etcd、
+              Redis /var/lib/agentos/redis、AFS 元数据/TLS/token 与 workspace 数据
+              (/home/agentos/.users；autofs-nfs 后端清 workspace-storage 数据根)，日志保留。
+              交互式会二次确认；加 --yes 跳过确认（非交互脚本必须）。多 etcd 节点/多机
+              需在每台节点分别执行 --clean。不加 --clean 时保留上述数据。
   status      查询全部组件运行状态（只读探测，不启停服务；含 etcd + redis + MODULES）
   check       只读部署校验，可重复执行且不修改系统状态。当前阶段只校验请求认证
               证书：security.certificate_path 开关、/run 证书源目录布局与权限、
@@ -1543,6 +1665,9 @@ Commands (Required):
               - 不创建 API key，用户需自行编辑 config/config.yaml 或 config/.env 配置
 
 Options:
+  --clean          仅 uninstall 使用：卸载后清空本地 etcd、Redis、AFS 元数据与 workspace 数据
+                   （autofs-nfs 后端清 workspace-storage 数据根）；不加时保留全部数据
+  -y, --yes        仅 uninstall --clean 使用：跳过交互确认（非交互脚本必须显式传入）
   --ip IP          指定本机持有的非回环 IP；配置 cluster_nodes 时须属于该名单。
                    AFS 部署必须配置非空 cluster_nodes，且本机 IP 必须包含在名单中。
                    指定后所有子组件（agent-runtime/moosefs/conch/jiuwenbox/gateway/jiuwenswarm/etcd）
@@ -1699,7 +1824,8 @@ Examples:
   - up 前需先执行 init：etcd / redis 作为一次性 bootstrap 独立于 up/down（up 会前置检查可达性）
   - init 保留已有 etcd / redis 数据实现平滑升级（etcd 自动选择 new/existing 状态）；
     拓扑变更要保留数据时用 --etcd-inherit-node（所有 etcd 节点传同一个值）
-  - down 不停 etcd / redis，两者作为持久基础设施；拆除用 deinit（保留数据），彻底清数据用 ./etcd.sh clean / ./redis.sh clean
+  - down 不停 etcd / redis，两者作为持久基础设施；拆除用 deinit（保留数据），彻底清数据用
+    ./agentos.sh uninstall --clean --yes（先卸包再停 etcd/redis 并清本地数据）或 ./etcd.sh clean / ./redis.sh clean
   - init/deinit 委托 deploy/etcd.sh 与 deploy/redis.sh，各自逻辑只在一处维护
   - gateway 依赖 jiuwenswarm 部署后产生的 FUNCTION_ID/FRONTEND_PORT，同一进程内自动传递
   - migrate 须使用新安装包里的脚本执行（旧包无此命令），且须先于 down 执行；幂等可重跑
@@ -1712,6 +1838,12 @@ main() {
         print_help
     fi
     parse_args "$@"
+    if [ "${UNINSTALL_CLEAN}" = "1" ] && [ "${CMD}" != "uninstall" ]; then
+        error "--clean is only supported by 'uninstall'"
+    fi
+    if [ "${UNINSTALL_ASSUME_YES}" = "1" ] && [ "${UNINSTALL_CLEAN}" != "1" ]; then
+        error "--yes requires 'uninstall --clean'"
+    fi
     if [ -n "${ETCD_INHERIT_NODE}" ] && [ "${CMD}" != "init" ]; then
         error "--etcd-inherit-node is only supported by 'init'"
     fi

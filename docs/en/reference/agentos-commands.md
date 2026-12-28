@@ -32,12 +32,14 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | `check` / `preflight` | Read-only certificate deployment checks; currently not full security or functional acceptance |
 | `migrate` | Run from a fresh package: autofs-nfs migrates data before down; AFS adopts in place and only runtime configuration is migrated |
 | `create-user <username>` | Create user home and template; --force deletes and recreates, requiring a separate data-impact decision |
-| `uninstall` | Remove installed component assets according to their hooks, retaining documented data/binary directories. **Must use the same Python environment as install (default python3.11, must be in PATH)**; failed hooks are summarized and return nonzero |
+| `uninstall` | Remove installed component assets according to their hooks, retaining documented data/binary directories. **Must use the same Python environment as install (default python3.11, must be in PATH)**; failed hooks are summarized and return nonzero. With `--clean`, also stop etcd/Redis and purge local etcd, Redis, AFS metadata and workspace data (`autofs-nfs` purges the workspace-storage data root), and clear AFS outlet egress residue (`/home/agentos/users`, only when unmounted); interactive confirmation, `--yes` skips it, run on every node of a multi-node deployment |
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
+| `--clean` | Supported by `uninstall` only: after uninstalling, purge local data (etcd `/var/lib/agentos/etcd`, Redis `/var/lib/agentos/redis`, AFS metadata/TLS/token and workspace `/home/agentos/.users`; `autofs-nfs` purges the workspace-storage data root), and clear AFS outlet egress residue (`/home/agentos/users`, only when unmounted); logs are preserved. Data is preserved when omitted |
+| `-y`, `--yes` | Supported by `uninstall --clean` only: skip interactive confirmation (required by non-interactive scripts) |
 | `--ip IP` | Local non-loopback node IPv4 address for role selection and node configuration; listener and advertise addresses still follow their component settings. When `cluster.cluster_nodes` is configured, it must belong to that list. Otherwise it must be locally owned and non-unspecified. May be placed before or after the command |
 | `--etcd-inherit-node IP` | Supported by `init` only. On a multi-node upgrade or scale-out, specifies the node IP that holds the old etcd data (must be in `etcd_nodes`); pass the same value on every etcd node. When omitted, the previous behaviour is unchanged: nodes with a data directory recover with `existing`, and empty nodes bootstrap with `new` |
 | `-h`, `--help` | Show help |

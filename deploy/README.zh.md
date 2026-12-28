@@ -100,7 +100,7 @@ install  ↔  uninstall     装/卸 whl（最外层）
     up   ↔  down          起/停应用服务（最内层，可反复）
 ```
 
-拆除顺序天然逆序：`down → deinit → uninstall`。
+拆除顺序天然逆序：`down → deinit → uninstall`（需要同时清空本机数据时用 `uninstall --clean [--yes]`）。
 
 ## 使用方法
 
@@ -244,8 +244,11 @@ bash agentos.sh status
 # 7. 拆除 etcd + redis（停服务 + 删 unit，保留数据）
 bash agentos.sh deinit
 
-# 8. 卸载本机全部 whl 包
+# 8. 卸载本机全部 whl 包（仅卸包，保留 etcd/Redis/workspace 数据）
 bash agentos.sh uninstall
+
+# 如需彻底清空本机数据（etcd、Redis、AFS 元数据与 workspace 数据）：
+bash agentos.sh uninstall --clean --yes
 ```
 
 > **注意**：卸载与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）。若卸载时 python3.11 已不可用，脚本不回退其他解释器。正确做法是先执行 `export PATH=/opt/buildtools/python3.11/bin:$PATH`（按实际安装路径）恢复环境后再卸载。
@@ -278,7 +281,7 @@ bash agentos.sh status
 # 6. 各节点拆除 etcd + redis（保留数据）
 bash agentos.sh deinit
 
-# 7. 各节点卸载全部 whl 包
+# 7. 各节点卸载全部 whl 包（需清空本机数据时加 --clean --yes，每台节点分别执行）
 bash agentos.sh uninstall
 ```
 
@@ -335,7 +338,8 @@ bash redis.sh clean
 | `status` | 一键查询各组件运行状态（只读探测，输出状态表 + 汇总计数；含 etcd + redis + 各模块；退出码：0=全 running/stopped，1=有 failed） |
 | `check` / `preflight` | 只读部署校验，可重复执行且不修改系统状态。当前阶段只校验请求认证证书：`security.certificate_path` 开关、`/run` 证书源目录布局/权限、source tmpfs、有效期、SAN（含节点 IP 与回环地址；配置了 `ingress_virtual_ip` 时 `public`/`common` 需覆盖 VIP）、EKU、密钥强度、私钥匹配、证书链。开关为空时提示严格模式关闭并返回 0；证书缺失/非法时返回非零并定位检查项 |
 | `deinit` | 停 etcd + redis + 删 unit（委托 `etcd.sh down` / `redis.sh down`，保留数据）；结束清理明文证书副本 |
-| `uninstall` | 在本机卸载全部组件的 whl 包。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**：whl 包装在该解释器的 site-packages 下，卸载前请先恢复该环境（如 `export PATH=/opt/buildtools/python3.11/bin:$PATH`）；缺失时不回退其他解释器，所有卸载直接判失败并在结尾汇总告警（不中断、不误报全部成功） |
+| `uninstall` | 在本机卸载全部组件的 whl 包。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**：whl 包装在该解释器的 site-packages 下，卸载前请先恢复该环境（如 `export PATH=/opt/buildtools/python3.11/bin:$PATH`）；缺失时不回退其他解释器，所有卸载直接判失败并在结尾汇总告警（不中断、不误报全部成功）。加 `--clean` 时额外停止 etcd/Redis 并清空本地 etcd、Redis、AFS 元数据/TLS/token 与 workspace 数据（`/home/agentos/.users`；`autofs-nfs` 后端清 workspace-storage 数据根），并清理 AFS outlet egress 残留（`/home/agentos/users`，仅无挂载时），日志保留；交互确认，`--yes` 跳过确认，多机需逐节点执行 |
+| `--clean` / `-y` / `--yes` | `uninstall --clean [--yes]` 专用：`--clean` 清空本地数据，`--yes` 跳过交互确认（非交互脚本必须显式传入）；不加 `--clean` 时保留全部数据 |
 | `restart` | 重启全部应用组件（先 down 再 up；不含 init/deinit） |
 | `migrate` | 数据迁移（须先于 `down` 执行）：从 `config.yaml` 的 `cluster_nodes` 取节点 → HRW 归属 → rsync 本节点归属用户到存储目录 → 写 etcd 归属记录（一次完成，幂等可重跑）。**须在新解压的安装包目录中执行，不可在 `~/.agentos/deploy` 持久化目录中执行**（原因见上文「数据迁移（migrate）」） |
 | `--ip IP` | 指定本机使用的 IP 地址（多网卡环境必用）。指定后所有子组件的 IP 探测统一使用该 IP，并校验该 IP 必须是本机真实持有的 IP，否则报错退出。不指定时各组件各自自动探测 |
@@ -405,7 +409,7 @@ workspace 目录通过 NFS + autofs 共享，归属记录存放在 etcd 单键�
 - autofs program map：每次 lookup 查一个 etcd 键；命中且为本机 → `bind` 挂载本地目录，命中远端 → NFS 挂载 `ip:WORKSPACE_STORAGE_ROOT/<owner>`；**etcd 传输层故障（超时/不可达）时回落本地 TSV 缓存** `/var/lib/agentos-workspace/owners.cache`（`owner<TAB>node_ip`），etcd 权威返回“无记录”时不读缓存，直接输出空
 - `.trash` 目录与存储根同一文件系统、权限 `root 0700`，不参与 NFS 导出与孤儿目录巡检；watchdog 按 `WORKSPACE_TRASH_RETENTION` 回收过期项
 - 安装产物：`/opt/agentos/workspace-storage/`（代码）、`/etc/agentos/workspace-storage/service.env`（0600）、`/var/lib/agentos-workspace/owners.cache`（autofs 故障回落缓存）
-- 升级/回滚：升级仍走 `migrate` → `down` → `uninstall` → `install` → `init` → `up`（`migrate` 负责搬迁旧存储数据并写 etcd 归属，幂等可重跑）；`down`/`uninstall` 均保留本地数据与 etcd 归属，回滚用旧版本包重复标准流程即可
+- 升级/回滚：升级仍走 `migrate` → `down` → `uninstall` → `install` → `init` → `up`（`migrate` 负责搬迁旧存储数据并写 etcd 归属，幂等可重跑）；`down`/`uninstall` 默认保留本地数据与 etcd 归属，回滚用旧版本包重复标准流程即可；仅显式 `uninstall --clean` 会清空本地 etcd/Redis/AFS workspace 数据
 
 #### afs
 
@@ -440,7 +444,7 @@ AGENTOS_STORAGE_BACKEND=autofs-nfs bash deploy/agentos.sh up
 
 `deinit` 与随后的 `init` 对称：停掉 etcd + redis 并删 unit、保留数据，确认旧后端不依赖它们后再以新后端 bootstrap。
 
-`uninstall` 保留 AFS 的 data/tls/bin，回切 afs 后端无需重新准备数据。
+`uninstall` 默认保留 AFS 的 data/tls/bin，回切 afs 后端无需重新准备数据；仅 `uninstall --clean` 会清空 AFS 元数据、TLS/token、workspace 数据与 outlet egress 残留（`/home/agentos/users`，仅无挂载时；二进制与日志仍保留）。
 
 #### jiuwenbox
 
@@ -473,7 +477,7 @@ Workspace owner 软亲和默认开启；执行 `up`/`restart` 前设置 `AGENTOS
 `build_etcd` 按 `x86_64`/`aarch64` 从 `deploy/etcd/artifacts.json` 固定 OBS 地址下载并校验后打入）。
 每包包含配套的 `etcd`、`etcdctl`、Apache 许可证及来源清单。安装前校验压缩包和文件 SHA256、
 ELF 架构与实际版本，然后切换 `/opt/agentos/etcd/current` 到不可变版本目录。
-不修改已有 etcd 数据或自动重启服务；`uninstall` 也保留 etcd 二进制及数据。
+不修改已有 etcd 数据或自动重启服务；`uninstall` 也保留 etcd 二进制及数据，仅 `uninstall --clean` 会停止 etcd 并删除 `/var/lib/agentos/etcd`。
 
 可用 `AGENTOS_ETCD_ROOT` 指定安装根目录，install 会将其持久化到
 `/etc/agentos/etcd-root`（并写入 `~/.agentos/etcd-root`）；后续 `init`/`deinit`/`status`
@@ -584,11 +588,11 @@ Redis 从 ADX coordinator 部署（supervisor 托管服务）中拆出，单独�
 - `install`（`redis/module.sh:redis_install`）只做**可用性校验**（早失败）：
   依次尝试 `REDIS_BIN_PATH` → ADX release 内 `redis-server` → 系统 PATH；
   均不可用时 install 失败中止并提示（自备 redis 设 `REDIS_BIN_PATH`）。不安装任何文件。
-- `uninstall`（`redis_uninstall`）为 no-op（同 etcd）：保留数据与运行中的服务，
+- `uninstall`（`redis_uninstall`）默认保留数据与运行中的服务（仅 `uninstall --clean` 会停止 redis 并删除 `/var/lib/agentos/redis`），
   仅打印提示「停服务请用 `agentos.sh deinit`」。
 
 - 二进制复用 ADX release 内的 `redis-server`（`agent-runtime install` 解压；`REDIS_BIN_PATH` 可覆盖）
-- 数据落 `/var/lib/agentos/redis`（AOF，`appendfsync everysec`），`down`/`deinit`/`uninstall` 均保留
+- 数据落 `/var/lib/agentos/redis`（AOF，`appendfsync everysec`），`down`/`deinit`/`uninstall` 默认均保留，仅 `uninstall --clean` 清空
 - 内置 Redis 在明文和 mTLS 下均免密码。部署网络须受信；明文模式下能连到 Redis 端口的客户端均可读写，mTLS 模式还要求有效的客户端证书。多机只绑定回环和本机 Master 地址，`cluster_nodes` 可省略。升级先在 Master 执行 `agentos.sh init` 应用 Redis 配置，再在各节点执行 `agentos.sh up` 更新连接。
 - `up` 前置检查 redis 可达性（`redis.sh check`；master 探测本机，非 master 探测 coordinator-ip；设置了 `ADX_REDIS_URL` 时跳过）
 

@@ -32,12 +32,14 @@ bash deploy/agentos.sh <COMMAND> [OPTIONS]
 | `check` / `preflight` | 只读证书部署校验，当前不代表全部安全/业务检查 |
 | `migrate` | 在新安装包目录执行迁移；autofs-nfs 路径在 down 前搬迁数据，AFS 原地认领，只运行时配置迁移 |
 | `create-user <username>` | 创建用户家目录和模板；--force 会删除重建，需独立确认数据影响 |
-| `uninstall` | 按组件钩子移除安装资产，保留各模块约定的数据/二进制目录。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**；失败钩子在结尾汇总并返回非零 |
+| `uninstall` | 按组件钩子移除安装资产，保留各模块约定的数据/二进制目录。**与 install 严格使用同一 Python 环境（默认 python3.11，需在 PATH 中）**；失败钩子在结尾汇总并返回非零。加 `--clean` 时额外停止 etcd/Redis 并清空本地 etcd、Redis、AFS 元数据与 workspace 数据（`autofs-nfs` 后端清 workspace-storage 数据根），并清理 AFS outlet egress 残留（`/home/agentos/users`，仅无挂载时）；交互确认，`--yes` 跳过确认，多机需逐节点执行 |
 
 ## 选项
 
 | 选项 | 说明 |
 |------|------|
+| `--clean` | 仅 `uninstall` 支持：卸载后清空本地数据（etcd `/var/lib/agentos/etcd`、Redis `/var/lib/agentos/redis`、AFS 元数据/TLS/token 与 workspace `/home/agentos/.users`；`autofs-nfs` 后端清 workspace-storage 数据根），并清理 AFS outlet egress 残留（`/home/agentos/users`，仅无挂载时）；日志保留。不加时保留全部数据 |
+| `-y`, `--yes` | 仅 `uninstall --clean` 支持：跳过交互确认；非交互脚本必须显式传入 |
 | `--ip IP` | 指定角色判定与节点配置使用的本机非回环 IPv4；监听和通告地址仍遵循各组件配置。配置了 `cluster.cluster_nodes` 时须属于该名单；字段缺省时须为本机持有的非通配地址。可置于命令前或命令后 |
 | `--etcd-inherit-node IP` | 仅 `init` 支持。多机升级或扩容时指定持有旧 etcd 数据的节点 IP（须在 `etcd_nodes` 中）；所有 etcd 节点传同一个值。未传时保持原有语义：有数据目录按 `existing` 恢复，空数据节点按 `new` 自举 |
 | `-h`, `--help` | 显示帮助信息 |

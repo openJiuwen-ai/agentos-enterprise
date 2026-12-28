@@ -19,6 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CMD=""
 BIND_IP="${BIND_IP:-}"
+ASSUME_YES=0
 
 # ===== 配置默认值 =====
 # 注意: 任何配置变量都不得在此无条件赋值 —— 该赋值先于 _ws_load_config() 的
@@ -1318,6 +1319,32 @@ deploy_ws_uninstall() {
     success "Workspace storage uninstall completed!"
 }
 
+# ===== clean 逻辑：uninstall + 清空 workspace 数据根 =====
+deploy_ws_clean() {
+    if _ws_should_skip; then
+        info "workspace-storage disabled (WORKSPACE_STORAGE_ENABLED=no), skipping clean"
+        return 0
+    fi
+    if [ "${ASSUME_YES:-0}" != "1" ] && [ "${WORKSPACE_STORAGE_FORCE:-}" != "yes" ]; then
+        warning "This will uninstall workspace storage and DELETE all workspace data under ${WORKSPACE_STORAGE_ROOT}"
+        printf "Type 'yes' to confirm: "
+        local reply=""
+        read -r reply || true
+        if [ "${reply}" != "yes" ]; then
+            info "Clean aborted; workspace data preserved"
+            return 0
+        fi
+    fi
+    deploy_ws_uninstall
+    if [ -n "${WORKSPACE_STORAGE_ROOT:-}" ] && [ "${WORKSPACE_STORAGE_ROOT}" != "/" ] && [ -d "${WORKSPACE_STORAGE_ROOT}" ]; then
+        info "Cleaning workspace storage data at ${WORKSPACE_STORAGE_ROOT}"
+        # 只清内容、保留数据根目录本身
+        find "${WORKSPACE_STORAGE_ROOT}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+    rm -f "${WORKSPACE_CACHE_FILE}" 2>/dev/null || true
+    success "Workspace storage data cleaned at ${WORKSPACE_STORAGE_ROOT}"
+}
+
 # ===== status 逻辑 =====
 deploy_ws_status() {
     # 全局禁用
@@ -1945,13 +1972,17 @@ parse_args() {
     local args=("$@")
     while [ $i -lt ${#args[@]} ]; do
         case "${args[$i]}" in
-            up|down|restart|install|uninstall|status|migrate)
+            up|down|restart|install|uninstall|clean|status|migrate)
                 CMD="${args[$i]}"
                 i=$((i+1))
                 ;;
             --ip)
                 BIND_IP="${args[$((i+1))]}"
                 i=$((i+2))
+                ;;
+            -y|--yes)
+                ASSUME_YES=1
+                i=$((i+1))
                 ;;
             -h|--help)
                 print_help
@@ -1963,7 +1994,7 @@ parse_args() {
     done
 
     if [ -z "${CMD:-}" ]; then
-        error "Command not specified! Use 'install', 'up', 'down', 'restart', 'uninstall', 'status' or 'migrate'"
+        error "Command not specified! Use 'install', 'up', 'down', 'restart', 'uninstall', 'clean', 'status' or 'migrate'"
         exit 1
     fi
 
@@ -1988,6 +2019,7 @@ Commands (Required):
   down      停止 agentos-workspace、autofs 和 NFS server 服务
   restart   重启所有服务
   uninstall 停止服务 + 清理配置（不卸载软件包，可重新 install 还原）
+  clean     uninstall + 清空 workspace 数据根 ${WORKSPACE_STORAGE_ROOT}（不可恢复）
   status    显示服务和挂载状态
   migrate   数据迁移：从 config.yaml 的 cluster_nodes 取节点 → HRW 归属 →
             rsync 本机归属用户到存储目录 → 写 etcd 归属记录
@@ -1995,6 +2027,7 @@ Commands (Required):
 
 Options:
   --ip IP            指定本机使用的 IP 地址（多网卡环境必用）。
+  -y, --yes          与 clean 一起使用时跳过交互确认（也可设 WORKSPACE_STORAGE_FORCE=yes）。
   -h, --help         显示帮助信息
 
 Environment Variables:
@@ -2009,6 +2042,7 @@ Environment Variables:
   WORKSPACE_ETCD_TLS_CA/CERT/KEY etcd TLS 证书路径（留空时回落 ETCD_SSL_BASE_PATH）
   WORKSPACE_ETCD_TIMEOUT       etcd 查询超时，秒，正整数（默认 2）
   WORKSPACE_STORAGE_ENABLED    是否启用（auto/yes/no，默认 auto）
+  WORKSPACE_STORAGE_FORCE     设为 yes 时 clean 跳过交互确认（等价于 clean --yes）
   WORKSPACE_STORAGE_USE_SYSTEMD 是否使用 systemd（auto/yes/no，默认 auto）
   AUTOFS_NEGATIVE_TIMEOUT      autofs 负缓存时长，单位秒，正整数（默认 1；
                                修改后需重新 install 使 master map 生效）
@@ -2049,6 +2083,10 @@ Examples:
   ./$(basename "$0") up
   ./$(basename "$0") down
   ./$(basename "$0") uninstall
+
+  # 彻底拆除并清空 workspace 数据（交互确认；非交互场景加 --yes）
+  ./$(basename "$0") clean
+  ./$(basename "$0") clean --yes
 
   # 指定本机 IP（多网卡环境）
   ./$(basename "$0") up --ip 192.168.1.1

@@ -632,9 +632,10 @@ redis_status() {
 # 平滑升级场景下 up 保留数据，clean 仅在需要彻底重置 redis 时显式调用。
 # 例如：集群状态损坏修复、全新 bootstrap。清空数据目录后，下次 up 从空库启动。
 redis_clean() {
+    local assume_yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            -y|--yes) shift ;;  # 跳过交互确认
+            -y|--yes) assume_yes=1; shift ;;  # 跳过交互确认
             -h|--help)
                 cat << EOF
 Usage: ./$(basename "$0") clean [-y|--yes]
@@ -656,11 +657,13 @@ EOF
     info "WARNING: This will DELETE all redis data at ${AGENT_RUNTIME_REDIS_DATA_DIR}"
     info "This is needed only for: corrupted cluster state reset, or fresh re-bootstrap."
     info "For smooth restart, use 'down' + 'up' (data preserved)."
-    local confirm=""
-    read -r -p "Type 'yes' to confirm deletion: " confirm || true
-    if [ "${confirm}" != "yes" ]; then
-        warning "Aborted, redis data preserved"
-        return 0
+    if [ "${assume_yes}" != "1" ]; then
+        local confirm=""
+        read -r -p "Type 'yes' to confirm deletion: " confirm || true
+        if [ "${confirm}" != "yes" ]; then
+            warning "Aborted, redis data preserved"
+            return 0
+        fi
     fi
 
     info "Cleaning redis data directory: ${AGENT_RUNTIME_REDIS_DATA_DIR}"
