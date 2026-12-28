@@ -107,6 +107,9 @@ _AGENTOS_ENV_CLEANUP = (
     "GATEWAY_CONCURRENCY", "GATEWAY_INVOKE_TIMEOUT",
     "ADX_GATEWAY_TOKEN", "JIUWENSWARM_ADX_API_TOKEN",
     "AGENT_GATEWAY_WEB_PLAINTEXT_HOST",  # Remove retired overrides on upgrade.
+    "AGENTOS_WORKSPACE_AFFINITY", "AGENTOS_NODE_IP", "AGENTOS_WORKSPACE_API_PORT",
+    "AGENTOS_WORKSPACE_API_TLS", "AGENTOS_WORKSPACE_API_TLS_CA",
+    "AGENTOS_WORKSPACE_API_TLS_CERT", "AGENTOS_WORKSPACE_API_TLS_KEY",
 )
 _TOOL_ENV_SETTINGS = (
     ("TOOL_SANDBOX_CPU", "cpu", "cpu_limit"),
@@ -277,6 +280,20 @@ def deployment_context(document, variables):
         "shared_workspace_sqlite": agentos,
     }.items():
         settings.setdefault(key, value)
+    if variables.get("AGENTOS_STORAGE_BACKEND") == "afs":
+        afs_file = deploy / "afs/afs.conf"
+        afs = dotenv_values(afs_file, interpolate=False) if afs_file.is_file() else {}
+        settings["workspace_api_listen"] = variables.get("AFS_WORKSPACE_API_LISTEN") or afs.get("AFS_WORKSPACE_API_LISTEN")
+        settings["workspace_api_enabled"] = (
+            (variables.get("AFS_ENABLED") or afs.get("AFS_ENABLED")) != "no"
+            and (variables.get("AFS_WORKSPACE_API_ENABLED") or afs.get("AFS_WORKSPACE_API_ENABLED") or "yes") == "yes"
+        )
+    else:
+        settings["workspace_api_listen"] = variables.get("WORKSPACE_API_LISTEN") or workspace.get("WORKSPACE_API_LISTEN")
+        settings["workspace_api_enabled"] = all(
+            (variables.get(key) or workspace.get(key) or "auto") in ("auto", "yes")
+            for key in ("WORKSPACE_STORAGE_ENABLED", "WORKSPACE_SERVICE_ENABLED")
+        )
     if variables.get("AGENTOS_STORAGE_BACKEND") == "afs" and variables.get("ADX_TLS_MODE") == "mtls":
         settings["workspace_api_tls"] = {
             "cafile": variables["ADX_TLS_CA"],
@@ -294,6 +311,12 @@ def deployment_context(document, variables):
     if agentos:
         # Use the same prepared public certificate as agentos_handler.sh.
         options["web_tls"] = bool(variables.get("AGENTOS_CERT_PUBLIC_CERT"))
+        options["node_ip"] = variables.get("ADX_NODE_IP", "")
+        options["node_role"] = variables.get("SWARM_NODE_ROLE") or "master"
+        if options["node_role"] not in ("master", "worker"):
+            raise ValueError("SWARM_NODE_ROLE must be master or worker")
+        if options["node_role"] == "worker" and not options["node_ip"].strip():
+            raise ValueError("worker Gateway requires ADX_NODE_IP")
         persistent_config = Path.home() / ".agentos/deploy/config.yaml"
         settings.setdefault("cluster_config", variables.get("ADX_CLUSTER_CONFIG") or str(
             persistent_config if persistent_config.is_file() else deploy / "config.yaml"))
@@ -407,17 +430,20 @@ def _server_template_path(deploy):
     return template
 
 
+def _gateway_cluster_config(settings):
+    path = Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml")
+    return read_yaml(path) if path.is_file() else {}
+
+
 def _render_deployment_template(template, settings):
     """Render ``<<VAR>>`` placeholders of *template* into a configuration document."""
     options = settings.get("gateway", {})
-    deploy = Path(__file__).resolve().parents[1]
     values = business_environment(settings)
     runtime = settings["runtime"]
     application = options.get("agentos", {})
     registry = application.get("registry", {})
     vip = options.get("advertise_host", "127.0.0.1")
-    cluster_path = Path(settings.get("cluster_config") or deploy / "config.yaml")
-    cluster_config = read_yaml(cluster_path) if cluster_path.is_file() else {}
+    cluster_config = _gateway_cluster_config(settings)
     cluster = cluster_config.get("cluster") or {}
     etcd_port = os.environ.get("ETCD_CLIENT_PORT", "32379")
     # Strict mode serves etcd over TLS with client-cert-auth, and agentos_handler.sh
@@ -506,7 +532,14 @@ def _render_deployment_template(template, settings):
 
     # Replace parsed scalar values, so quotes, newlines and YAML-like strings
     # from dotenv cannot change the document structure or its field types.
-    rendered = validate_gateway_cron(replace(read_yaml(template)))
+    document = read_yaml(template)
+    if options.get("node_role") == "worker":
+        channels = document.get("channels") or {}
+        for name, field in (("ssh", "listen_host"), ("web_proxy", "listen_host"), ("web_proxy", "advertise_host")):
+            channel = channels.get(name)
+            if isinstance(channel, dict) and channel.get(field) == "<<INGRESS_VIP>>":
+                channel[field] = options["node_ip"]
+    rendered = validate_gateway_cron(replace(document))
     cron = (rendered.get("gateway") or {}).get("cron") or {}
     if strict and _uses_etcd_backend(cron):
         # An explicit plaintext endpoint conflicts with strict mode. Reject it rather
@@ -1442,6 +1475,66 @@ def effective_auth_service_url(settings):
     return str(url or "").strip()
 
 
+def _multi_gateway_node(settings):
+    """Clusters with workers run a local Gateway on every workspace node."""
+    if settings.get("profile") != "agentos":
+        return None
+    cluster = _gateway_cluster_config(settings).get("cluster") or {}
+    masters = set(cluster.get("master_nodes") or [])
+    nodes = set(cluster.get("cluster_nodes") or [])
+    node_ip = settings["gateway"].get("node_ip", "")
+    if len(masters) == 1 and masters <= {"127.0.0.1", "0.0.0.0", "localhost"} and len(nodes) <= 1:
+        return None
+    if masters and node_ip and node_ip not in (nodes or masters):
+        raise ValueError("multi-Gateway requires a complete cluster.cluster_nodes on every node")
+    if not nodes - masters:
+        return None
+    if not masters or not masters.issubset(nodes) or node_ip not in nodes:
+        raise ValueError("multi-Gateway requires all masters and ADX_NODE_IP in cluster.cluster_nodes")
+    return node_ip
+
+
+def _require_gateway_cron_affinity(settings, cron):
+    """Check the installed wheel, not just the source pin or shared version number."""
+    if not _uses_etcd_backend(cron):
+        raise ValueError("multi-Gateway requires gateway.cron.store_backend=etcd")
+    edition = os.environ.get("JIUWENSWARM_EDITION") or business_environment(settings).get("JIUWENSWARM_EDITION")
+    if str(edition).strip().lower() == "enterprise":
+        raise ValueError("multi-Gateway cron affinity does not support JIUWENSWARM_EDITION=enterprise")
+    template = _installed_gateway_template(settings["python"])
+    if template is None:
+        raise ValueError("multi-Gateway requires an installed AgentOS Gateway template")
+    extension = template.parents[1] / "extensions/agentos"
+    if not (extension / "workspace_affinity.py").is_file() or (extension / "workspace_handshake.py").exists():
+        raise ValueError("multi-Gateway requires agent-gateway with cron affinity but no workspace handshake (#603)")
+
+
+def _gateway_cron_environment(settings, cron):
+    """Filter shared cron jobs only when every workspace node runs a Gateway."""
+    node_ip = _multi_gateway_node(settings)
+    if node_ip is None:
+        return {}
+    _require_gateway_cron_affinity(settings, cron)
+    if not settings.get("workspace_api_enabled", True):
+        raise ValueError("multi-Gateway requires the local Workspace API to be enabled")
+    listen = settings.get("workspace_api_listen") or "127.0.0.1:18889"
+    match = re.fullmatch(r"(?:127\.0\.0\.1|0\.0\.0\.0|localhost):([0-9]{1,5})", listen, re.IGNORECASE)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise ValueError("multi-Gateway requires the Workspace API to listen on 127.0.0.1 with a valid port")
+    tls = settings.get("workspace_api_tls")
+    values = {
+        "AGENTOS_WORKSPACE_AFFINITY": "true", "AGENTOS_NODE_IP": node_ip,
+        "AGENTOS_WORKSPACE_API_PORT": int(match[1]), "AGENTOS_WORKSPACE_API_TLS": "true" if tls is not None else "false",
+    }
+    if tls is not None:
+        for name in ("CA", "CERT", "KEY"):
+            path = tls.get(name.lower() + "file")
+            if not path:
+                raise ValueError(f"multi-Gateway requires Workspace API TLS {name}")
+            values["AGENTOS_WORKSPACE_API_TLS_" + name] = path
+    return values
+
+
 def shell_gateway_variables(settings):
     retain_gateway_environment(settings)
     options = settings["gateway"]
@@ -1457,6 +1550,7 @@ def shell_gateway_variables(settings):
         etcd_endpoints = ",".join(str(item).strip() for item in etcd_endpoints if str(item).strip())
     values = {"HOME": str(effective_home(settings)), "RUNTIME_PROFILE": settings.get("profile", "standalone"), "JIUWENSWARM_INSTANCE_NAME": options.get("instance_name", ""), "GATEWAY_HOST": options["host"], "GATEWAY_PORT": options["port"],
               "WEB_HOST": web_host, "WEB_PORT": options["web_port"],
+              **_gateway_cron_environment(settings, cron),
               "WEB_STATIC_HOST": options.get("static_host", options["host"]), "WEB_STATIC_PORT": options["static_port"],
               "ETCD_ENDPOINTS": str(etcd_endpoints),
               # agentos_handler.sh decides auth TLS from this key, so it must be

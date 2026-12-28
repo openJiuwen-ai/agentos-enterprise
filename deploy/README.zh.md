@@ -137,7 +137,7 @@ ipset 和 bridge netfilter 仍保留。这些配置不宣称提供 IPv6 或完�
 
 ### 集群配置
 
-安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。回环地址不能作为外部入口。
+安装部署前需编辑 `deploy/config.yaml` 配置集群拓扑。**各字段都必须填其他节点可达的真实 IP，不能配成 `127.0.0.1` / `0.0.0.0`**：`cluster_nodes` 是集群全部节点列表（workspace 归属 HRW 计算的候选集，须与集群实际拓扑一致）；`ingress_virtual_ip` 是统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 的 Web 监听地址单独配置。回环地址不能作为外部入口。
 
 **示例一：单机部署**（各字段均填本机局域网 IP，外部通过该 IP 访问 Gateway）：
 
@@ -159,7 +159,7 @@ cluster:
   ingress_virtual_ip: "192.168.100.1"
 ```
 
-**示例二：双机 HA**（master 节点持有 VIP，备份节点不持 VIP（gateway/registry 跳过启动，agent-runtime/jiuwenbox 照常）：
+**示例二：一台 master 和一台 worker**（两台均启动 Gateway，只有持有 VIP 的 master 启动 Registry）：
 
 ```yaml
 cluster:
@@ -173,7 +173,7 @@ cluster:
     - "192.168.100.1"
     - "192.168.100.2"
 
-  # master 节点（主备）
+  # master 节点
   master_nodes:
     - "192.168.100.1"
 
@@ -185,12 +185,12 @@ cluster:
 | --- | --- |
 | `cluster_nodes` | 集群全部节点 IP 列表（workspace 归属 HRW 计算的候选集）；启用 AFS 时必填。须与集群实际拓扑一致——漏节点/含错 IP 会导致归属漂移，用户数据被跳过或指向错误节点 |
 | `etcd_nodes` | etcd 集群节点 IP 列表（单机 1 节点 / 多机 HA 3 节点，奇数保证 raft 共识）。必须为节点间互通的真实 IP——etcd 的 advertise 地址取自该字段，填 `127.0.0.1` 会让其他节点无法连接 |
-| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。gateway/registry 实际只在持有 VIP 的节点启动 |
-| `ingress_virtual_ip` | 统一外部入口和入口角色判定地址；Registry 绑定该地址，Gateway 通告该地址，Web 监听地址单独配置。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
+| `master_nodes` | master 节点列表（单机 1 节点 / 多机 HA 2 节点）。`cluster_nodes` 中不在此列表的节点为 worker |
+| `ingress_virtual_ip` | 统一入口和 Registry 绑定地址。单机填本机局域网 IP；多机填专用 VIP，不填回环或通配地址 |
 
-角色判定：本机是否持有 `ingress_virtual_ip`（绑定在本机网卡）决定是否为 ingress master——持有者启动 Gateway/Registry（静态 Web 仅显式启用时参与）；master_nodes 内但不持 VIP 的备节点跳过这些服务（systemd `ExecStartPre` 门控，属正常待命，`status` 显示 `n/a`）。
+持有 VIP 的 master 启动 Gateway 和 Registry。纯主备集群的备 master 继续待命；含 worker 时，备 master 和 worker 均启动本机 `jiuwenswarm-gateway`，不启动 Registry，`status` 显示实际状态。这些本机 Gateway 的 SSH 监听地址和第三方 WebProxy 通告地址默认使用 `ADX_NODE_IP`。WebProxy 无证书时默认监听该地址，启用证书后只监听 `127.0.0.1`。详见[多机定时任务配置](../docs/zh/how-to/deploy-multi-node.md)。
 
-`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`，角色推导（etcd 节点、master 节点、VIP 持有）由 `scripts/config.py` 解析。修改持久化文件后重启对应服务即可生效（`ExecStartPre` 每次启动时重新判定）。
+`config.yaml` 随 `install` 持久化到 `~/.agentos/deploy/config.yaml`。修改节点角色后，使用 `agentos.sh restart` 重新生成 Gateway 配置和 systemd 启动条件，不能只重启 systemd 服务。
 
 ### 应用配置与升级
 

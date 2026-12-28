@@ -4,6 +4,9 @@
 
 BUSINESS_PYTHON="${SWARM_PYTHON:-python3.11}"
 SERVICE_SETTINGS="${SCRIPT_DIR}/../agent-runtime/configure.py"
+SWARM_CRON_KEYS=(AGENTOS_WORKSPACE_AFFINITY AGENTOS_NODE_IP AGENTOS_WORKSPACE_API_PORT
+    AGENTOS_WORKSPACE_API_TLS AGENTOS_WORKSPACE_API_TLS_CA AGENTOS_WORKSPACE_API_TLS_CERT
+    AGENTOS_WORKSPACE_API_TLS_KEY)
 
 swarm_service() {
     local -a args=("$@")
@@ -168,7 +171,13 @@ swarm_export_environment() {
     # Propagate explicitly: the framework's error() exits today, but a TLS
     # mapping that returns non-zero must never reach the drop-in writer.
     swarm_export_gateway_tls_environment || return 1
-    local executable
+    local executable key
+    for key in "${SWARM_CRON_KEYS[@]}"; do
+        unset "${key}"
+        if [ "${DEPLOY_VARS[AGENTOS_WORKSPACE_AFFINITY]:-}" = true ]; then
+            export "${key}=${DEPLOY_VARS[${key}]:-}"
+        fi
+    done
     executable=$(command -v "${BUSINESS_PYTHON}") || return
     export PATH="$(dirname "${executable}"):${PATH}"
 }
@@ -185,6 +194,7 @@ swarm_module_selected() {
 
 swarm_prepare_service_environment() {
     local host service temporary directory key value
+    local -a cron_keys
     local -a services=("$(gateway_service_name)")
     host=$(get_local_ip)
     gateway_has_systemd "${host}" || return 0
@@ -193,6 +203,10 @@ swarm_prepare_service_environment() {
     # prepared when the web module is explicitly selected.
     swarm_module_selected web && services+=("$(web_service_name)")
     for service in "${services[@]}"; do
+        cron_keys=()
+        if [ "${service}" = "$(gateway_service_name)" ] && [ "${AGENTOS_WORKSPACE_AFFINITY:-}" = true ]; then
+            cron_keys=("${SWARM_CRON_KEYS[@]}")
+        fi
         directory="/etc/systemd/system/${service}.service.d"
         temporary=$(mktemp)
         {
@@ -208,12 +222,15 @@ swarm_prepare_service_environment() {
                 AGENT_GATEWAY_REGISTRY_TLS_KEY_FILE \
                 AGENT_GATEWAY_AUTH_SERVICE_TLS_CA_FILE \
                 AGENT_GATEWAY_AUTH_SERVICE_TLS_CERT_FILE \
-                AGENT_GATEWAY_AUTH_SERVICE_TLS_KEY_FILE; do
+                AGENT_GATEWAY_AUTH_SERVICE_TLS_KEY_FILE ${cron_keys[@]+"${cron_keys[@]}"}; do
                 value="${!key:-}"
                 value="${value//\\/\\\\}"
                 value="${value//\"/\\\"}"
                 printf 'Environment="%s=%s"\n' "${key}" "${value}"
             done
+            if [ "${service}" = "$(gateway_service_name)" ] && [ "${SWARM_NODE_ROLE:-master}" = worker ]; then
+                printf 'ExecStartPre=\n'
+            fi
             if [ "${service}" = "$(web_service_name)" ] && [ -n "${SWARM_SERVICE_PREFLIGHT:-}" ]; then
                 printf 'ExecStartPre=%s\n' "${SWARM_SERVICE_PREFLIGHT}"
             fi
@@ -255,6 +272,16 @@ gateway_deploy_process() {
         gateway_start_systemd "${host}" 0
     else
         gateway_start_nohup "${host}" ""
+    fi
+}
+
+gateway_undeploy_process() {
+    local host
+    host=$(get_local_ip) || return 1
+    if gateway_has_systemd "${host}"; then
+        gateway_stop_systemd "${host}"
+    else
+        gateway_stop_nohup "${host}"
     fi
 }
 

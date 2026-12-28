@@ -326,8 +326,9 @@ def test_gateway_etcd_tls_scheme_is_case_insensitive(tmp_path: Path) -> None:
     assert "ETCD_KEY=\n" in plaintext.stdout
 
 
+@pytest.mark.parametrize("role", ["master", "worker"])
 def test_prepare_service_environment_writes_tls_dropins(
-    tmp_path: Path,
+    tmp_path: Path, role: str,
 ) -> None:
     home = tmp_path / "home"
     config = home / ".agentos" / "deploy" / "config.yaml"
@@ -349,6 +350,8 @@ def test_prepare_service_environment_writes_tls_dropins(
             "TEST_HANDLER": HANDLER.as_posix(),
             "TEST_CAPTURE": capture.as_posix(),
             "TEST_EXEC_LOG": exec_log.as_posix(),
+            "SWARM_NODE_ROLE": role,
+            "SWARM_SERVICE_PREFLIGHT": "/usr/local/bin/agentos-check-ingress-master",
             "AGENTOS_CERT_CA": "/run/agentos/certs/ca.crt",
             "AGENTOS_CERT_PUBLIC_CERT": "/run/agentos/certs/public/server.crt",
             "AGENTOS_CERT_PUBLIC_KEY": "/run/agentos/certs/public/server.key",
@@ -424,7 +427,9 @@ swarm_prepare_service_environment
 
     gateway = (capture / "dropin-1.conf").read_text(encoding="utf-8")
     web = (capture / "dropin-2.conf").read_text(encoding="utf-8")
-    assert "ExecStartPre=" not in gateway
+    assert ("ExecStartPre=" in gateway.splitlines()) == (role == "worker")
+    assert "ExecStartPre=/usr/local/bin/agentos-check-ingress-master" in web.splitlines()
+    assert "AGENTOS_WORKSPACE_AFFINITY" not in gateway
     assert 'Environment="WEB_HOST=127.0.0.1"' in gateway
     assert 'Environment="AGENT_GATEWAY_WEB_TLS_CA_FILE=/run/agentos/certs/ca.crt"' in gateway
     assert 'Environment="AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=optional"' in gateway
@@ -437,6 +442,45 @@ swarm_prepare_service_environment
     assert 'Environment="JIUWENSWARM_GATEWAY_CONFIG_DIR=/root/.jiuwenswarm/config"' in gateway
     assert "SSL_CERT_FILE" not in web
     assert "--proxy-target" not in web
+
+
+def test_cron_environment_is_gateway_only_and_cleared_on_rollback(tmp_path):
+    script = r'''
+set -euo pipefail
+SCRIPT_DIR=$PWD
+SWARM_PYTHON=$1
+source "$2"
+MODULES=(gateway web)
+declare -A DEPLOY_VARS=([HOME]="$PWD" [GATEWAY_HOST]=localhost [GATEWAY_PORT]=19001
+    [WEB_HOST]=localhost [WEB_PORT]=19000 [AGENTOS_WORKSPACE_AFFINITY]=true
+    [AGENTOS_NODE_IP]="$3" [AGENTOS_WORKSPACE_API_PORT]=18889 [AGENTOS_WORKSPACE_API_TLS]=true
+    [AGENTOS_WORKSPACE_API_TLS_CA]=/ca [AGENTOS_WORKSPACE_API_TLS_CERT]=/cert
+    [AGENTOS_WORKSPACE_API_TLS_KEY]=/key)
+gateway_service_name() { echo gateway; }
+web_service_name() { echo web; }
+gateway_has_systemd() { return 0; }
+exec_on_host() { :; }
+copy_to_host() { cp "$2" "$PWD/${phase}-${service}"; }
+swarm_export_gateway_tls_environment() { :; }
+phase=multi
+swarm_export_environment
+swarm_prepare_service_environment
+bash -c 'test "$AGENTOS_WORKSPACE_AFFINITY" = true && test "$AGENTOS_NODE_IP" = "$1"' _ "$3"
+phase=single
+unset 'DEPLOY_VARS[AGENTOS_WORKSPACE_AFFINITY]'
+swarm_export_environment
+swarm_prepare_service_environment
+test -z "${AGENTOS_WORKSPACE_API_TLS_KEY:-}${AGENTOS_WORKSPACE_AFFINITY:-}${AGENTOS_NODE_IP:-}"
+'''
+    result = subprocess.run(["bash", "-c", script, "_", sys.executable, HANDLER, TEST_IP],
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    gateway = (tmp_path / "multi-gateway").read_text()
+    assert 'Environment="AGENTOS_WORKSPACE_AFFINITY=true"' in gateway
+    assert f'Environment="AGENTOS_NODE_IP={TEST_IP}"' in gateway
+    assert 'Environment="AGENTOS_WORKSPACE_API_TLS_KEY=/key"' in gateway
+    for name in ("multi-web", "single-gateway", "single-web"):
+        assert "AGENTOS_WORKSPACE_" not in (tmp_path / name).read_text()
 
 
 def test_plaintext_deployment_writes_empty_gateway_tls_env(tmp_path: Path) -> None:

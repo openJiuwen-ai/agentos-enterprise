@@ -524,6 +524,7 @@ def main():
     sub.add_parser("local-ip", help="Print local IP")
     sub.add_parser("is-etcd-node", help="Exit 0 if local IP is in etcd_nodes")
     sub.add_parser("is-master-node", help="Exit 0 if local IP is in master_nodes")
+    sub.add_parser("swarm-role", help="Print worker, master or mixed-master for Gateway placement")
     sub.add_parser("etcd-name", help="Print etcd node name for this host")
     sub.add_parser("initial-cluster", help="Print etcd --initial-cluster value")
     sub.add_parser("coordinator-ip", help="Print master_nodes[0]")
@@ -562,6 +563,16 @@ def main():
         sys.exit(0 if is_etcd_node(local_ip, cluster) else 1)
     if args.cmd == "is-master-node":
         sys.exit(0 if is_master_node(local_ip, cluster) else 1)
+    if args.cmd == "swarm-role":
+        masters = set(cluster["master_nodes"])
+        workers = set(cluster.get("cluster_nodes", [])) - masters
+        if not is_master_node(local_ip, cluster):
+            _LOGGER.info("worker")
+        elif len(masters) > 1 and workers:
+            _LOGGER.info("mixed-master")
+        else:
+            _LOGGER.info("master")
+        return
     if args.cmd == "etcd-name":
         idx = find_local_match_index(local_ip, cluster["etcd_nodes"])
         if idx < 0:
