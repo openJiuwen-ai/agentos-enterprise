@@ -40,9 +40,6 @@ CONCH_ARCHIVE_ROOT=""           # conch archive.tar.gz 解压根目录（pack �
 ETCD_ARCHIVE_ROOT=""            # 固定版本 etcd 下载目录（含目标架构压缩包及来源信息）
 ETCD_ARCHIVE=""
 
-CREDENTIAL_ROUTER_BASE=""       # credential_router archive 下载基址（configure_* 设置）
-CREDENTIAL_ROUTER_ARCHIVE_ROOT=""  # credential_router archive.tar.gz 解压根目录（pack 取 credential-router*.tar.gz，平台相关）
-
 # CredVault 制品。每次构建都从 AtomGit Release 固定 tag 直接下载目标架构 RPM，
 # 解包并重打成 release tarball，放入 AgentOS-Server 根目录。
 CREDSVAULT_BASE=""        # CredVault AtomGit release 下载基址（configure_* 设置）
@@ -119,7 +116,6 @@ configure_daily() {
   AGENT_DX_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-dx/artifacts/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
-  CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDSVAULT_BASE="https://atomgit.com/yinxyww/AgentSecurity/releases/download"
 
 }
@@ -129,7 +125,6 @@ configure_release() {
   AGENT_DX_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-dx/artifacts/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   AGENT_GATEWAY_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-protocol/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CONCH_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/conch/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
-  CREDENTIAL_ROUTER_BASE="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/credential_router/package/${BUILD_TYPE}/${BUILD_TARGET}/last_successful_build"
   CREDSVAULT_BASE="https://atomgit.com/yinxyww/AgentSecurity/releases/download"
 
 }
@@ -380,35 +375,6 @@ build_erofs() {
   echo "  erofs artifact staged: ${dest}"
 }
 
-build_credential_router() {
-  echo "==> build_credential_router (${BUILD_TYPE})"
-
-  # 下载 archive.tar.gz 到带时间戳的临时目录解压（与 build_agent_dx/build_jiuwenswarm 同模式）
-  # credential_router 产物为 tar.gz：archive/<arch>/credential-router*.tar.gz（平台相关，按 ${ARCH} 取）
-  local timestamp tmp_dir archive_url
-  timestamp="$(date +%Y%m%d%H%M%S)"
-  tmp_dir="${BUILD_DIR}/tmp_credential_router_${timestamp}"
-  archive_url="${CREDENTIAL_ROUTER_BASE}/archive.tar.gz"
-
-  mkdir -p "${tmp_dir}"
-  download_file "${archive_url}" "${tmp_dir}/archive.tar.gz"
-
-  tar --atime-preserve -xzf "${tmp_dir}/archive.tar.gz" -C "${tmp_dir}"
-  rm -f "${tmp_dir}/archive.tar.gz"
-
-  # archive.tar.gz 含 archive/ 顶层目录
-  CREDENTIAL_ROUTER_ARCHIVE_ROOT="${tmp_dir}"
-  if [[ -d "${tmp_dir}/archive" ]]; then
-    CREDENTIAL_ROUTER_ARCHIVE_ROOT="${tmp_dir}/archive"
-  fi
-
-  # 校验平台目录存在（按 ${ARCH} 取平台相关 credential-router*.tar.gz）
-  if [[ ! -d "${CREDENTIAL_ROUTER_ARCHIVE_ROOT}/${ARCH}" ]]; then
-    echo "error: ${ARCH} directory not found in ${CREDENTIAL_ROUTER_ARCHIVE_ROOT}" >&2
-    return 1
-  fi
-}
-
 prepare_core_wheel() {
   SELECTED_CORE_WHEEL=""
   if [[ -z "${OPENJIUWEN_VERSION}" ]]; then
@@ -640,15 +606,6 @@ pack() {
   mkdir -p "${server_staging}/erofs"
   cp -a "${BUILD_DIR}/erofs/." "${server_staging}/erofs/"
 
-  # credential_router：平台相关 credential-router 开头的 .tar.gz 从 credential_router archive ${ARCH} 目录取（build_credential_router 已校验目录），打入 server 包根目录与各 whl/rpm 同级
-  cp -p "${CREDENTIAL_ROUTER_ARCHIVE_ROOT}/${ARCH}"/credential-router*.tar.gz "${server_staging}/"
-  # 平台无关（none）credential-router*.tar.gz 在 archive 根目录，如有则一并打入（当前 credential_router archive 无 none tar.gz，跳过）
-  local none_credential_router
-  for none_credential_router in "${CREDENTIAL_ROUTER_ARCHIVE_ROOT}"/credential-router*.tar.gz; do
-    [[ -e "${none_credential_router}" ]] || continue
-    cp -p "${none_credential_router}" "${server_staging}/"
-  done
-
   cp -p "${CREDSVAULT_ARCHIVE}" "${server_staging}/"
 
   cp -a "${DEPLOY_DIR}/." "${server_staging}/deploy/"
@@ -693,7 +650,6 @@ collect_buildinfo() {
     "agent-dx|${AGENT_DX_ARCHIVE_ROOT}"
     "agent-gateway|${AGENT_GATEWAY_ARCHIVE_ROOT}"
     "conch|${CONCH_ARCHIVE_ROOT}"
-    "credential-router|${CREDENTIAL_ROUTER_ARCHIVE_ROOT}"
     "etcd|${ETCD_ARCHIVE_ROOT}"
   )
 
@@ -766,7 +722,6 @@ main() {
   build_a4p_wheels                      # 构建 A4P 并下载目标架构的离线依赖
   build_conch                          # 下载并解压 OBS archive.tar.gz（conch 沙箱模块 rpm）
   build_erofs                          # 生成独立的 server 包 erofs/<variant>/erofs.ko
-  build_credential_router             # 下载并解压 OBS archive.tar.gz（credential-router 平台相关 tar.gz）
   build_credsvault                    # 校验/下载 CredVault 制品（tarball 或远端 RPM）
   pack                                 # 组装 client/server 两个 tgz 产物
   collect_buildinfo                    # 收集各子模块 buildinfo + agent-os 主仓 buildinfo(CI 生成) 一起打包到 AgentOS-Buildinfo.tgz
