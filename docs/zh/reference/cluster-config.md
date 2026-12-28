@@ -36,11 +36,32 @@ cluster:
 
 | 模块 | 配置方式 | 关键项 |
 |------|----------|--------|
+| afs | `deploy/afs/afs.conf` | [新建工作区初始化](#afs-工作区初始化) |
 | jiuwenbox | `deploy/jiuwenbox/default-policy.yaml` | policy 模板（`__JIUWENSWARM_EXTENSIONS_DIR__` 启动时自动替换） |
 | agent-runtime | `.env.custom` + config.yaml | `PYTHON_VERSION`（默认 3.11）、下表工具参数；tracing 使用 config.yaml 顶层 `trace_otlp_endpoints`，详见 [ADX 运行时部署](../../../deploy/agent-runtime/README.adx.zh.md) |
 | etcd | 环境变量 | `YR_ETCD_CLIENT_PORT`（默认 32379） |
 | agent-gateway | 环境变量 | `A2X_REGISTRY_PORT`（默认 4003）、`A2X_REGISTRY_TLS_*`（三者齐全开启 mTLS） |
 | jiuwenswarm | `deploy/jiuwenswarm/.env.custom` | 见下表 |
+
+## AFS 工作区初始化
+
+新包的 `deploy/afs/afs.conf` 默认开启本地初始化。非空同名环境变量优先。
+
+```bash
+AFS_WORKSPACE_INIT_ENABLED="yes"
+```
+
+部署脚本在各节点的 `node.toml` 中写入 `[ownerfs_workspace_init]` 和 `enabled = true`。开关设为 `no` 或旧配置缺少开关时，省略整个配置段，AFS 默认关闭。
+
+仅新建工作区时，归属节点从本机 `/root/.jiuwenswarm/` 读取以下内容，写入工作区的 `.jiuwenswarm/`。
+
+- 将 `config/agentos-user-template.yaml` 和 `config/agentos-user-template.env` 分别复制为 `config/config.yaml` 和 `config/.env`。
+- 递归复制 `agent/workspace/`，包含隐藏文件。请确认其中的内容适合分发给所有用户。
+- 创建空的 `agent/sessions/`、`agent/.checkpoint/`、`agent/.logs/`、`.agent_teams/agent_groups/built_in/` 和 `.agent_teams/agent_groups/local/`。其他内容不复制。
+
+各候选归属节点须准备好两份用户模板和 `agent/workspace/`。缺少任一项，或复制范围内含符号链接或特殊文件时，创建失败，修复后可重试。使用 `AFS_CREATE_MODE=fuse` 时，部署脚本通过 util-linux 的 `setpriv` 以目标 UID/GID 创建工作区。
+
+重新安装会用新包的 `afs.conf` 替换旧配置。分阶段升级时先在新包的 `deploy/afs/afs.conf` 中设为 `no`。所有节点升级并准备好模板后，在 `~/.agentos/deploy/afs/afs.conf` 中开启并重启。回退旧二进制前先关闭并重新生成配置。
 
 ## jiuwenswarm 关键配置（.env.custom）
 

@@ -65,6 +65,7 @@ _afs_load_config() {
     local _env_meta_grpc="${AFS_META_GRPC_PORT:-}" _env_meta_rest="${AFS_META_REST_PORT:-}"
     local _env_node_grpc="${AFS_NODE_GRPC_PORT:-}" _env_node_rest="${AFS_NODE_REST_PORT:-}"
     local _env_api_listen="${AFS_WORKSPACE_API_LISTEN:-}" _env_api_enabled="${AFS_WORKSPACE_API_ENABLED:-}"
+    local _env_init_enabled="${AFS_WORKSPACE_INIT_ENABLED:-}"
     local _env_egress="${AFS_EGRESS_ROOT:-}" _env_data="${AFS_DATA_ROOT:-}"
     local _env_outlet_users="${AFS_OUTLET_USERS_ROOT:-}" _env_outlet_import="${AFS_OUTLET_IMPORT_ROOT:-}"
     local _env_outlet_interval="${AFS_OUTLET_MIRROR_INTERVAL_MS:-}"
@@ -108,6 +109,7 @@ _afs_load_config() {
     [ -n "${_env_node_rest}" ] && AFS_NODE_REST_PORT="${_env_node_rest}"
     [ -n "${_env_api_listen}" ] && AFS_WORKSPACE_API_LISTEN="${_env_api_listen}"
     [ -n "${_env_api_enabled}" ] && AFS_WORKSPACE_API_ENABLED="${_env_api_enabled}"
+    [ -n "${_env_init_enabled}" ] && AFS_WORKSPACE_INIT_ENABLED="${_env_init_enabled}"
     [ -n "${_env_egress}" ] && AFS_EGRESS_ROOT="${_env_egress}"
     [ -n "${_env_outlet_users}" ] && AFS_OUTLET_USERS_ROOT="${_env_outlet_users}"
     [ -n "${_env_outlet_import}" ] && AFS_OUTLET_IMPORT_ROOT="${_env_outlet_import}"
@@ -162,6 +164,7 @@ _afs_load_config() {
     : "${AFS_NODE_REST_PORT:="7501"}"
     : "${AFS_WORKSPACE_API_LISTEN:="127.0.0.1:18889"}"
     : "${AFS_WORKSPACE_API_ENABLED:="yes"}"   # 与 afs.conf 同步：API 已落地，默认开
+    : "${AFS_WORKSPACE_INIT_ENABLED:="no"}"  # 旧 afs.conf 缺省关闭，新包由 afs.conf 显式开启
     : "${AFS_EGRESS_ROOT:="/home/agentos/users"}"
     : "${AFS_OUTLET_IMPORT_ROOT:="/run/afs/imports"}"
     : "${AFS_OWNERFS_MOUNT:="/run/afs/ownerfs"}"
@@ -201,6 +204,7 @@ _afs_load_config() {
     case "${AFS_ENABLED}" in yes|no|auto) ;; *) error "Invalid AFS_ENABLED: ${AFS_ENABLED} (auto/yes/no)" ;; esac
     case "${AFS_USE_SYSTEMD}" in yes|no|auto) ;; *) error "Invalid AFS_USE_SYSTEMD: ${AFS_USE_SYSTEMD} (auto/yes/no)" ;; esac
     case "${AFS_WORKSPACE_API_ENABLED}" in yes|no) ;; *) error "Invalid AFS_WORKSPACE_API_ENABLED: ${AFS_WORKSPACE_API_ENABLED} (yes/no)" ;; esac
+    case "${AFS_WORKSPACE_INIT_ENABLED}" in yes|no) ;; *) error "Invalid AFS_WORKSPACE_INIT_ENABLED: ${AFS_WORKSPACE_INIT_ENABLED} (yes/no)" ;; esac
     case "${AFS_USE_ADXCTL}" in yes|no) ;; *) error "Invalid AFS_USE_ADXCTL: ${AFS_USE_ADXCTL} (yes/no)" ;; esac
     case "${AFS_META_STORE}" in local-file|etcd) ;; *) error "Invalid AFS_META_STORE: ${AFS_META_STORE} (local-file/etcd)" ;; esac
     case "${AFS_NFS_EXPORT_FSID}" in ''|*[!0-9]*) error "Invalid AFS_NFS_EXPORT_FSID: ${AFS_NFS_EXPORT_FSID} (non-negative integer)" ;; esac
@@ -861,8 +865,12 @@ EOF
     # workspace API 段（AFS_WORKSPACE_API_ENABLED=yes 时）+ workspace 默认属主
     _afs_render_workspace_api "${out}"
     _afs_render_workspace_defaults "${out}"
+    if [ "${AFS_WORKSPACE_INIT_ENABLED}" = "yes" ]; then
+        _afs_toml_append_section "${out}" "[ownerfs_workspace_init]
+enabled = true" || return 1
+    fi
     chmod 644 "${out}"
-    _afs_validate_toml "${AFS_ROOT}/bin/afs-node" "${out}" "afs-node"
+    _afs_validate_toml "${AFS_ROOT}/bin/afs-node" "${out}" "afs-node" "${AFS_WORKSPACE_INIT_ENABLED}"
 }
 
 _afs_export_active() {
@@ -1935,11 +1943,16 @@ _afs_create_workspace() {
         _afs_ownerfs_mount_ok \
             || error "OwnerFs FUSE not mounted at $(_afs_fuse_mount) (afs-node / fuse mount not ready?); refusing to create workspace '${owner}' on an unmounted tmpfs dir"
         if [ ! -d "${fuse_dir}" ]; then
-            mkdir "${fuse_dir}" 2>/dev/null \
-                || error "FUSE mkdir failed for '${owner}' at ${fuse_dir} (EBUSY = same-name claim in progress; retry)"
+            # FUSE uses the caller's identity for the whole tree. Only mkdir
+            # needs permission to write the root-owned 0755 mount point.
+            if [ "${AFS_WORKSPACE_INIT_ENABLED}" = "yes" ]; then
+                setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+                    --inh-caps=+dac_override --ambient-caps=+dac_override \
+                    -- /usr/bin/mkdir -m 0700 -- "$fuse_dir"
+            else
+                mkdir "${fuse_dir}" 2>/dev/null
+            fi || error "FUSE mkdir failed for '${owner}' at ${fuse_dir} (EBUSY = same-name claim in progress; retry)"
         fi
-        # Fix ownership of empty dirs (FUSE mkdir uses the invoker's uid; moved data keeps
-        # its original agentos ownership via mv/rsync, only bare workspaces need this)
         if [ "$(stat -c %u:%g "$fuse_dir")" != "$uid:$gid" ]; then
             chown "$uid:$gid" "$fuse_dir" || error "Cannot set owner of $fuse_dir to $uid:$gid"
         fi

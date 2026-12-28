@@ -1160,6 +1160,17 @@ def write_user_template(config, settings):
     return path
 
 
+def write_user_env_template(template, env_file, settings):
+    # AFS can read the published seed while deployment is refreshing it.
+    with tempfile.TemporaryDirectory(dir=template.parent) as temporary:
+        seed = Path(temporary) / ".env"
+        write_private(seed, env_file.read_text(), mode=0o600)
+        update_environment(seed, settings, migrated_conch=settings["runtime"].get("_conch_tool_fallback", False))
+        owner = template.stat()
+        os.chown(seed, owner.st_uid, owner.st_gid)
+        os.replace(seed, template.with_suffix(".env"))
+
+
 def ready(settings, timeout=60):
     """Check authenticated ADX API access, not a legacy frontend TCP socket."""
     url = settings["ingress_url"].rstrip("/")
@@ -1344,18 +1355,7 @@ def configure(settings):
         write_private(env_file, custom.read_text() if custom.exists() else "")
     migrate_python_environment(custom)
     update_environment(env_file, settings, service=True)
-    # Prepare the dotenv seed for application workspace initialization.
-    seed_env = template.with_suffix('.env')
-    write_private(seed_env, env_file.read_text(), mode=0o600)
-    if settings["runtime"].get("_conch_tool_fallback"):
-        from dotenv import dotenv_values, unset_key
-        seed_values = dotenv_values(seed_env, interpolate=False)
-        for key in ("TOOL_SANDBOX_TYPE", "TOOL_SANDBOX_EXECUTOR", "TOOL_SANDBOX_IMAGE"):
-            if key in seed_values:
-                unset_key(str(seed_env), key)
-    update_environment(seed_env, settings)
-    owner = template.stat()
-    os.chown(seed_env, owner.st_uid, owner.st_gid)
+    write_user_env_template(template, env_file, settings)
     # Existing users retain model/IAM/session configuration and all data files.
     from agent_gateway.extensions.adx.config import MIGRATION_ERROR_FILE
     import portalocker

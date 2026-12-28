@@ -36,11 +36,32 @@ Existing accounts keep their UID and GID. If the `agentos` group is missing, the
 
 | Module | Configuration | Key items |
 |--------|---------------|-----------|
+| afs | `deploy/afs/afs.conf` | [Workspace initialization](#afs-workspace-initialization) |
 | jiuwenbox | `deploy/jiuwenbox/default-policy.yaml` | policy template (`__JIUWENSWARM_EXTENSIONS_DIR__` replaced at start) |
 | agent-runtime | `.env.custom` and `config.yaml` | `PYTHON_VERSION` (default 3.11), tool inputs below, and `trace_otlp_endpoints` for tracing; see the [ADX runtime guide](../../../deploy/agent-runtime/README.adx.zh.md) |
 | etcd | env vars | `YR_ETCD_CLIENT_PORT` (default 32379) |
 | agent-gateway | env vars | `A2X_REGISTRY_PORT` (default 4003), `A2X_REGISTRY_TLS_*` (mTLS enabled when all three are set) |
 | jiuwenswarm | `deploy/jiuwenswarm/.env.custom` | see below |
+
+## AFS workspace initialization
+
+New packages enable local initialization in `deploy/afs/afs.conf`. A nonempty environment variable of the same name takes precedence.
+
+```bash
+AFS_WORKSPACE_INIT_ENABLED="yes"
+```
+
+The deployment script writes `enabled = true` under `[ownerfs_workspace_init]` in each node’s `node.toml`. Setting the switch to `no` or using a legacy configuration without the switch omits the whole section. AFS defaults to disabled.
+
+Only when creating a workspace, the Home node reads from its local `/root/.jiuwenswarm/` and populates the workspace’s `.jiuwenswarm/` as follows.
+
+- Copy `config/agentos-user-template.yaml` to `config/config.yaml` and `config/agentos-user-template.env` to `config/.env`.
+- Recursively copy `agent/workspace/`, including hidden files. Check that its contents are suitable for all users.
+- Create empty `agent/sessions/`, `agent/.checkpoint/`, `agent/.logs/`, `.agent_teams/agent_groups/built_in/` and `.agent_teams/agent_groups/local/` directories. Skip everything else.
+
+Prepare both user templates and `agent/workspace/` on every eligible Home node. If any are missing or the selected content includes symbolic links or special files, creation fails. Correct the source and retry. With `AFS_CREATE_MODE=fuse`, the deployment script uses util-linux `setpriv` to create the workspace with the target UID and GID.
+
+Reinstalling replaces the existing `afs.conf` with the copy in the new package. For a staged upgrade, set the switch to `no` in the new package’s `deploy/afs/afs.conf`. Once all nodes are upgraded and templates are ready, enable it in `~/.agentos/deploy/afs/afs.conf` and restart AgentOS. Disable the switch and regenerate the configuration before rolling back to an older binary.
 
 ## jiuwenswarm key configuration (.env.custom)
 
