@@ -72,7 +72,7 @@ bash deploy/agentos.sh up         # 按顺序部署全部应用组件
 bash deploy/agentos.sh status
 ```
 
-确认各预期角色的组件状态及服务可达；`status` 是运行探测，业务验收还需实际发起一次 Agent 请求并确认执行结果。19000 是 Gateway HTTP/WebSocket 入口，前端由独立管理面提供；安装 Client 包中匹配平台的 TUI 或使用已有管理面，按相应版本连接并验证 Agent 请求。
+确认各预期角色的组件状态及服务可达。`status` 只探测运行状态。Gateway WebChannel 默认使用 19000 端口，启用证书时仅供本机 Nginx 回源，外部通过 HTTPS/WSS 访问 Nginx。前端由独立管理面提供。安装 Client 包中匹配平台的 TUI 或使用已有管理面，按相应版本连接并验证 Agent 请求。
 
 ## 停止与清理
 
@@ -85,7 +85,7 @@ bash deploy/agentos.sh uninstall  # 卸载全部 whl 包（须与 install 同一
 ## 常见问题
 
 - **`up` 提示 etcd 不可达**：先执行 `bash deploy/agentos.sh init`。
-- **Gateway 无法从外部访问**：检查 `config.yaml` 是否误填 `127.0.0.1`；确认防火墙放通 19000 端口。
+- **从外部无法访问 Gateway Web 时**，如果已启用证书，请检查 Nginx 入口和到 `127.0.0.1:WEB_PORT` 的 TLS 连接。无证书时，检查 `WEB_HOST`、`WEB_PORT` 和防火墙配置。
 - **up 中断于沙箱镜像准备**：检查 Docker 可用性和镜像访问。部署先加载已有离线归档，默认工具镜像缺失时再 pull，见[部署配置参考](../reference/cluster-config.md)。
 - 更多排障与参数细节见[部署指南](../../../deploy/README.zh.md)。
 

@@ -5,14 +5,14 @@
 | Component | systemd Unit | Port | Bind Address | Protocol | Semantics |
 |---|---|---|---|---|---|
 | Gateway | jiuwenswarm-gateway | **19001** | 0.0.0.0 (default, configurable) | As defined by the delivered Gateway | Gateway client ingress |
-| Gateway Web/WS | jiuwenswarm-gateway | **19000** | Defaults to 0.0.0.0 without certificates. With certificates, 127.0.0.1 and the node IP | HTTPS/WSS on loopback and optional legacy HTTP/WS on the node IP | [Gateway WebChannel configuration](cluster-config.md) |
+| Gateway Web/WS | jiuwenswarm-gateway | **19000** | With certificates, loopback only (`127.0.0.1`). Otherwise, `0.0.0.0` by default | HTTPS/WSS from Nginx with certificates. Otherwise, HTTP/WS | [Gateway WebChannel configuration](cluster-config.md) |
 | JiuwenSwarm Static Web | jiuwenswarm-web | **5173** | 0.0.0.0 | HTTP | Started only by an explicit `up web` for debugging; not deployed by default on AgentOS (the management plane serves the frontend) |
 | Business SSH (optional) | Business component | **2223** | Component-specific | SSH | Deployment provides the SSH_PORT default; actual listener and enablement depend on delivered components |
 | A2X Registry | agent-gateway module | **4003** | Ingress VIP | HTTP or HTTPS (mTLS) | agent-registry |
 | ADX Data-Plane Ingress | agentos-adx-ingress | **8080** | sandbox bridge IP | HTTP | Sandbox-side entry |
 | ADX Data-Plane Ingress (local) | agentos-adx-ingress | **8080** | 127.0.0.1 | HTTP | Local full-route entry |
 | Workspace API | agentos-afs-node / agentos-workspace | **18889** | 127.0.0.1 | HTTPS (mTLS) for AFS with certificates, HTTP for AFS without certificates or autofs-nfs | Workspace management API |
-| Third-party agent instances (reserved) | — | **19101–19200** | host IP | — | Reserved range: northbound listen ports allocated for third-party agent instances; conflicts arise if other services occupy the range |
+| Third-party agent `web_proxy` (reserved) | jiuwenswarm-gateway | **19101–19200** | With certificates, loopback only (`127.0.0.1`). Otherwise, `listen_host` | HTTPS/WSS from Nginx with certificates. Otherwise, HTTP/WS | Registry assigns dynamic ports. Keep this range free |
 | JiuwenSwarm A2A Service | jiuwenswarm-gateway | **19100** | 127.0.0.1 | HTTP | A2A protocol service (disabled by default; fixed port excluded from allocation) |
 | a2x-registry (standalone) | — | **8000** | 0.0.0.0 | HTTP/REST | Standalone default port; fixed to 4003 in the AgentOS integrated deployment |
 

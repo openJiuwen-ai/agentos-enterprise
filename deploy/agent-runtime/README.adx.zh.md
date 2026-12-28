@@ -6,13 +6,13 @@ AgentServer 默认使用 Supervisor；工具后端沿用
 切换后端时需同时选择该后端支持的镜像或已注册绑定。
 ADX 通用组件的旧配置默认行为保持不变，本目录显式生成 AgentOS 所需策略。
 
-无证书时 Gateway 的 WebChannel 默认监听 `0.0.0.0:19000`。启用证书后，HTTPS/WSS 绑定
-`127.0.0.1`，同端口的 HTTP/WS 兼容入口默认绑定 `ADX_NODE_IP`，可在 `.env.custom`
-用 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 指定本机 IPv4 地址或设为 `off` 关闭。
+无证书时 Gateway 的 WebChannel 默认监听 `0.0.0.0:19000`，第三方 `web_proxy` 沿用配置的监听和通告地址。
+启用证书后，WebChannel 和 `web_proxy` 动态端口仅在 `127.0.0.1` 上提供 HTTPS/WSS。
+升级前请确认平台已配置 Nginx 到本机各端口的 TLS 回源，第三方页面跳转已改用 Nginx 入口。
 AgentOS 前端由管理面提供，Swarm 静态 Web 服务（`jiuwenswarm-web`）默认不部署；
 仅显式执行 Swarm 制品的 `deploy.sh up web` 做浏览器直访调试时，
-才会在 `0.0.0.0:5173` 启动并代理到 `127.0.0.1:19000`。
-监听地址和端口沿用 `.env.custom` 的 `GATEWAY_HOST/PORT`、`WEB_HOST/PORT`、
+才会在 `0.0.0.0:5173` 启动。
+监听配置沿用 `.env.custom` 的 `GATEWAY_HOST/PORT`、`WEB_HOST`（仅无证书时生效）、`WEB_PORT`、
 `WEB_STATIC_HOST/PORT`；`FRONTEND_HOST/PORT` 作为静态 Web 的历史别名继续接受。
 
 部署输入由 `deploy/jiuwenswarm/.env.custom` 和已安装的 `.env` 提供。

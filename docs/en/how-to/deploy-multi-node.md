@@ -71,7 +71,9 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # replace with this machine's IP;
 
 ## Step 5: Verify
 
-Run `bash deploy/agentos.sh status` on each node and check expected role-specific states. Port 19000 is Gateway HTTP/WebSocket ingress. The frontend is supplied by the separate management plane; static Web on 5173 is disabled by default. Verify an actual Agent request using TUI or the management plane.
+Run `bash deploy/agentos.sh status` on each node and check the expected state for its role. Only the master holding the VIP starts Gateway. Without certificates, WebChannel serves HTTP/WS on port 19000 by default. With certificates, WebChannel and the dynamic WebProxy ports listen only on `127.0.0.1`. Verify HTTPS/WSS and third-party page redirects through Nginx.
+
+The management plane provides the frontend. The static web service on port 5173 is disabled by default. Send an Agent request through the TUI or management plane to verify execution.
 
 ## Teardown (reverse order)
 

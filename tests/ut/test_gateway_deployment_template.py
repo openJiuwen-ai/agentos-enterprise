@@ -80,6 +80,25 @@ def test_new_gateway_retains_agentos_web_proxy_defaults(deployment):
     assert actual["sandbox"]["enabled"] is True
 
 
+def test_web_tls_overrides_only_managed_proxy_bind_address(deployment, monkeypatch):
+    settings, _ = deployment
+    settings["gateway"]["web_tls"] = True
+    source = deploy.as_full_template(settings)
+    # Load the actual migration module after rendering the fixture template.
+    monkeypatch.setattr(deploy, "__file__", SPEC.origin)
+    settings["runtime"].update(user="", local_image_bindings_file="")
+    original = source["channels"]["web_proxy"].copy()
+    rendered = deploy.gateway_config(source, settings, deployment_owned=True)
+    assert rendered["channels"]["web_proxy"] == {**original, "listen_host": "127.0.0.1"}
+    assert rendered["channels"]["ssh"] == source["channels"]["ssh"]
+    assert source["channels"]["web_proxy"] == original
+    assert deploy.gateway_config(source, settings)["channels"]["web_proxy"] == original
+    disabled = {"channels": {"web_proxy": {"enabled": False}}}
+    assert deploy.gateway_config(disabled, settings, deployment_owned=True)["channels"] == disabled["channels"]
+    settings["gateway"]["web_tls"] = False
+    assert deploy.gateway_config(source, settings, deployment_owned=True)["channels"]["web_proxy"] == original
+
+
 def test_gateway_regeneration_uses_new_template_not_installed_yaml(deployment):
     settings, template = deployment
     installed = deploy.data_directory(settings) / "config/config.yaml"

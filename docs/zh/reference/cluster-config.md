@@ -49,8 +49,7 @@ cluster:
 | `MODEL_PROVIDER` / `MODEL_NAME` / `API_BASE` / `API_KEY` | 大模型接口配置（`API_KEY` 请替换为你的密钥） |
 | `EMBED_MODEL` / `EMBED_API_BASE` / `EMBED_API_KEY` | 向量模型接口配置 |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | Gateway TUI/ACP 监听地址 / 端口；无已安装值和显式覆盖时为 `0.0.0.0:19001` |
-| `WEB_HOST` / `WEB_PORT` | 无证书时为单个 HTTP/WS 入口，默认 `0.0.0.0:19000`。启用证书后 HTTPS/WSS 固定绑定 `127.0.0.1`，端口沿用 `WEB_PORT` |
-| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | 仅在证书模式下为旧客户端提供同端口的 HTTP/WS 入口。留空使用当前节点业务 IPv4（`ADX_NODE_IP`），可填本机具体 IPv4 或 `off` 关闭 |
+| `WEB_HOST` / `WEB_PORT` | 无证书时，HTTP/WS 监听 `WEB_HOST:WEB_PORT`，默认 `0.0.0.0:19000`。启用证书后，部署保留 `WEB_HOST` 原值，HTTPS/WSS 仅监听 `127.0.0.1:WEB_PORT` |
 | `WEB_STATIC_HOST` / `WEB_STATIC_PORT` | 可选静态 Web 的监听配置，默认端口 5173；仅显式执行 Swarm `deploy.sh up web` 时启动 |
 | `ETCD_ENDPOINTS` | Cron etcd 地址，留空时自动从 `config.yaml` 拼接 |
 | `TOOL_SANDBOX_ENABLE` / `TOOL_SANDBOX_EXECUTOR` | 工具开关及运行时，默认 `true`、`runsc`；历史 `docker` 映射为 runsc |
@@ -60,7 +59,9 @@ cluster:
 | `AGENTOS_AGENT_NETWORK_PROFILE` / `TOOL_SANDBOX_NETWORK_PROFILE` | AgentServer 与工具分别选择 N0/N1/N2 网络档位，实际支持范围取决于运行时 |
 | `AGENTOS_ALLOWED_INTERNAL_ORIGINS` / `TOOL_SANDBOX_ALLOWED_ORIGINS` | 额外网络白名单，值为 JSON 数组 |
 
-兼容入口传输明文，不执行 TLS 客户端证书检查。请仅允许受信业务网络访问。升级客户端后，在各 master 的 `~/.agentos/deploy/jiuwenswarm/.env.custom` 设置 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=off`，经 AgentOS 重启重新渲染。该变量不继承旧 `.env` 地址。多机环境中 VIP 与节点 IP 不同时，依赖 VIP 的旧探针需要同步调整。
+启用证书时，部署脚本向 Gateway 传入 `WEB_HOST=127.0.0.1`，并为已启用的第三方 Web 代理设置 `web_proxy.listen_host=127.0.0.1`，保留 `advertise_host` 原值。原 `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` 设置不再生效。
+
+证书模式下，外部用户通过 HTTPS/WSS 访问 Nginx。升级前请确认 Nginx 已配置到本机 `WEB_PORT` 和第三方动态端口的 TLS 回源，第三方页面跳转已改用 Nginx 入口。Gateway 和部署脚本须配套升级或回退。执行 `agentos.sh restart`（服务运行中）或 `agentos.sh up`（服务已停止）重新渲染配置。
 
 其他部署输入优先使用非空 `.env.custom`，再使用已安装 `.env`，最后使用部署默认值。
 节点地址、挂载、凭据路径及 Local rootfs 元数据由部署上下文推导。

@@ -71,7 +71,9 @@ bash deploy/agentos.sh up --ip 192.168.100.1   # 请替换为本机 IP；单网�
 
 ## 第 5 步：验证
 
-各节点执行 `bash deploy/agentos.sh status`，核对预期角色状态；19000 为统一 Gateway HTTP/WebSocket 入口。前端由独立管理面提供，默认不部署 5173 静态 Web；还需用 TUI/管理面发起 Agent 请求验证实际执行。
+各节点执行 `bash deploy/agentos.sh status`，核对预期角色状态。仅持有 VIP 的 master 启动 Gateway。无证书时，WebChannel 默认在 19000 端口提供 HTTP/WS。启用证书时，WebChannel 和第三方 WebProxy 动态端口都只监听 `127.0.0.1`，请通过 Nginx 验证 HTTPS/WSS 和第三方页面跳转。
+
+前端由独立管理面提供，默认不部署 5173 静态 Web。还需用 TUI 或管理面发起 Agent 请求验证实际执行。
 
 ## 拆除（逆序）
 

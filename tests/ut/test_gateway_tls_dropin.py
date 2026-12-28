@@ -8,7 +8,6 @@ import io
 import ipaddress
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import unittest
@@ -26,7 +25,6 @@ TEST_NETWORK = ipaddress.IPv4Network((0xC0000200, 24))  # RFC 5737 TEST-NET-1
 UPDATED_NODE_IP = str(TEST_NETWORK[7])
 OVERRIDE_IP = str(TEST_NETWORK[8])
 INGRESS_VIP = str(TEST_NETWORK[99])
-MULTICAST_IP = str(ipaddress.IPv4Address(socket.INADDR_ALLHOSTS_GROUP & 0xFFFFFFFF))
 
 CONFIGURE_SPEC = importlib.util.spec_from_file_location(
     "gateway_tls_configure", ROOT / "deploy" / "agent-runtime" / "configure.py"
@@ -281,12 +279,13 @@ def test_web_listener_upgrade_and_rollback(tmp_path, monkeypatch, capsys, previo
     custom = tmp_path / ".env.custom"
     env = tmp_path / ".jiuwenswarm/config/.env"
     env.parent.mkdir(parents=True)
-    env.write_text(f"WEB_HOST={previous_host}\nWEB_PORT=19042\n")
     token = tmp_path / "token"
     token.write_text("test-token")
     key = "AGENT_GATEWAY_WEB_PLAINTEXT_HOST"
 
-    def render(expected_host, expected_plain, override="", *, tls=True, node=TEST_IP):
+    env.write_text(f"WEB_HOST={previous_host}\nWEB_PORT=19042\n{key}={TEST_IP}\n")
+
+    def render(expected_host, override="", *, tls=True, node=TEST_IP):
         custom.write_text(f"{key}={override}\n")
         settings = deploy.deployment_context({"token_file": str(token)}, {
             "ADX_CONFIG_DIR": str(tmp_path), "ADX_GATEWAY_HOME": str(tmp_path),
@@ -302,28 +301,15 @@ def test_web_listener_upgrade_and_rollback(tmp_path, monkeypatch, capsys, previo
         shell = capsys.readouterr().out.splitlines()
         assert service["WEB_HOST"] == previous_host
         assert service["WEB_PORT"] == "19042"
-        assert key not in service
-        for name, value in {"WEB_HOST": expected_host, key: expected_plain, "WEB_PORT": "19042"}.items():
-            assert f"DEPLOY_VARS[{name}]={value}" in shell
+        assert f"DEPLOY_VARS[WEB_HOST]={expected_host}" in shell
+        assert "DEPLOY_VARS[WEB_PORT]=19042" in shell
 
-    render("127.0.0.1", TEST_IP)
-    render("127.0.0.1", UPDATED_NODE_IP, node=UPDATED_NODE_IP)
-    render("127.0.0.1", OVERRIDE_IP, override=OVERRIDE_IP)
-    render("127.0.0.1", "off", "OFF")
-    render(previous_host, "off", override=OVERRIDE_IP, tls=False)
-    render("127.0.0.1", TEST_IP)
-
-
-@pytest.mark.parametrize("address", ["", WILDCARD_HOST, "127.0.0.1", MULTICAST_IP, "not-an-ip"])
-def test_web_listener_rejects_missing_or_invalid_node(tmp_path, address):
-    deploy = _load_configure()
-    settings = deploy.deployment_context({}, {
-        "ADX_CONFIG_DIR": str(tmp_path), "ADX_INGRESS_VIP": INGRESS_VIP,
-        "ADX_BUSINESS_ENV_FILE": str(tmp_path / ".env.custom"), "ADX_NODE_IP": address,
-        "AGENTOS_CERT_PUBLIC_CERT": "public.crt", "AGENTOS_CERT_PUBLIC_KEY": "public.key",
-    })
-    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
-        deploy._web_listener_environment(settings)
+    render("127.0.0.1")
+    render("127.0.0.1", override=OVERRIDE_IP, node=UPDATED_NODE_IP)
+    render("127.0.0.1", override="OFF")
+    render("127.0.0.1", override="not-an-ip", node="")
+    render(previous_host, override=OVERRIDE_IP, tls=False)
+    render("127.0.0.1")
 
 
 def test_gateway_etcd_tls_scheme_is_case_insensitive(tmp_path: Path) -> None:
@@ -387,7 +373,6 @@ declare -A DEPLOY_VARS=(
     [GATEWAY_HOST]=__WILDCARD_HOST__
     [GATEWAY_PORT]=19001
     [WEB_HOST]=127.0.0.1
-    [AGENT_GATEWAY_WEB_PLAINTEXT_HOST]=__TEST_IP__
     [WEB_PORT]=19000
     [WEB_STATIC_HOST]=__WILDCARD_HOST__
     [WEB_STATIC_PORT]=5173
@@ -441,7 +426,6 @@ swarm_prepare_service_environment
     web = (capture / "dropin-2.conf").read_text(encoding="utf-8")
     assert "ExecStartPre=" not in gateway
     assert 'Environment="WEB_HOST=127.0.0.1"' in gateway
-    assert f'Environment="AGENT_GATEWAY_WEB_PLAINTEXT_HOST={TEST_IP}"' in gateway
     assert 'Environment="AGENT_GATEWAY_WEB_TLS_CA_FILE=/run/agentos/certs/ca.crt"' in gateway
     assert 'Environment="AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH=optional"' in gateway
     assert 'Environment="AGENT_GATEWAY_REGISTRY_TLS_CA_FILE=/run/agentos/certs/ca.crt"' in gateway
