@@ -657,6 +657,43 @@ def test_old_bindings_use_the_persisted_inventory(deployment):
         "http://persisted-etcd.example.test:32379")
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_user_env_template_publishes_only_after_cleanup(tmp_path, monkeypatch, existing):
+    from dotenv import dotenv_values
+
+    template = tmp_path / "agentos-user-template.yaml"
+    template.touch()
+    service = tmp_path / ".env"
+    service.write_text("ADX_TOKEN=test-only\nADX_GATEWAY_TOKEN=test-only\nMODEL_NAME=new\n")
+    token = tmp_path / "token"
+    token.write_text("test-only")
+    settings = {"profile": "agentos", "runtime": {}, "token_file": str(token), "ca_file": "/ca.pem"}
+    seed = template.with_suffix(".env")
+    if existing:
+        seed.write_text("MODEL_NAME=old\n")
+    before = set(tmp_path.iterdir())
+
+    def fail_before_cleanup(path, *args, **kwargs):
+        assert "ADX_TOKEN" in dotenv_values(path)
+        assert (seed.read_text() if seed.exists() else None) == ("MODEL_NAME=old\n" if existing else None)
+        raise OSError("cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deploy, "update_environment", fail_before_cleanup)
+        with pytest.raises(OSError, match="cleanup failed"):
+            deploy.write_user_env_template(template, service, settings)
+    assert set(tmp_path.iterdir()) == before
+    if existing:
+        assert seed.read_text() == "MODEL_NAME=old\n"
+
+    deploy.write_user_env_template(template, service, settings)
+    values = dotenv_values(seed, interpolate=False)
+    assert values["MODEL_NAME"] == "new"
+    assert not {"ADX_TOKEN", "ADX_GATEWAY_TOKEN"} & values.keys()
+    assert seed.stat().st_mode & 0o777 == 0o600
+    assert "ADX_TOKEN" in dotenv_values(service)
+
+
 @pytest.mark.parametrize("profile", ["agentos", "standalone"])
 @pytest.mark.parametrize("model", ["", "operator-model"])
 def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch, profile, model):

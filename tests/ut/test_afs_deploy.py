@@ -340,6 +340,60 @@ class AfsDeployHelpersTest(unittest.TestCase):
             text = (etc / "node.toml").read_text(encoding="utf-8")
             self.assertIn("outlet_mirror_interval_ms = 120", text)
 
+    def _render_workspace_init_config(self, root, conf, **env):
+        (root / "afs.conf").write_text(conf, encoding="utf-8")
+        (root / "node.toml").write_text('id = "template"\n', encoding="utf-8")
+        etc = root / "etc"
+        etc.mkdir(exist_ok=True)
+        return self._run_strict(
+            'SCRIPT_DIR="${AFS_TEST_CONFIG_DIR}" _afs_load_config\n'
+            "_afs_render_node_toml\n",
+            AFS_TEST_CONFIG_DIR=_posix(root),
+            HOME="/root",
+            AFS_ROOT=_posix(root),
+            AFS_TEMPLATE_DIR=_posix(root),
+            AFS_ETC_DIR=_posix(etc),
+            AFS_SKIP_TOML_VALIDATE="1",
+            **env,
+        )
+
+    def test_package_enables_workspace_init_on_each_node(self):
+        conf = CONF_SRC.read_text(encoding="utf-8")
+        for node_ip in (CLUSTER_MASTER_IP, CLUSTER_WORKER_IP):
+            with self.subTest(node_ip=node_ip), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result = self._render_workspace_init_config(root, conf, BIND_IP=node_ip)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                node = tomllib.loads((root / "etc/node.toml").read_text(encoding="utf-8"))
+                self.assertEqual(node["grpc_listen"], f"{node_ip}:7500")
+                self.assertEqual(node["ownerfs_workspace_init"], {"enabled": True})
+
+    def test_legacy_or_disabled_config_omits_workspace_init(self):
+        conf = CONF_SRC.read_text(encoding="utf-8")
+        for config, env in (
+            (TEST_CONF, {}),
+            (TEST_CONF + 'AFS_WORKSPACE_INIT_ENABLED="no"\n', {}),
+            (conf, {"AFS_WORKSPACE_INIT_ENABLED": "no"}),
+        ):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result = self._render_workspace_init_config(root, conf)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = root / "etc/node.toml"
+                self.assertIn("ownerfs_workspace_init", tomllib.loads(path.read_text(encoding="utf-8")))
+                result = self._render_workspace_init_config(root, config, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("ownerfs_workspace_init", tomllib.loads(path.read_text(encoding="utf-8")))
+
+    def test_workspace_init_rejects_invalid_input_before_writing_node_toml(self):
+        conf = CONF_SRC.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self._render_workspace_init_config(root, conf, AFS_WORKSPACE_INIT_ENABLED="true")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AFS_WORKSPACE_INIT_ENABLED", result.stderr)
+            self.assertFalse((root / "etc/node.toml").exists())
+
     def test_node_toml_uses_material_tls_paths_and_cluster_nodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             etc = Path(tmp) / "etc"
@@ -909,6 +963,44 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 self.assertFalse(marker.exists(), "restart must validate installed configs before stopping services")
                 self.assertEqual(meta.read_text(encoding="utf-8"), meta_original)
                 self.assertEqual(node.read_text(encoding="utf-8"), node_original)
+
+    def test_restart_preflight_checks_workspace_init_with_installed_node_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("bin", "etc", "templates"):
+                (root / directory).mkdir()
+            node = root / "etc/node.toml"
+            original = 'id = "installed-node"\n'
+            node.write_text(original, encoding="utf-8")
+            (root / "templates/node.toml").write_text('id = "template"\n', encoding="utf-8")
+            for role, body in (
+                ("meta", "exit 0\n"),
+                ("node", 'if grep -Fxq "[ownerfs_workspace_init]" "$2"; then\n'
+                         '    echo "unknown field ownerfs_workspace_init" >&2\n'
+                         "    exit 1\n"
+                         "fi\n"),
+            ):
+                binary = root / "bin" / f"afs-{role}"
+                binary.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                binary.chmod(0o755)
+            for enabled in ("yes", "no"):
+                with self.subTest(enabled=enabled):
+                    result = self._run_strict(
+                        "_afs_load_config\n"
+                        "afs_do_restart --preflight\n",
+                        AFS_ROOT=_posix(root),
+                        AFS_ETC_DIR=_posix(root / "etc"),
+                        AFS_TEMPLATE_DIR=_posix(root / "templates"),
+                        BIND_IP=CLUSTER_WORKER_IP,
+                        FAKE_IS_MASTER="0",
+                        AFS_WORKSPACE_INIT_ENABLED=enabled,
+                    )
+                    if enabled == "yes":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("unknown field ownerfs_workspace_init", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(node.read_text(encoding="utf-8"), original)
 
     def test_restart_rejects_new_etcd_scheme_before_stopping_services(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1526,6 +1618,27 @@ class AfsDeployHelpersTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(expected, result.stderr.splitlines())
+
+    def test_fuse_initializes_as_target_owner_and_never_recursively_chowns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run_strict(
+                "_afs_load_config\n"
+                + self._fuse_mocks(tmp)
+                + f'AFS_OWNERFS_MOUNT="{_posix(tmp)}"\n'
+                + 'AFS_EGRESS_PUBLISH_WAIT=0\n'
+                + 'setpriv() { echo "create $*" >&2; mkdir "${!#}"; }\n'
+                + 'stat() { echo 2400:2500; }\n'
+                + 'chown() { exit 1; }\n'
+                + '_afs_create_workspace alice\n'
+                + '_afs_create_workspace alice\n',
+                AFS_WORKSPACE_DEFAULT_UID="2400", AFS_WORKSPACE_DEFAULT_GID="2500",
+                AFS_WORKSPACE_INIT_ENABLED="yes",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            creates = [line for line in result.stderr.splitlines() if line.startswith("create ")]
+            self.assertEqual(len(creates), 1)
+            self.assertIn("--reuid=2400 --regid=2500", creates[0])
+            self.assertTrue(creates[0].endswith(f"/usr/bin/mkdir -m 0700 -- {_posix(tmp)}/alice"))
 
     def test_create_workspace_fuse_requires_resolvable_owner(self):
         for uid, missing in [("", "UID"), ("2400", "GID")]:

@@ -417,6 +417,8 @@ AFS（OwnerFs）是默认 workspace 存储模块，顶替 `workspace-storage`（
 
 Meta 只在 `master_nodes[0]` 启动。`afs.conf` 中的 `AFS_META_STORE` 默认为 `local-file`，操作日志写入该节点独占的本地目录 `${AFS_DATA_ROOT}/meta`，无需配置 Meta 的 etcd 地址。**切换后端不会迁移元数据。** 已使用 etcd 的集群如需继续读取原有元数据，请在升级前将新安装包的 `deploy/afs/afs.conf` 中的 `AFS_META_STORE` 设为 `etcd`。
 
+新安装包默认由归属节点为新工作区初始化九问用户配置和工作区资源。开关、复制范围和分阶段升级方式见 [AFS 工作区初始化](../docs/zh/reference/cluster-config.md#afs-工作区初始化)。
+
 仅在 `etcd` 模式下，Meta 依次从 `AFS_META_ETCD_ENDPOINTS`、`ETCD_ENDPOINT`、`config.yaml` 的 `etcd_nodes` 获取地址。mTLS 模式使用内部证书连接 etcd，无协议地址补全 `https://`。Plain 模式补全 `http://`。显式协议不匹配时在启动前失败。
 
 `up` 幂等重渲染 unit 后启动 `agentos-afs-meta` / `agentos-afs-node`（systemd 托管，ExecStartPre 只准备本地 outlet 与 egress tmpfs）；Meta 就绪由 Node 的 AFS 注册重试判断。unit 内容有变化且服务已在跑时会 restart 使之生效。独立 `restart` 和 `agentos.sh restart` 都会在停服前按当前配置生成候选 TOML，并调用已安装 AFS 二进制校验；首个 master 校验 Meta 和 Node，其他节点只校验 Node。校验通过后才停服并替换配置，启动时直接复用已校验文件。AFS mTLS 使用实际 TCP 对端 IP 校验证书 SAN，多网卡主机必须通过 `--ip` 指定实际集群网卡，节点间不支持 SNAT/NAT 地址转换。
