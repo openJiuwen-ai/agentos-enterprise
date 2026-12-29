@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -237,6 +238,70 @@ class AdxTlsDeployTests(unittest.TestCase):
                         )
                 expected = {"cafile": str(self.ca), "certfile": str(self.cert), "keyfile": str(self.key)}
                 self.assertEqual(context.get("workspace_api_tls"), expected if strict and backend != "autofs-nfs" else None)
+
+    def test_prepare_environment_appends_agentos_root_ca_to_bundle(self):
+        # The business CA bundle is the single SSL_CERT_FILE shared by platform
+        # processes and ADX sandboxes: strict mode must append the agentos root
+        # CA so internal HTTPS endpoints verify. Plain-http deployments keep
+        # the system trust store untouched.
+        import sys
+
+        sandbox_cidr = str(ipaddress.IPv4Network(BRIDGE_IP + "/16", strict=False))
+        for strict in (True, False):
+            with self.subTest(strict=strict), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                config = directory / "config.yaml"
+                config.write_text(json.dumps(dict(self.config(strict), cluster={"master_nodes": [NODE_IP]})))
+                system = directory / "system-ca.pem"
+                system.write_text("# public roots\n", encoding="utf-8")
+                bundle = directory / "adx-ca-bundle.pem"
+                token = directory / "token"
+                token.write_text("secret\n", encoding="utf-8")
+                rootfs = directory / "rootfs.img"
+                rootfs.write_bytes(b"rootfs")
+                ingress = f"http://{NODE_IP}:8080"
+                settings = {
+                    "token_file": str(token),
+                    "ca_file": str(bundle),
+                    "ingress_url": ingress,
+                    "runtime": {"agent_runtime": "runsc", "tool_runtime": "runsc",
+                                "runtime_control": {"key_file": str(directory / "rc.key")}},
+                    "network": {},
+                }
+                if strict:
+                    env = dict(self.material_env())
+                else:
+                    env = {name: "" for name in
+                           ("AGENTOS_CERT_CA", "AGENTOS_CERT_COMMON_CERT", "AGENTOS_CERT_COMMON_KEY")}
+                    env["AGENTOS_CERT_RUNTIME_DIR"] = str(directory / "absent-certs")
+                env.update(ADX_CONFIG_DIR=str(directory), ADX_RUNTIME_ROOTFS=str(rootfs),
+                           ADX_CA_BUNDLE_FILE=str(bundle))
+                fake_images = types.SimpleNamespace(prepare_registry=lambda settings: {"images": {}})
+                fake_spec = types.SimpleNamespace(
+                    loader=types.SimpleNamespace(exec_module=lambda module: None))
+                with mock.patch.dict(os.environ, env, clear=False), \
+                     mock.patch.object(self.module, "application_settings", return_value=settings), \
+                     mock.patch.object(self.module, "deployment_node_context",
+                                       return_value={"bridge_ip": BRIDGE_IP, "sandbox_cidr": sandbox_cidr}), \
+                     mock.patch.object(self.module, "node_ingress_bindings",
+                                       return_value=([], ingress)), \
+                     mock.patch.object(self.module, "prepare_runtime_control_key"), \
+                     mock.patch.object(self.module, "configure_redis"), \
+                     mock.patch.object(self.module, "system_ca_file", return_value=system), \
+                     mock.patch("importlib.util.spec_from_file_location", return_value=fake_spec), \
+                     mock.patch("importlib.util.module_from_spec", return_value=fake_images):
+                    prepared = self.module.prepare_environment(
+                        config, directory / "deployment.env", NODE_IP, sys.executable, directory,
+                        sandbox_bridge=False,
+                    )
+                self.assertIs(prepared, settings)
+                text = bundle.read_text(encoding="utf-8")
+                self.assertIn("# public roots", text)
+                if strict:
+                    self.assertEqual(text.count("-----BEGIN CERTIFICATE-----"), 1)
+                    self.assertIn(self.ca.read_text(encoding="utf-8").strip(), text)
+                else:
+                    self.assertNotIn("-----BEGIN CERTIFICATE", text)
 
     def test_workspace_affinity_and_inventory_follow_afs_tls(self):
         application = self.module.application_module()
