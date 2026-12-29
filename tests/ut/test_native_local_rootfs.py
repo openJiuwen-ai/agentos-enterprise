@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import ipaddress
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -105,6 +107,82 @@ def test_gateway_config_allows_only_loopback_http_ingress(settings, ingress_url,
     settings["ingress_url"] = ingress_url
     config = deploy.gateway_config({}, settings)
     assert config["gateway"]["adx"]["allow_loopback_http"] is expected
+
+
+def test_gateway_config_renders_default_ca_cert_mount(settings, tmp_path):
+    settings["business_env_file"] = str(tmp_path / "business.env")
+    settings["runtime"].update(
+        local_image_bindings={"images": {}}, local_image_bindings_file="", tool_image=""
+    )
+    legacy_ca = deploy.deployment_context(settings, {"AGENTOS_CERT_CA": "/run/agentos/certs/ca.crt"})
+    config = deploy.gateway_config({}, legacy_ca, deployment_owned=True)
+    assert config["gateway"]["adx"]["ca_cert_path"] == deploy.DEFAULT_AGENT_CA_FILE
+    with_ca = deploy.deployment_context(settings, {"AGENTOS_ADX_CA_CERT": "/custom/ca.crt"})
+    config = deploy.gateway_config(config, with_ca, deployment_owned=True)
+    assert config["gateway"]["adx"]["ca_cert_path"] == "/custom/ca.crt"
+    disabled_ca = deploy.deployment_context(settings, {"AGENTOS_ADX_CA_CERT": ""})
+    config = deploy.gateway_config(config, disabled_ca, deployment_owned=True)
+    assert "ca_cert_path" not in config["gateway"]["adx"]
+
+
+def _stub_adx_components(monkeypatch, gateway_fields):
+    for name in (
+        "adx_environment",
+        "openjiuwen",
+        "openjiuwen.extensions",
+        "openjiuwen.extensions.sys_operation",
+        "openjiuwen.extensions.sys_operation.sandbox",
+        "openjiuwen.extensions.sys_operation.sandbox.providers",
+        "agent_gateway",
+        "agent_gateway.extensions",
+        "agent_gateway.extensions.adx",
+        "agent_gateway.extensions.adx.config",
+    ):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    sys.modules["adx_environment"].Environment = object
+    sys.modules["openjiuwen.extensions.sys_operation.sandbox.providers"].adx = object
+    sys.modules["agent_gateway.extensions.adx.config"].AdxRouterConfig = types.SimpleNamespace(
+        __dataclass_fields__={field: object() for field in gateway_fields}
+    )
+
+
+def test_existing_deployment_env_migration_accepts_old_gateway(tmp_path, monkeypatch):
+    config_dir = tmp_path / "adx-config"
+    (config_dir / "secrets").mkdir(parents=True)
+    (config_dir / "secrets/agentos-client-placeholder").write_text("token")
+    (config_dir / "local-images.json").write_text("{}")
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("ca")
+    business_env = tmp_path / "business.env"
+    business_env.write_text("")
+    workspace = tmp_path / "users"
+    workspace.mkdir()
+    bindings = config_dir / "deployment.env"
+    ingress.write_environment(bindings, {
+        "ADX_CONFIG_DIR": str(config_dir),
+        "ADX_GATEWAY_HOME": str(tmp_path / "home"),
+        "ADX_CA_BUNDLE_FILE": str(ca_file),
+        "ADX_BUSINESS_ENV_FILE": str(business_env),
+        "WORKSPACE_ACCESS_ROOT": str(workspace),
+    })
+    settings = deploy.load_settings(bindings=bindings)
+    _stub_adx_components(monkeypatch, {"builtin_process_from_image", "builtin_launch"})
+    deploy.check_business(settings)
+    assert settings["agent_ca_file"] == deploy.DEFAULT_AGENT_CA_FILE
+    with pytest.raises(ValueError, match="default CA certificate mount support"):
+        deploy.check_ca_mount_support(settings)
+
+
+def test_ca_mount_support_checked_after_install_or_when_enabled(monkeypatch):
+    _stub_adx_components(monkeypatch, {"builtin_process_from_image", "builtin_launch"})
+    deploy.check_components()
+    with pytest.raises(ValueError, match="default CA certificate mount support"):
+        deploy.check_ca_mount_support()
+    deploy.check_ca_mount_support({"agent_ca_file": ""})
+    _stub_adx_components(monkeypatch, {"builtin_process_from_image", "builtin_launch", "ca_cert_path"})
+    deploy.check_ca_mount_support()
 
 
 def test_builtin_local_image_is_resolved_before_gateway_config_is_written(settings):

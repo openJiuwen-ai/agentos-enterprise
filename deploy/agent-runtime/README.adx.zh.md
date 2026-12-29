@@ -377,6 +377,12 @@ Gateway 按读取到的 Image 或 Local 规格提交 ADX，不查询镜像目录
 显式 Local rootfs 由 ADX 强制只读。应用数据可写入单独挂载的 workspace，平台 Execd 通过
 bootstrap 挂载提供。仍被沙箱或 checkpoint 使用的制品需保留。
 
+启用请求认证时，部署将宿主机 CA 证书路径（默认 `/etc/agentos-sec/pki/local/ca.crt`，
+可由 `AGENTOS_ADX_CA_CERT` 覆盖，置空关闭）写入 `gateway.adx.ca_cert_path`。Gateway 为每个
+新建沙箱只读挂载该文件到沙箱内固定路径 `/run/agentos/certs/ca.crt`，与宿主机 CA 源路径解耦；
+Gateway 只提供文件，环境变量由各 Agent 自行设置（例如 Node 客户端使用
+`NODE_EXTRA_CA_CERTS`，OpenSSL 客户端使用 `SSL_CERT_FILE`）。
+
 `agentos.sh create-user` 仅在新建 runsc 用户时去掉从 Gateway 模板带来的 image，
 保留模型和业务配置。历史用户不会被批量删除镜像字段；原 workspace 和会话不变。
 需要同步使用支持公开 Local rootfs 的 ADX、对应 Swarm/Core，以及

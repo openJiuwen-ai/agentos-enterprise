@@ -1249,6 +1249,8 @@ def check_components():
     from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
+    if "ca_cert_path" not in AdxRouterConfig.__dataclass_fields__:
+        raise ValueError("Swarm needs default CA certificate mount support")
 
 
 def check_runtime_imports(settings):

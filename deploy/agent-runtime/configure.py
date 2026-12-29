@@ -22,6 +22,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+DEFAULT_AGENT_CA_FILE = "/etc/agentos-sec/pki/local/ca.crt"
+
+
 def _default_business_env_file():
     """Return the package-relative default for deployment business overrides."""
     return Path(__file__).resolve().parents[1] / "jiuwenswarm/.env.custom"
@@ -275,6 +278,7 @@ def deployment_context(document, variables):
         "tenant": "agentos", "namespace": variables.get("ADX_NAMESPACE", "adx"),
         "token_file": str(config_dir / "secrets/agentos-client-placeholder"),
         "ca_file": variables.get("ADX_CA_BUNDLE_FILE", "/etc/agentos/adx-ca-bundle.pem"),
+        "agent_ca_file": variables.get("AGENTOS_ADX_CA_CERT", DEFAULT_AGENT_CA_FILE),
         "ingress_url": "http://127.0.0.1:8080",
         "workspace_root": variables.get("WORKSPACE_ACCESS_ROOT") or workspace.get("WORKSPACE_ACCESS_ROOT") or "/home/agentos/users",
         "shared_workspace_sqlite": agentos,
@@ -910,7 +914,8 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
     adx_options = gateway.get("adx") or {}
     previous_launch = adx_options.get("builtin_launch") or {}
     gateway["adx"] = {key: copy.deepcopy(adx_options[key]) for key in
-                      ("connect_timeout_seconds", "ssh_user", "ssh_known_hosts", "restart_policy")
+                      ("connect_timeout_seconds", "ssh_user", "ssh_known_hosts", "restart_policy",
+                       "ca_cert_path")
                       if key in adx_options}
     gateway["adx"].setdefault("connect_timeout_seconds", 180)
     gateway["adx"]["restart_policy"] = normalize_restart_policy(runtime.get(
@@ -926,6 +931,11 @@ def gateway_config(config, settings, environment=None, *, deployment_owned=False
         "runtime_class": runtime.get("agent_runtime", "supervisor"), "builtin_process_from_image": True,
         "workspace_target": "/home/agentos", "allow_loopback_http": allow_loopback_http,
     })
+    agent_ca_file = settings.get("agent_ca_file") or ""
+    if agent_ca_file:
+        gateway["adx"]["ca_cert_path"] = agent_ca_file
+    elif deployment_owned:
+        gateway["adx"].pop("ca_cert_path", None)
     if runtime.get("agent_image"):
         gateway["adx"]["builtin_image"] = runtime["agent_image"]
     elif runtime.get("agent_runtime", "supervisor") == "supervisor":
@@ -1068,6 +1078,14 @@ def check_components():
     from agent_gateway.extensions.adx.config import AdxRouterConfig
     if not {"builtin_process_from_image", "builtin_launch"}.issubset(AdxRouterConfig.__dataclass_fields__):
         raise ValueError("Swarm needs managed AgentServer launch support")
+
+
+def check_ca_mount_support(settings=None):
+    if settings is not None and not settings.get("agent_ca_file"):
+        return
+    from agent_gateway.extensions.adx.config import AdxRouterConfig
+    if "ca_cert_path" not in AdxRouterConfig.__dataclass_fields__:
+        raise ValueError("Swarm needs default CA certificate mount support")
 
 
 
@@ -1266,6 +1284,7 @@ def preflight(settings):
     retain_gateway_environment(settings)
     normalize_tool_inputs(settings)
     check_business(settings)
+    check_ca_mount_support(settings)
     validate_user_configs(settings)
     config = data_directory(settings) / "config/config.yaml"
     if settings.get("profile", "standalone") == "agentos":
@@ -1669,6 +1688,7 @@ def main():
     args = parser.parse_args()
     if args.action == "components":
         check_components()
+        check_ca_mount_support()
         return
     if args.action == "identity":
         shell_identity(load_identity(bindings=args.bindings))
