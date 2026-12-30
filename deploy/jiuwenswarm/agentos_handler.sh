@@ -22,11 +22,19 @@ gateway_check_jiuwenswarm_home() { return 0; }
 web_resolve_host() { get_local_ip; }
 
 gateway_workspace_dir() {
+    # 降权世代（7d9e4f4）Gateway 的 appliance 配置随运行用户家目录渲染：
+    # configure.py 的 data_directory = effective_home = ADX_GATEWAY_HOME，与
+    # DEPLOY_VARS[HOME] 同源。沿用 12-19 的 /root 硬编码会让服务读渲染目录
+    # 之外、无人再刷新的存量 /root/.jiuwenswarm/config/config.yaml（迁移前
+    # 旧 IP / 旧 scheme 永久残留，且与 zz-agentos.conf 按 https 渲染的 auth
+    # TLS 变量冲突，Gateway fail-closed 直接 exit 70）。DEPLOY_VARS[HOME]
+    # 缺席时回退 /root 保持旧语义。
     local instance_name="${DEPLOY_VARS["JIUWENSWARM_INSTANCE_NAME"]:-}"
+    local home="${DEPLOY_VARS["HOME"]:-/root}"
     if [ -n "${instance_name}" ]; then
-        echo "/root/.jiuwenswarm-instances/${instance_name}"
+        echo "${home}/.jiuwenswarm-instances/${instance_name}"
     else
-        echo "/root/.jiuwenswarm"
+        echo "${home}/.jiuwenswarm"
     fi
 }
 

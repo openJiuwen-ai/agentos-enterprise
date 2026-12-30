@@ -184,6 +184,29 @@ _etcd_stage_tls_material() {
         "${AGENT_RUNTIME_ETCD_TLS_DIR}/ca.crt" \
         "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.crt" \
         "${AGENT_RUNTIME_ETCD_TLS_DIR}/server.key" 2>/dev/null || true
+    # 降权：unit 以 agentos 用户运行，启用 TLS 时材料按组只读授权（幂等，仅已启用时执行）。
+    # 契约（deploy/README.zh.md 证书运行目录）：不得交出属主——0600 私钥 chown 给 agentos
+    # 会同时交出写/替换权（common 档位私钥为 etcd/redis/workspace 共享），构成 agentos
+    # 反噬节点 TLS 身份的提权面；且只 chown 叶子文件无效，沿途目录 0700 root 会挡路径
+    # 穿越。统一方案：沿途目录 root:agentos 0750（可穿越、组不可写），材料文件
+    # root:agentos 0640（组只读），保持 root 属主持写权
+    if [ "${ETCD_TLS_ENABLED}" = "1" ]; then
+        local _tls_file _tls_parent
+        for _tls_file in "${ETCD_TLS_CA}" "${ETCD_TLS_CERT}" "${ETCD_TLS_KEY}"; do
+            [ -n "${_tls_file}" ] && [ -f "${_tls_file}" ] || continue
+            _tls_parent="$(dirname "${_tls_file}")"
+            while [ "${_tls_parent}" != "/" ] && [ "${_tls_parent}" != "." ]; do
+                case "${_tls_parent}" in
+                    /run|/run/agentos) break ;;
+                esac
+                chgrp agentos "${_tls_parent}" 2>/dev/null \
+                    && chmod 0750 "${_tls_parent}" 2>/dev/null || true
+                _tls_parent="$(dirname "${_tls_parent}")"
+            done
+            chgrp agentos "${_tls_file}" 2>/dev/null \
+                && chmod 0640 "${_tls_file}" 2>/dev/null || true
+        done
+    fi
 }
 
 # 将通配地址替换为具体本机/节点地址（兼容 etcd_nodes: ["0.0.0.0"] 的单机调试配置）。
@@ -1145,6 +1168,7 @@ StartLimitBurst=5
 
 [Service]
 ${migration_env}
+User=agentos
 ExecStart=${exec_prefix}${etcd_bin} \\
 ${exec_args}
 Restart=on-failure
@@ -1178,6 +1202,9 @@ etcd_up() {
     _etcd_tls_material
     _etcd_stage_tls_material
     mkdir -p "${AGENT_RUNTIME_ETCD_DATA_DIR}"
+    # 降权：unit 以 agentos 用户运行，数据目录属主对齐（幂等；member/snap/wal 已 700，模式不变）
+    chown -R agentos:agentos "${AGENT_RUNTIME_ETCD_DATA_DIR}" \
+        || warning "chown etcd data dir failed: ${AGENT_RUNTIME_ETCD_DATA_DIR}"
 
     if [ -e "${AGENT_RUNTIME_ETCD_DATA_DIR}/.peer-migration.json" ] && [ ! -d "${AGENT_RUNTIME_ETCD_DATA_DIR}/member" ]; then
         error "Pending etcd migration without member data; refusing to bootstrap a new cluster"

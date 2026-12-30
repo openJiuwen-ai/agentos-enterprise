@@ -381,6 +381,73 @@ _install_security_prepare_unit "{unit_dir}" "{prepare_script}"
         assert 'After=agentos-certs-prepare.service' in dropin
 
 
+def _prepare_certs_script(tmp_path, with_unit, systemctl_rc=0):
+    """Run _prepare_security_certs with the direct-prepare path stubbed.
+
+    降权竞态修复的直接物化路径：消费单元 drop-in 的 Requires= 只在 unit 非
+    active 时重跑物化，其 up-to-date 判定按 mode 精确相等，重跑会把 up 路径
+    的组读授权（root:agentos 0750/0640）判成漂移抹回 root-only。修复要求
+    直接 prepare 成功后 start certs-prepare unit 置 active(exited)。
+    """
+    unit_path = (tmp_path / 'agentos-certs-prepare.service').as_posix()
+    if with_unit:
+        (tmp_path / 'agentos-certs-prepare.service').write_text('', encoding='utf-8')
+    body = function('_prepare_security_certs').replace(
+        '/etc/systemd/system/agentos-certs-prepare.service', unit_path
+    )
+    return f'''set -euo pipefail
+MODULES=(etcd)
+BIND_IP=
+CALL_LOG={(tmp_path / 'calls.log').as_posix()}
+error() {{ echo "ERROR:$*" >&2; exit 1; }}
+warning() {{ echo "WARN:$*" >&2; }}
+info() {{ :; }}
+_security_config_path() {{ echo "{(tmp_path / 'config.yaml').as_posix()}"; }}
+_security_certificate_path() {{ echo "/external/certs"; }}
+_agentos_export_registry_tls_switch() {{ return 0; }}
+_remove_security_prepare_unit() {{ :; }}
+_install_security_prepare_unit() {{ :; }}
+_get_local_ips() {{ echo "127.0.0.1"; }}
+_security_cert_helper() {{ echo "HELPER:$1" >> "$CALL_LOG"; return 0; }}
+_security_export_material() {{ :; }}
+_security_warn_etcd_tls_gaps() {{ :; }}
+systemctl() {{ echo "SYSTEMCTL:$*" >> "$CALL_LOG"; return {systemctl_rc}; }}
+{body}
+_prepare_security_certs
+'''
+
+
+def test_certificate_prepare_starts_prepare_unit_after_direct_prepare(tmp_path):
+    script = _prepare_certs_script(tmp_path, with_unit=True)
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / 'calls.log').read_text(encoding='utf-8').splitlines()
+    start_call = 'SYSTEMCTL:start agentos-certs-prepare.service'
+    assert start_call in calls
+    # start 必须发生在直接物化成功之后：晚于物化才谈得上把 unit 置 active。
+    assert calls.index('HELPER:prepare') < calls.index(start_call)
+
+
+def test_certificate_prepare_fails_closed_when_unit_start_fails(tmp_path):
+    script = _prepare_certs_script(tmp_path, with_unit=True, systemctl_rc=1)
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    # start 失败必须显式报错退出：静默继续会让 Requires 重物化的竞态窗口重新打开。
+    assert result.returncode != 0
+    assert 'Failed to start agentos-certs-prepare.service' in result.stderr
+    calls = (tmp_path / 'calls.log').read_text(encoding='utf-8').splitlines()
+    assert 'HELPER:prepare' in calls
+
+
+def test_certificate_prepare_skips_unit_start_when_unit_file_missing(tmp_path):
+    script = _prepare_certs_script(tmp_path, with_unit=False)
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / 'calls.log').read_text(encoding='utf-8').splitlines()
+    # 物化照常完成，但 unit 文件不存在（未安装 systemd unit）时不得调用 start。
+    assert 'HELPER:prepare' in calls
+    assert not [line for line in calls if line.startswith('SYSTEMCTL:')]
+
+
 @pytest.mark.parametrize('wait_rc', [1, 0])
 def test_trimmed_up_waits_for_etcd_migration_before_business_hooks(tmp_path, wait_rc):
     etcd_sh = tmp_path / 'etcd.sh'

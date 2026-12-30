@@ -257,6 +257,14 @@ def _ensure_registry_tls_endpoint(config, variables):
     return config
 
 
+def _runtime_user_home():
+    """agentos 运行用户的家目录（降权：gateway unit 以该用户运行）。"""
+    try:
+        return pwd.getpwnam("agentos").pw_dir
+    except KeyError:
+        return "/home/agentos"
+
+
 def deployment_context(document, variables):
     """Combine installation facts with the existing deployment defaults."""
     from dotenv import dotenv_values
@@ -302,7 +310,10 @@ def deployment_context(document, variables):
     options = settings.setdefault("gateway", {})
     agentos = settings["profile"] == "agentos"
     for key, value in {
-        "home": variables.get("ADX_GATEWAY_HOME", str(Path.home())),
+        # 降权：agentos profile 下 gateway 以 agentos 用户运行，home 跟随运行用户
+        # 家目录（与 deployment.env 的 ADX_GATEWAY_HOME 同源）；standalone 保持
+        # 调用者 HOME 语义不变。
+        "home": variables.get("ADX_GATEWAY_HOME", _runtime_user_home() if agentos else str(Path.home())),
         "host": "0.0.0.0" if agentos else "127.0.0.1", "port": 19001,
         "web_host": "0.0.0.0" if agentos else "127.0.0.1", "web_port": 19000, "static_port": 5173,
     }.items():

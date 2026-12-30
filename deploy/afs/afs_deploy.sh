@@ -1109,21 +1109,23 @@ _afs_unit_fingerprint() {
 
 _afs_prepare_log_dir() {
     [ -n "${AFS_LOG_DIR}" ] || return 0
-    local group="${AFS_LOG_GROUP:-agentos}"
-    getent group "${group}" >/dev/null 2>&1 || group="root"
+    # 降权：afs-meta 以 agentos 用户运行，日志目录与文件属主改为 agentos:agentos
+    # （原 root:agentos 750 组只读授权随之失效，属预期；quota/node 仍以 root 运行，
+    #  仅日志写入路径共享——写入按属主判定，root 经 CAP_DAC_OVERRIDE 不受影响）
+    local owner="agentos"
     # 首选 install -d（建目录 + 收权限一步到位）；容器 overlay/无 chmod 权限的挂载点上
     # install 会因 chown/chmod 失败整体退出，此时退到 mkdir -p（目录存在即可，权限尽力而为）
     install -d -m 750 "${AFS_LOG_DIR}" 2>/dev/null \
         || mkdir -p "${AFS_LOG_DIR}" 2>/dev/null \
         || { warning "cannot create log dir ${AFS_LOG_DIR}"; return 1; }
-    chown "root:${group}" "${AFS_LOG_DIR}" 2>/dev/null || true
+    chown "${owner}:${owner}" "${AFS_LOG_DIR}" 2>/dev/null || true
     chmod 750 "${AFS_LOG_DIR}" 2>/dev/null || true
     local f
     for f in "$@"; do
         # 已存在的文件不重建（保留原有内容）；chown/chmod 用 || true 容忍只读挂载
         [ -e "${AFS_LOG_DIR}/afs-${f}.log" ] || install -m 640 /dev/null "${AFS_LOG_DIR}/afs-${f}.log" \
             || { warning "cannot create log file ${AFS_LOG_DIR}/afs-${f}.log"; return 1; }
-        chown "root:${group}" "${AFS_LOG_DIR}/afs-${f}.log" 2>/dev/null || true
+        chown "${owner}:${owner}" "${AFS_LOG_DIR}/afs-${f}.log" 2>/dev/null || true
         chmod 640 "${AFS_LOG_DIR}/afs-${f}.log" 2>/dev/null || true
     done
     return 0
@@ -1165,6 +1167,21 @@ _afs_unit_log_lines() {
     fi
     printf 'StandardOutput=append:%s/afs-%s.log\nStandardError=append:%s/afs-%s.log\n' \
         "${AFS_LOG_DIR}" "$1" "${AFS_LOG_DIR}" "$1"
+}
+
+_afs_prepare_meta_data_dir() {
+    # 降权：afs-meta 以 agentos 运行，local-file 元数据后端写 ${AFS_DATA_ROOT}/meta。
+    # 顶目录 root:agentos 0750 只放组穿越、不交写权（quota/node 等其余子目录仍归
+    # root 侧消费，防目录内文件被替换）；meta 子目录由部署预建并归 agentos——0750
+    # 顶目录无 w 位，运行用户无法自建目录；升级场景递归恢复存量属主（幂等）。
+    # etcd 后端不写本地 meta 数据，该对齐同样无害。
+    chown root:agentos "${AFS_DATA_ROOT}" 2>/dev/null \
+        && chmod 0750 "${AFS_DATA_ROOT}" 2>/dev/null \
+        || warning "chown afs data root failed (meta runs as agentos): ${AFS_DATA_ROOT}"
+    install -d -o agentos -g agentos -m 0750 "${AFS_DATA_ROOT}/meta" 2>/dev/null \
+        || mkdir -p "${AFS_DATA_ROOT}/meta" 2>/dev/null \
+        || warning "cannot create afs meta data dir: ${AFS_DATA_ROOT}/meta"
+    chown -R agentos:agentos "${AFS_DATA_ROOT}/meta" 2>/dev/null || true
 }
 
 _afs_render_units() {
@@ -1231,6 +1248,8 @@ UNIT_EOF
     chmod 644 "${_AFS_UNIT_NODE}"
     # meta unit: master node only.
     if [ "${is_meta_owner}" = yes ]; then
+        # 降权前置：meta 数据目录属主对齐（仅 meta owner 节点需要）
+        _afs_prepare_meta_data_dir
         cat > "${_AFS_UNIT_META}" <<UNIT_EOF
 [Unit]
 Description=AgentOS AFS Metadata (meta)
@@ -1241,6 +1260,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+User=agentos
 ${meta_log_lines}
 ExecStart=${AFS_ROOT}/bin/afs-meta --config ${AFS_ETC_DIR}/meta.toml
 Restart=on-failure

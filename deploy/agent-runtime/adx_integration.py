@@ -567,6 +567,19 @@ def python_mounts(python):
     return [{'type': 'bind', 'host_path': str(p), 'target': str(p), 'options': ['ro']} for p in selected]
 
 
+def _gateway_runtime_home():
+    """Gateway 服务的持久化数据根（降权：unit 以 agentos 用户运行）。
+
+    运行用户存在时取其家目录；缺失时回退 /home/agentos（部署脚本在 up 前会
+    ensure_agentos_user，正常流程不触发回退）。显式设置的 ADX_GATEWAY_HOME
+    环境变量优先级最高，由调用方 os.environ.get 负责。
+    """
+    try:
+        return pwd.getpwnam("agentos").pw_dir
+    except KeyError:
+        return "/home/agentos"
+
+
 def deployment_variables(config, node_ip, python, config_dir):
     """Only topology and installation facts vary; policy lives in fixed YAML."""
     if "adx" in config:
@@ -603,7 +616,7 @@ def deployment_variables(config, node_ip, python, config_dir):
         "ADX_BUSINESS_BIN": str(Path(python).parent),
         "ADX_RUNTIME_ROOTFS": os.environ.get("ADX_RUNTIME_ROOTFS", package + "/runtime/adx-runtime-rootfs.img"),
         "ADX_CA_BUNDLE_FILE": os.environ.get("ADX_CA_BUNDLE_FILE", "/etc/agentos/adx-ca-bundle.pem"),
-        "ADX_GATEWAY_HOME": str(Path.home()),
+        "ADX_GATEWAY_HOME": os.environ.get("ADX_GATEWAY_HOME", str(_gateway_runtime_home())),
         "A2X_REGISTRY_PORT": os.environ.get("A2X_REGISTRY_PORT", "4003"),
         "ADX_TRACE_ENDPOINTS": json.dumps(trace_endpoints(config), separators=(",", ":")),
         "ADX_TOOL_TEMPLATE": os.environ.get("SANDBOX_IMAGE_REGISTRY", "swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev").rstrip("/") + "/tool-sandbox-conch:latest-" + architecture,

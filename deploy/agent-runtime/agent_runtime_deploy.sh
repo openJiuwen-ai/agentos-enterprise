@@ -457,6 +457,72 @@ _adx_has_systemd() {
 
 # unit 生成（参数化：master/worker 共用，svc 名与部署文件不同）
 # $1: unit 服务名（不含 .service）  $2: 部署文件  $3: Description
+# 降权：ingress（apiserver）与 coordinator 以 agentos 用户运行；调用前须先执行
+# _adx_ensure_run_user_perms 对齐属主。node（adxlet）维持 root：jiuwenbox 后端契约
+# 将节点侧特权操作留在客户端进程（方案第二节），其配置与状态目录不做属主变更。
+_adx_ensure_run_user_perms() {
+    local _perm_file _adx_tls_file _adx_tls_parent
+    # 顶目录组只读放行：路径穿越需要父目录 x 位，700 root 属主的 /opt/adx/config 与
+    # /opt/adx/run 会挡死 agentos 对其下内容的访问。不交属主——目录 w 位等价于可
+    # rename/unlink 替换目录内 root 消费的 deployment-node.yaml 等文件（agentos→root
+    # 提权面）；统一 root:agentos 0750（可穿越、组不可写），root 保留写权。
+    # 用 chown 而非 chgrp：历史部署可能已把属主交给 agentos（上一版降权脚本），
+    # chgrp 只改组不动属主，提权面残留
+    chown root:agentos "${ADX_CONFIG_DIR}" "${ADX_STATE_DIR%%/control}" 2>/dev/null \
+        && chmod 0750 "${ADX_CONFIG_DIR}" "${ADX_STATE_DIR%%/control}" 2>/dev/null \
+        || warning "chown adx top dirs failed (services run as agentos)"
+    # 启动必读（600 root 属主时 agentos 读不了）：deployment.env 与部署 yaml。
+    # 组只读授权（root:agentos 0640），不交属主；deployment.env 为三 unit 共享的
+    # EnvironmentFile，root 读取方不受影响。
+    # secrets/ 不做任何调整：apiserver/coordinator 经配置内嵌 token 鉴权（fd 实测零
+    # secrets 引用），而 runtime-control-key 被 adxlet 强校验 mode&077==0（组读位即拒），
+    # 任何 g+r 都会废掉 node 的控制流
+    for _perm_file in "${ADX_ENV_FILE}" "${ADX_CONFIG_FILE}" "${ADX_INGRESS_CONFIG_FILE}"; do
+        [ -f "${_perm_file}" ] || continue
+        chgrp agentos "${_perm_file}" 2>/dev/null \
+            && chmod 0640 "${_perm_file}" 2>/dev/null || true
+    done
+    # 状态目录与运行日志：ingress/coordinator 的运行时可写区，递归归 agentos
+    # （node 的 run/node 不动：adxlet 维持 root）
+    chown -R agentos:agentos "${ADX_STATE_DIR}" 2>/dev/null || true
+    chown -R agentos:agentos "${ADX_INGRESS_STATE_DIR}" 2>/dev/null || true
+    # ADX_LOG_DIR_PREFIX 下的 runtime/ 子树由 jiuwenbox-server（root）以 RuntimeOutput
+    # 打开并经 pass_fds 传入沙箱，output.py 校验目录属主 == server euid（root），
+    # 属主不可给 agentos；仅对齐 adxlet.log 等会话日志层
+    if [ -d "${ADX_LOG_DIR_PREFIX}" ]; then
+        find "${ADX_LOG_DIR_PREFIX}" -maxdepth 1 -mindepth 1 ! -name runtime \
+            -exec chown -R agentos:agentos {} + 2>/dev/null || true
+    fi
+    # 严格模式 mTLS 材料（ADX_TLS_* 指向 /run/agentos/certs/internal|common，经
+    # deployment.env 传入）：与 etcd/redis 同一契约——组只读授权，沿途目录
+    # root:agentos 0750 可穿越，材料 0640；不交属主（internal 档私钥为节点身份）
+    for _adx_tls_file in "${ADX_TLS_CA:-}" "${ADX_TLS_CERT:-}" "${ADX_TLS_KEY:-}"; do
+        [ -n "${_adx_tls_file}" ] && [ -f "${_adx_tls_file}" ] || continue
+        _adx_tls_parent="$(dirname "${_adx_tls_file}")"
+        while [ "${_adx_tls_parent}" != "/" ] && [ "${_adx_tls_parent}" != "." ]; do
+            case "${_adx_tls_parent}" in
+                /run|/run/agentos) break ;;
+            esac
+            chgrp agentos "${_adx_tls_parent}" 2>/dev/null \
+                && chmod 0750 "${_adx_tls_parent}" 2>/dev/null || true
+            _adx_tls_parent="$(dirname "${_adx_tls_parent}")"
+        done
+        chgrp agentos "${_adx_tls_file}" 2>/dev/null \
+            && chmod 0640 "${_adx_tls_file}" 2>/dev/null || true
+    done
+    # 持久化 Redis CA（configure_redis 经 _persist_redis_ca 落 ${ADX_CONFIG_DIR}/tls/，
+    # deployment.env 的 ADX_REDIS_TLS_CA 指向它）：coordinator/ingress（User=agentos）
+    # 启动即读。写入端每次 up 都以 root:root 0600 重写、tls/ 目录缺组穿越位，与
+    # deployment.env 同理须由本步骤在 unit 启动前回正：目录 root:agentos 0750 可
+    # 穿越（父目录已由顶目录步骤对齐），CA 材料 root:agentos 0640，不交属主
+    _perm_file="${ADX_CONFIG_DIR}/tls/redis-ca.crt"
+    if [ -f "${_perm_file}" ]; then
+        chgrp agentos "${ADX_CONFIG_DIR}/tls" 2>/dev/null \
+            && chmod 0750 "${ADX_CONFIG_DIR}/tls" 2>/dev/null || true
+        chgrp agentos "${_perm_file}" 2>/dev/null \
+            && chmod 0640 "${_perm_file}" 2>/dev/null || true
+    fi
+}
 _adx_generate_unit() {
     local svc="$1" conf="$2" desc="$3"
     local runtime_dependencies=""
@@ -483,6 +549,12 @@ _adx_generate_unit() {
             runtime_dependencies+=$'\n'"Requires=${ADX_SANDBOXD_SVC}.service"
         fi
     fi
+    # 降权：仅 ingress（apiserver）与 coordinator 加 User=agentos；node（adxlet）
+    # 维持 root（共用渲染函数按服务名区分，守卫见 _adx_ensure_run_user_perms 注释）
+    local service_user="User=agentos"
+    if [ "$svc" = "$ADX_NODE_SVC" ]; then
+        service_user=""
+    fi
     cat > "/etc/systemd/system/${svc}.service" <<EOF
 [Unit]
 Description=${desc}
@@ -494,6 +566,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+${service_user}
 EnvironmentFile=${ADX_ENV_FILE}
 ExecStart=${ADXCTL_BIN} -c ${conf} run
 ExecStop=${ADXCTL_BIN} -c ${conf} stop
@@ -761,6 +834,10 @@ _adx_up_worker_units() {
     info "Generating ${ADX_NODE_SVC} unit (node)"
     _adx_generate_unit "${ADX_NODE_SVC}" "${ADX_NODE_CONFIG_FILE}" "AgentOS ADX Node (adxlet + Relay)"
     _adx_prepare_ingress
+    # 属主对齐须在全部 prepare 之后：_adx_prepare_ingress 创建状态目录并渲染
+    # deployment-ingress-api.yaml（首次安装时此前不存在，先 chown 会被静默跳过，
+    # 文件随后以 root:0600 落地导致 ingress 起不来）
+    _adx_ensure_run_user_perms
     info "Generating ${ADX_INGRESS_SVC} unit (ingress-api)"
     _adx_generate_unit "${ADX_INGRESS_SVC}" "${ADX_INGRESS_CONFIG_FILE}" "AgentOS ADX Ingress API (API Server + Ingress)"
     systemctl daemon-reload
@@ -791,6 +868,7 @@ deploy_adx_up_systemd() {
     if [ "${IS_MASTER}" = "1" ]; then
         # master：coordinator 部署（redis 已外置，经 redis_url 接入）
         _adx_prepare_coordinator
+        _adx_ensure_run_user_perms
         info "Generating ${ADX_SVC} unit (coordinator)"
         _adx_generate_unit "${ADX_SVC}" "${ADX_CONFIG_FILE}" "AgentOS ADX Coordinator (Redis + Coordinator)"
         systemctl daemon-reload

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "deploy/agent-runtime/adx_integration.py"
@@ -411,6 +412,40 @@ class AdxTlsDeployTests(unittest.TestCase):
                 )
             )
         thread.join(timeout=2)
+
+    # ===== 降权（84620f2）：ADX_GATEWAY_HOME 跟随运行用户 =====
+
+    def test_gateway_home_follows_runtime_user_with_env_precedence(self):
+        """deployment.env 的 ADX_GATEWAY_HOME：显式 env > agentos 用户家目录。"""
+        config = {"cluster": {"master_nodes": [NODE_IP]}}
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.dict(os.environ):
+                os.environ.pop("ADX_GATEWAY_HOME", None)
+                with mock.patch.object(
+                    self.module.pwd, "getpwnam", return_value=SimpleNamespace(pw_dir="/home/agentos")
+                ):
+                    values = self.module.deployment_variables(config, NODE_IP, "python3", directory)
+                    self.assertEqual(values["ADX_GATEWAY_HOME"], "/home/agentos")
+                # 用户缺失（异常部署）：回退 /home/agentos，up 前的 ensure_agentos_user
+                # 正常流程不触发该分支
+                with mock.patch.object(self.module.pwd, "getpwnam", side_effect=KeyError):
+                    values = self.module.deployment_variables(config, NODE_IP, "python3", directory)
+                    self.assertEqual(values["ADX_GATEWAY_HOME"], "/home/agentos")
+                # 显式 env 优先级最高
+                os.environ["ADX_GATEWAY_HOME"] = "/custom/gateway-home"
+                values = self.module.deployment_variables(config, NODE_IP, "python3", directory)
+                self.assertEqual(values["ADX_GATEWAY_HOME"], "/custom/gateway-home")
+
+    def test_gateway_home_never_inherits_operator_home(self):
+        """降权后不得再回退到调用者 HOME（原 str(Path.home()) 行为已废除）。"""
+        config = {"cluster": {"master_nodes": [NODE_IP]}}
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.dict(os.environ, {"HOME": "/root"}):
+                os.environ.pop("ADX_GATEWAY_HOME", None)
+                with mock.patch.object(self.module.pwd, "getpwnam", side_effect=KeyError):
+                    values = self.module.deployment_variables(config, NODE_IP, "python3", directory)
+        self.assertNotEqual(values["ADX_GATEWAY_HOME"], "/root")
+        self.assertEqual(values["ADX_GATEWAY_HOME"], "/home/agentos")
 
 if __name__ == "__main__":
     unittest.main()

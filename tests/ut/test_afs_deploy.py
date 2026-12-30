@@ -2993,6 +2993,127 @@ class AfsDeployHelpersTest(unittest.TestCase):
                       f"enabled=no 必须真的停止服务，实际调用：{recorded!r}")
         self.assertFalse(unit.exists(), "unit 文件仍应被删除")
 
+    # ===== 降权（84620f2）：日志/meta 数据目录属主与 unit 运行用户 =====
+    # chown 真实执行需要 root 且 agentos 属主在本机不存在，用记录型函数桩断言
+    # 命令序列（chown 调用带 2>/dev/null，桩写 UT_LOG 文件而非 stderr）。
+
+    def test_prepare_log_dir_chowns_to_agentos(self):
+        """降权后日志目录与文件属主为 agentos:agentos（原 root:agentos 750 组只读
+        授权随 meta 降权失效，属预期改为按属主授权；quota/node 仍 root，
+        root 经 CAP_DAC_OVERRIDE 不受影响）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            marker = Path(tmp) / "chown.calls"
+            result = self._run(
+                'chown() { echo "chown $*" >> "${UT_LOG}"; }\n'
+                "_afs_prepare_log_dir node meta\n",
+                AFS_LOG_DIR=_posix(log_dir),
+                UT_LOG=_posix(marker),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(log_dir.is_dir())
+            self.assertTrue((log_dir / "afs-node.log").is_file())
+            self.assertTrue((log_dir / "afs-meta.log").is_file())
+            calls = marker.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, [
+                f"chown agentos:agentos {_posix(log_dir)}",
+                f"chown agentos:agentos {_posix(log_dir)}/afs-node.log",
+                f"chown agentos:agentos {_posix(log_dir)}/afs-meta.log",
+            ], calls)
+            self.assertFalse(any(call.startswith("chown root:") for call in calls))
+
+    def test_prepare_log_dir_preserves_existing_log_content(self):
+        """已存在的日志文件不重建（保留原有内容）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir()
+            (log_dir / "afs-node.log").write_text("existing-content", encoding="utf-8")
+            result = self._run(
+                'chown() { echo "chown $*" >> "${UT_LOG}"; }\n'
+                "_afs_prepare_log_dir node\n",
+                AFS_LOG_DIR=_posix(log_dir),
+                UT_LOG=_posix(Path(tmp) / "chown.calls"),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (log_dir / "afs-node.log").read_text(encoding="utf-8"), "existing-content")
+
+    def test_prepare_meta_data_dir_ownership_contract(self):
+        """meta 数据目录：顶目录 root:agentos 0750 只放组穿越（不交写权，防目录内
+        root 消费文件被替换），meta 子目录预建并归 agentos（0750 顶目录无 w 位，
+        运行用户无法自建）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_root = Path(tmp) / "afs-data"
+            data_root.mkdir()
+            (data_root / "meta" / "old").mkdir(parents=True)
+            marker = Path(tmp) / "perm.calls"
+            result = self._run(
+                'chown() { echo "chown $*" >> "${UT_LOG}"; }\n'
+                'chmod() { echo "chmod $*" >> "${UT_LOG}"; }\n'
+                "_afs_prepare_meta_data_dir\n",
+                AFS_DATA_ROOT=_posix(data_root),
+                UT_LOG=_posix(marker),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = marker.read_text(encoding="utf-8").splitlines()
+            self.assertIn(f"chown root:agentos {_posix(data_root)}", calls, calls)
+            self.assertIn(f"chmod 0750 {_posix(data_root)}", calls, calls)
+            self.assertIn(f"chown -R agentos:agentos {_posix(data_root)}/meta", calls, calls)
+            # install -o 失败时 mkdir 兜底：meta 目录必须存在
+            self.assertTrue((data_root / "meta").is_dir())
+            # 顶目录属主不交给 agentos（提权面）
+            self.assertNotIn(f"chown agentos:agentos {_posix(data_root)}", calls)
+
+    def test_prepare_meta_data_dir_tolerates_chown_failure(self):
+        """顶目录 chown 失败（只读挂载等）仅 warning，不阻断渲染流程。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_root = Path(tmp) / "afs-data"
+            data_root.mkdir()
+            result = self._run(
+                "chown() { return 1; }\n"
+                "_afs_prepare_meta_data_dir\n",
+                AFS_DATA_ROOT=_posix(data_root),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("chown afs data root failed", result.stderr)
+            self.assertTrue((data_root / "meta").is_dir())
+
+    def test_render_units_meta_runs_as_agentos_node_stays_root(self):
+        """meta unit 以 agentos 用户运行（master 节点），node unit 维持 root；
+        meta owner 节点同时完成 meta 数据目录属主对齐。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unit_dir = root / "units"
+            unit_dir.mkdir()
+            data_root = root / "afs-data"
+            data_root.mkdir()
+            log_dir = root / "logs"
+            node_unit = unit_dir / "agentos-afs-node.service"
+            meta_unit = unit_dir / "agentos-afs-meta.service"
+            marker = root / "chown.calls"
+            result = self._run(
+                "_afs_load_config\n"
+                f'AFS_ROOT="{_posix(root / "afs-root")}"\n'
+                f'AFS_LOG_DIR="{_posix(log_dir)}"\n'
+                f'AFS_DATA_ROOT="{_posix(data_root)}"\n'
+                f'_AFS_UNIT_NODE="{_posix(node_unit)}"\n'
+                f'_AFS_UNIT_META="{_posix(meta_unit)}"\n'
+                "_afs_resolve_node_id\n"
+                "systemctl() { return 0; }\n"
+                'chown() { echo "chown $*" >> "${UT_LOG}"; }\n'
+                "chmod() { return 0; }\n"
+                "_afs_render_units\n",
+                UT_LOG=_posix(marker),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            meta_text = meta_unit.read_text(encoding="utf-8")
+            node_text = node_unit.read_text(encoding="utf-8")
+            self.assertIn("User=agentos", meta_text)
+            self.assertNotIn("User=", node_text)
+            calls = marker.read_text(encoding="utf-8").splitlines()
+            self.assertIn(f"chown root:agentos {_posix(data_root)}", calls, calls)
+            self.assertIn(f"chown -R agentos:agentos {_posix(data_root)}/meta", calls, calls)
+
 
 class PrepareOutletsTest(unittest.TestCase):
     """deploy/afs/afs-prepare-outlets.sh 的行为测试。

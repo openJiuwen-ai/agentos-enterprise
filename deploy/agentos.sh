@@ -485,6 +485,19 @@ _prepare_security_certs() {
     if modules_include MODULES jiuwenswarm; then
         unset AGENTOS_CERT_PUBLIC_CERT AGENTOS_CERT_PUBLIC_KEY
     fi
+    # 降权竞态修复：直接 prepare 之后必须把 agentos-certs-prepare 置为
+    # active(exited)。否则 etcd 等消费单元启动时 drop-in 的 Requires= 会拉起
+    # 这个 inactive 单元重物化证书：其 up-to-date 判定按 mode 精确相等，会把
+    # 各模块 up（etcd.sh/redis.sh 等）刚施加的组只读授权（root:agentos
+    # 0750/0640）判成漂移而抹回 root-only，User=agentos 的服务随即读证书失败、
+    # 崩溃循环打满 start-limit，init 以 "client port not listening" 报错。
+    # 单元输入与上方直接 prepare 一致，start 幂等：已 active 时为 no-op；
+    # inactive 时重跑一遍也全部 up-to-date。
+    if command -v systemctl >/dev/null 2>&1 \
+        && [ -f "/etc/systemd/system/agentos-certs-prepare.service" ]; then
+        systemctl start agentos-certs-prepare.service \
+            || error "Failed to start agentos-certs-prepare.service after prepare"
+    fi
     _security_export_material
     if modules_include MODULES jiuwenswarm && \
         [[ -z "${AGENTOS_CERT_PUBLIC_CERT:-}" || -z "${AGENTOS_CERT_PUBLIC_KEY:-}" ]]; then

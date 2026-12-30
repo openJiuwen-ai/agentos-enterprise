@@ -755,3 +755,59 @@ def test_configure_initializes_real_dotenv_and_user_seed(deployment, monkeypatch
     if profile == "agentos":
         assert deploy.effective_auth_service_url(settings) == "https://gateway.example.test:8088"
     assert sources == (["shared"] if profile == "agentos" else [])
+
+
+# ===================== 降权（84620f2）：gateway home 跟随运行用户 =====================
+
+
+def test_runtime_user_home_prefers_passwd_entry(monkeypatch):
+    monkeypatch.setattr(deploy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir="/home/custom-agentos"))
+    assert deploy._runtime_user_home() == "/home/custom-agentos"
+
+
+def test_runtime_user_home_falls_back_when_agentos_missing(monkeypatch):
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(deploy.pwd, "getpwnam", missing)
+    assert deploy._runtime_user_home() == "/home/agentos"
+
+
+def _agentos_variables(tmp_path):
+    return {"ADX_CONFIG_DIR": str(tmp_path / "adx")}
+
+
+def test_agentos_profile_gateway_home_defaults_to_runtime_user(tmp_path, monkeypatch):
+    """agentos profile：未显式给 ADX_GATEWAY_HOME 时 home 跟随运行用户家目录。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+    monkeypatch.setattr(deploy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir="/home/agentos"))
+    settings = deploy.deployment_context({}, _agentos_variables(tmp_path))
+    assert settings["gateway"]["home"] == "/home/agentos"
+
+
+def test_agentos_profile_gateway_home_honors_variable_precedence(tmp_path, monkeypatch):
+    """变量里显式传入的 ADX_GATEWAY_HOME 优先于运行用户家目录。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+    monkeypatch.setattr(deploy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir="/home/agentos"))
+    settings = deploy.deployment_context(
+        {}, {**_agentos_variables(tmp_path), "ADX_GATEWAY_HOME": "/custom/gateway-home"}
+    )
+    assert settings["gateway"]["home"] == "/custom/gateway-home"
+
+
+def test_agentos_profile_gateway_home_falls_back_when_user_missing(tmp_path, monkeypatch):
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+    monkeypatch.setattr(deploy.pwd, "getpwnam", missing)
+    settings = deploy.deployment_context({}, _agentos_variables(tmp_path))
+    assert settings["gateway"]["home"] == "/home/agentos"
+
+
+def test_standalone_profile_gateway_home_keeps_operator_home(tmp_path, monkeypatch):
+    """standalone 保持调用者 HOME 语义（降权不改变 Server 独立部署行为）。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+    monkeypatch.setattr(deploy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir="/home/agentos"))
+    settings = deploy.deployment_context({}, {"ADX_BUSINESS_PYTHON": "python3"})
+    assert settings["gateway"]["home"] == str(tmp_path / "operator")

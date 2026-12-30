@@ -90,7 +90,9 @@ AGENTREGISTRY_DROPIN="${AGENTREGISTRY_DROPIN_DIR}/env.conf"
 
 # ===== nohup 模式常量 / 日志目录 =====
 # A2X_REGISTRY_LOG_DIR 为空则不写文件日志（仅 journalctl）；设置后按天新建日志文件
-A2X_REGISTRY_RUN_DIR="${A2X_REGISTRY_RUN_DIR:-/var/run/agentos}"
+# 降权：RUN_DIR 指向 registry 专属路径——/var/run/agentos 为共享目录（其他组件 pid、
+# 与 unit 的 RuntimeDirectory 停止删除语义冲突），私化后 unit 可安全持有 RuntimeDirectory
+A2X_REGISTRY_RUN_DIR="${A2X_REGISTRY_RUN_DIR:-/var/run/agentos-registry}"
 A2X_REGISTRY_LOG_DIR="${A2X_REGISTRY_LOG_DIR:-/var/log/agentos}"
 A2X_REGISTRY_LOG_RETENTION_DAYS="${A2X_REGISTRY_LOG_RETENTION_DAYS:-7}"
 
@@ -292,6 +294,26 @@ agent-gateway_install() {
     py=$(command -v "python${PYTHON_VERSION}") || error "python${PYTHON_VERSION} not found"
 
     mkdir -p "${A2X_REGISTRY_RUN_DIR}" "${A2X_REGISTRY_LOG_DIR}"
+    # 降权：registry 以 agentos 用户运行，pid/日志目录属主对齐（共享目录换属主不影响 root 写入方）
+    chown agentos:agentos "${A2X_REGISTRY_RUN_DIR}" "${A2X_REGISTRY_LOG_DIR}" 2>/dev/null \
+        || warning "chown registry run/log dir failed (service runs as agentos)"
+    # 存量日志属主对齐：历史 root 进程创建的 a2x-registry.log 与轮转 .gz 为 root 属主，
+    # agentos 无法追加/新建当天日志，须一并回收（幂等，失败不阻断 up）
+    chown agentos:agentos "${A2X_REGISTRY_LOG_DIR}"/a2x-registry.log* 2>/dev/null || true
+    # 首次降权迁移：凭据与 HOME 依赖目录拷至 /home/agentos 下并归 agentos（幂等，已存在则跳过拷贝）
+    if [ -d /root/.a2x_registry ] && [ ! -e /home/agentos/.a2x_registry ]; then
+        cp -a /root/.a2x_registry /home/agentos/.a2x_registry
+    fi
+    if [ -d /home/agentos/.a2x_registry ]; then
+        chown -R agentos:agentos /home/agentos/.a2x_registry 2>/dev/null || true
+    fi
+    # ExecStartPre agentos-check-ingress-master 读 ${HOME}/.agentos/deploy/config.yaml，
+    # HOME 迁移后该目录必须可达
+    if [ -d /root/.agentos/deploy ] && [ ! -e /home/agentos/.agentos/deploy ]; then
+        mkdir -p /home/agentos/.agentos
+        cp -a /root/.agentos/deploy /home/agentos/.agentos/deploy
+        chown -R agentos:agentos /home/agentos/.agentos 2>/dev/null || true
+    fi
     if _agentgw_has_systemd; then
         info "systemd detected, generating unit file..."
         local py_bindir py_libdir
@@ -318,10 +340,14 @@ After=agentos-etcd.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
 [Service]
+User=agentos
+# 私有运行目录（配合 A2X_REGISTRY_RUN_DIR=/var/run/agentos-registry）：
+# RuntimeDirectory 在 unit 停止时递归删除目录，不可指向共享的 /run/agentos
+RuntimeDirectory=agentos-registry
 ${exec_start_pre}ExecStart=${py} -m a2x_registry.backend
 Environment=PATH=${py_bindir}:${PATH}
 Environment=LD_LIBRARY_PATH=${py_libdir}:${LD_LIBRARY_PATH:-}
-Environment=HOME=${HOME:-/root}
+Environment=HOME=/home/agentos
 Restart=on-failure
 RestartSec=3
 [Install]

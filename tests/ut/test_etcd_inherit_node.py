@@ -701,6 +701,8 @@ def test_generate_etcd_unit_uses_existing_override(tmp_path):
     unit = generate_etcd_unit(tmp_path, state_override="existing", cluster_override=cluster)
     assert "--initial-cluster-state existing" in unit
     assert f"--initial-cluster {cluster}" in unit
+    # 降权（84620f2）：etcd unit 以 agentos 用户运行
+    assert "User=agentos" in unit
 
 
 def test_generate_etcd_unit_uses_new_override(tmp_path):
@@ -710,6 +712,8 @@ def test_generate_etcd_unit_uses_new_override(tmp_path):
         f"--initial-cluster {CLUSTER_12}"
         in unit
     )
+    # 降权（84620f2）：etcd unit 以 agentos 用户运行
+    assert "User=agentos" in unit
 
 
 # ---------------------------------------------------------------------------
