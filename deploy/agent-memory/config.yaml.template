@@ -1,0 +1,97 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Default AgentOS Enterprise configuration template for managed agent-memory.
+# Installed once to /etc/agentos/agent-memory/config.yaml (0600); upgrades preserve
+# existing operator edits.
+#
+# First-release enterprise Swarm contract uses database mode (write_document: false)
+# and per-user API Key authentication (security.authenticator: api_key or trusted
+# behind an authenticated gateway; requires JiuwenMemory[security] / argon2-cffi).
+# Inject secrets such as AGENT_MEMORY_ROOT_API_KEY via /etc/agentos/agent-memory/env
+# (0600) or process environment rather than writing plaintext keys into this file.
+#
+# Single-node persistence note (JiuwenMemory 0.2.0):
+# - kv_store, grant_store, delegation_store, and audit persist to SQLite under
+#   AGENT_MEMORY_DATA_DIR.
+# - key_store (principals) and standalone fulltext_store are in-memory in 0.2.0;
+#   principal API keys must be re-issued after service restart unless replaced by
+#   a persistent external backend. For multi-replica production clusters, replace
+#   SQLite/memory stores with PostgreSQL, pgvector, Elasticsearch (TLS), and Redis.
+
+memory_api:
+  globals:
+    write_document: false
+    watch_document: false
+    vector_enabled: false
+    graph_enabled: false
+    rerank_enabled: false
+    layers_index_enabled: false
+
+  kv_store:
+    default:
+      target: sqlite
+      params:
+        db_path: "${AGENT_MEMORY_DATA_DIR:-/var/lib/agentos/agent-memory}/memory.sqlite3"
+
+  security:
+    default:
+      target: standard
+      params:
+        authenticator: api_key
+        authorizer: default
+        rate_limiter: ingress
+        workload_guard: auth_budget
+        binding_policy: default
+
+  authenticator:
+    api_key:
+      target: api_key
+      params:
+        key_store: principals
+        root_api_key: "${AGENT_MEMORY_ROOT_API_KEY:-}"
+
+  key_store:
+    principals:
+      target: memory
+
+  rate_limiter:
+    ingress:
+      target: token_bucket
+      params:
+        capacity: 30
+        refill_per_sec: 5
+        max_tracked: 10000
+
+  workload_guard:
+    auth_budget:
+      target: semaphore
+      params:
+        max_concurrent: 4
+
+  binding_policy:
+    default:
+      target: loopback
+
+  authorizer:
+    default:
+      target: standard
+      params:
+        grant_store: default
+        delegation_store: default
+
+  grant_store:
+    default:
+      target: sqlite
+      params:
+        db_path: "${AGENT_MEMORY_DATA_DIR:-/var/lib/agentos/agent-memory}/grants.sqlite3"
+
+  delegation_store:
+    default:
+      target: sqlite
+      params:
+        db_path: "${AGENT_MEMORY_DATA_DIR:-/var/lib/agentos/agent-memory}/delegations.sqlite3"
+
+  audit:
+    default:
+      target: sqlite
+      params:
+        db_path: "${AGENT_MEMORY_DATA_DIR:-/var/lib/agentos/agent-memory}/audit.sqlite3"
