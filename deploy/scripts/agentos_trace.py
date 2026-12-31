@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import tempfile
+from collections.abc import Iterable
+from contextlib import contextmanager
 from pathlib import Path
 
 _ENDPOINT_PATTERN = re.compile(r"[A-Za-z0-9._:~-]+")
@@ -107,48 +111,91 @@ def _ensure_block(lines: list[str], header: str) -> None:
     lines[end:end] = [f"{header}\n"]
 
 
+@contextmanager
+def _config_lock(path: Path):
+    lock_path = path.with_name(path.stem + ".lock")
+    try:
+        import portalocker
+    except ImportError:
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        with lock_path.open("a+") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return
+    try:
+        with portalocker.Lock(str(lock_path), timeout=10):
+            if hasattr(os, "chown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                owner = path.stat()
+                os.chown(lock_path, owner.st_uid, owner.st_gid)
+            yield
+    except portalocker.exceptions.LockException as exc:
+        raise OSError(f"cannot lock tracing configuration: {path}") from exc
+
+
+def _replace_atomic(path: Path, rendered: str) -> None:
+    owner = path.stat()
+    fd, temporary = tempfile.mkstemp(prefix=".agentos-trace-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if hasattr(os, "fchown"):
+                os.fchown(stream.fileno(), owner.st_uid, owner.st_gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), owner.st_mode & 0o777)
+            stream.write(rendered.encode("utf-8"))
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def apply_template(path: Path, *, endpoint: str) -> bool:
     """Rewrite existing tracing switches and OTLP gRPC settings in the template."""
-    original = path.read_text(encoding="utf-8")
-    lines = original.splitlines(keepends=True)
-    normalized = normalize_endpoint(endpoint) if endpoint else ""
-    enabled = "true" if normalized else "false"
-    _rewrite_block(lines, "telemetry:", _TELEMETRY_KEYS, {
-        "enabled": enabled,
-        "exporter": "otlp",
-        "endpoint": normalized,
-        "protocol": "grpc",
-    })
+    with _config_lock(path):
+        original = path.read_text(encoding="utf-8")
+        lines = original.splitlines(keepends=True)
+        normalized = normalize_endpoint(endpoint) if endpoint else ""
+        enabled = "true" if normalized else "false"
+        _rewrite_block(lines, "telemetry:", _TELEMETRY_KEYS, {
+            "enabled": enabled,
+            "exporter": "otlp",
+            "endpoint": normalized,
+            "protocol": "grpc",
+        })
 
-    obs_values = {"enabled": enabled, "exporter": "otlp_grpc", "endpoint": normalized}
-    if any(line.rstrip() == "observability:" for line in lines):
-        _rewrite_block(lines, "observability:", ("exporter", "endpoint"), obs_values)
-        start, end = _block_bounds(lines, "observability:")
-        block = lines[start:end]
-        for header in ("  team:", "  agent:"):
-            _rewrite_block(block, header, ("enabled",), obs_values)
-        lines[start:end] = block
-    else:
-        for header in _OBSERVABILITY_BLOCKS:
-            _rewrite_block(lines, header, _OBSERVABILITY_KEYS, obs_values)
+        obs_values = {"enabled": enabled, "exporter": "otlp_grpc", "endpoint": normalized}
+        if any(line.rstrip() == "observability:" for line in lines):
+            _rewrite_block(lines, "observability:", ("exporter", "endpoint"), obs_values)
+            start, end = _block_bounds(lines, "observability:")
+            block = lines[start:end]
+            for header in ("  team:", "  agent:"):
+                _rewrite_block(block, header, ("enabled",), obs_values)
+            lines[start:end] = block
+        else:
+            for header in _OBSERVABILITY_BLOCKS:
+                _rewrite_block(lines, header, _OBSERVABILITY_KEYS, obs_values)
 
-    _ensure_block(lines, _RUNTIME_OBSERVABILITY)
-    _rewrite_block(lines, _RUNTIME_OBSERVABILITY, _OBSERVABILITY_KEYS, obs_values)
+        _ensure_block(lines, _RUNTIME_OBSERVABILITY)
+        _rewrite_block(lines, _RUNTIME_OBSERVABILITY, _OBSERVABILITY_KEYS, obs_values)
 
-    rendered = "".join(lines)
-    if rendered == original:
-        return False
-    path.write_text(rendered, encoding="utf-8")
-    return True
+        rendered = "".join(lines)
+        if rendered == original:
+            return False
+        _replace_atomic(path, rendered)
+        return True
 
 
-def sync_users(root: Path, *, endpoint: str) -> tuple[int, int, int]:
-    if not root.is_dir():
-        raise ValueError(f"User root directory not found: {root}")
+def sync_paths(paths: Iterable[Path], *, endpoint: str) -> tuple[int, int, int]:
     if endpoint:
         normalize_endpoint(endpoint)
     updated = unchanged = failed = skipped = 0
-    for path in sorted(root.glob("*/.jiuwenswarm/config/config.yaml")):
+    for path in sorted({Path(path) for path in paths}):
         try:
             if apply_template(path, endpoint=endpoint):
                 updated += 1
@@ -162,6 +209,12 @@ def sync_users(root: Path, *, endpoint: str) -> tuple[int, int, int]:
             print(f"Failed to sync {path}: {exc}", file=sys.stderr)
     print(f"User trace sync: updated={updated}, unchanged={unchanged}, skipped={skipped}, failed={failed}")
     return updated, unchanged, failed
+
+
+def sync_users(root: Path, *, endpoint: str) -> tuple[int, int, int]:
+    if not root.is_dir():
+        raise ValueError(f"User root directory not found: {root}")
+    return sync_paths(sorted(root.glob("*/.jiuwenswarm/config/config.yaml")), endpoint=endpoint)
 
 
 def main() -> None:

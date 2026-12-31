@@ -6,9 +6,11 @@ import contextlib
 import io
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -250,6 +252,68 @@ class AgentOSTraceTests(unittest.TestCase):
                     if enabled:
                         self.assertIn("http://collector:4317", value)
                         self.assertNotIn("backup:4317", value)
+
+    def test_apply_template_waits_for_config_lock(self):
+        try:
+            import portalocker
+        except ImportError:
+            self.skipTest("portalocker is required")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(TEMPLATE, encoding="utf-8")
+            path.chmod(0o640)
+            lock = path.with_name(path.stem + ".lock")
+            started = threading.Event()
+            finished = threading.Event()
+
+            def sync():
+                started.set()
+                agentos_trace.apply_template(path, endpoint="collector:4317")
+                finished.set()
+
+            with portalocker.Lock(str(lock), timeout=5):
+                thread = threading.Thread(target=sync, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(1))
+                self.assertFalse(finished.wait(0.5))
+            thread.join(5)
+            self.assertTrue(finished.is_set())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertIn("http://collector:4317", path.read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.name == "nt", "symlink semantics only")
+    def test_symlinked_access_user_is_synced_without_local_storage_entry(self):
+        spec = importlib.util.spec_from_file_location("trace_runtime", ROOT / "deploy/agent-runtime/configure.py")
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            access = root / "users"
+            access.mkdir()
+            home = root / "remote-home/alice"
+            config = home / ".jiuwenswarm/config/config.yaml"
+            config.parent.mkdir(parents=True)
+            config.write_text(TEMPLATE, encoding="utf-8")
+            (access / "alice").symlink_to(home, target_is_directory=True)
+            storage = root / ".users"
+            storage.mkdir()
+            template = root / "gateway.yaml"
+            template.write_text(TEMPLATE)
+            cluster = root / "cluster.yaml"
+            cluster.write_text(json.dumps({"trace_otlp_endpoints": ["collector:4317"]}))
+
+            paths = runtime.configured_user_configs(
+                {"profile": "agentos", "workspace_root": str(access)}, users_root=storage)
+            self.assertEqual(paths, [access / "alice/.jiuwenswarm/config/config.yaml"])
+            runtime.apply_deployment_tracing(template, cluster, user_configs=paths)
+            self.assertIn("  enabled: true", config.read_text())
+            self.assertIn("http://collector:4317", config.read_text())
+
+            cluster.write_text(json.dumps({"trace_otlp_endpoints": []}))
+            runtime.apply_deployment_tracing(template, cluster, user_configs=paths)
+            rendered = config.read_text()
+            self.assertIn("  enabled: false", rendered)
+            self.assertNotIn("http://collector:4317", rendered)
 
 
 if __name__ == "__main__":
