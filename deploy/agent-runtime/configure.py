@@ -1286,7 +1286,21 @@ def preflight(settings):
         migrate_tool_environment(gateway_config(read_yaml(config), settings, env_file, deployment_owned=True), env_file)
 
 
-def apply_deployment_tracing(config, deployment_config, *, users_root=None):
+def configured_user_configs(settings, *, users_root=None):
+    """Return existing user configs, including AFS access paths and dormant users."""
+    migration = migration_module()
+    paths = {
+        path for path in migration.configuration_paths(settings)
+        if migration.configuration_file_available(path)
+    }
+    if users_root is not None and users_root.is_dir():
+        for path in users_root.glob("*/.jiuwenswarm/config/config.yaml"):
+            if migration.configuration_file_available(path):
+                paths.add(path)
+    return sorted(paths)
+
+
+def apply_deployment_tracing(config, deployment_config, *, users_root=None, user_configs=None):
     """Apply deployment tracing settings to Gateway and existing users."""
     if not deployment_config.is_file():
         return
@@ -1299,11 +1313,15 @@ def apply_deployment_tracing(config, deployment_config, *, users_root=None):
     except (ValueError, TypeError) as exc:
         logging.warning("Gateway tracing configuration unchanged: %s", exc)
         return
-    if users_root is not None and users_root.is_dir():
+    if user_configs is not None:
+        _, _, failed = trace["sync_paths"](user_configs, endpoint=endpoints[0] if endpoints else "")
+    elif users_root is not None and users_root.is_dir():
         _, _, failed = trace["sync_users"](users_root, endpoint=endpoints[0] if endpoints else "")
-        if failed:
-            logging.warning("Tracing sync failed for %d existing user configuration(s); "
-                            "continuing startup. See the reported paths above.", failed)
+    else:
+        failed = 0
+    if failed:
+        logging.warning("Tracing sync failed for %d existing user configuration(s); "
+                        "continuing startup. See the reported paths above.", failed)
 
 
 def configure(settings):
@@ -1356,8 +1374,9 @@ def configure(settings):
     write_yaml(config, value)
     if settings.get("profile", "standalone") == "agentos":
         cluster_config = Path(settings.get("cluster_config") or Path(__file__).resolve().parents[1] / "config.yaml")
+        users_root = Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users"))
         apply_deployment_tracing(config, cluster_config,
-                                 users_root=Path(os.environ.get("WORKSPACE_STORAGE_ROOT", "/home/agentos/.users")))
+                                 user_configs=configured_user_configs(settings, users_root=users_root))
         value = read_yaml(config)
     user_updates = validate_user_configs(settings, failures=failures)
     template = write_user_template(value, settings)
